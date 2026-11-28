@@ -140,34 +140,39 @@ def entry_volatility_guard(config: Any, coin_data: dict) -> tuple[bool, str]:
     return True, 'ok'
 
 
-def passes_downtrend_reversal_filter(config: Any, coin_data: dict) -> tuple[bool, str]:  # noqa: C901
-    """Allows down-trend fallback entries only for oversold coins with improving tabular odds."""
-    recommendation = str(coin_data.get('recommendation', ''))
-    if recommendation != 'HOLD (Down-Trend)':
-        return True, 'not_downtrend'
-
-    coin = str(coin_data.get('coin', '')).upper()
-    max_rsi = config.downtrend_reversal_max_rsi_by_coin.get(
-        coin, config.downtrend_reversal_max_rsi)
-    min_buy_proba = config.downtrend_reversal_min_buy_proba_by_coin.get(
-        coin, config.downtrend_reversal_min_buy_proba)
-    max_sell_proba = config.downtrend_reversal_max_sell_proba_by_coin.get(
-        coin, config.downtrend_reversal_max_sell_proba)
-    min_proba_edge = config.downtrend_reversal_min_proba_edge_by_coin.get(
-        coin, config.downtrend_reversal_min_proba_edge)
-
+def _reversal_coin_gate(
+    config: Any,
+    coin: str,
+) -> tuple[bool, str]:
+    """Reject coins the reversal allow-list excludes or the master switch disables."""
     if coin and config.downtrend_reversal_allowed_coins and coin not in config.downtrend_reversal_allowed_coins:
         return False, f"coin_not_allowed_for_reversal ({coin or 'unknown'})"
 
     if not config.downtrend_reversal_entry_enabled:
         return False, 'downtrend_reversal_disabled'
+    return True, 'ok'
 
+
+def _reversal_rsi_gate(
+    coin_data: dict,
+    max_rsi: float,
+) -> tuple[bool, str]:
+    """Require an oversold RSI reading before a reversal entry is considered."""
     rsi = coin_data.get('rsi')
     if rsi is None or np.isnan(rsi):
         return False, 'missing_rsi'
     if float(rsi) > max_rsi:
         return False, f"rsi_above_reversal_max ({float(rsi):.2f} > {max_rsi:.2f})"
+    return True, 'ok'
 
+
+def _reversal_proba_gate(
+    coin_data: dict,
+    min_buy_proba: float,
+    max_sell_proba: float,
+    min_proba_edge: float,
+) -> tuple[bool, str]:
+    """Require tabular odds that have already turned back towards buying."""
     buy_proba = coin_data.get('tabular_buy_proba')
     sell_proba = coin_data.get('tabular_sell_proba')
     if buy_proba is None or sell_proba is None:
@@ -184,7 +189,14 @@ def passes_downtrend_reversal_filter(config: Any, coin_data: dict) -> tuple[bool
             f"buy_sell_edge_too_small ({buy_proba - sell_proba:.3f} < "
             f"{min_proba_edge:.3f})"
         )
+    return True, 'ok'
 
+
+def _reversal_momentum_gate(
+    config: Any,
+    coin_data: dict,
+) -> tuple[bool, str]:
+    """Require that momentum improved over the last one and three candles."""
     ret_1 = coin_data.get('ret_1')
     if ret_1 is None or np.isnan(ret_1):
         return False, 'missing_ret_1'
@@ -202,7 +214,14 @@ def passes_downtrend_reversal_filter(config: Any, coin_data: dict) -> tuple[bool
             f"ret_3_below_reversal_min ({float(ret_3):.4f} < "
             f"{config.downtrend_reversal_min_ret_3:.4f})"
         )
+    return True, 'ok'
 
+
+def _reversal_macd_gate(
+    config: Any,
+    coin_data: dict,
+) -> tuple[bool, str]:
+    """Require the MACD histogram to have stopped pointing downwards."""
     macd_hist = coin_data.get('macd_hist')
     if macd_hist is None or np.isnan(macd_hist):
         return False, 'missing_macd_hist'
@@ -211,5 +230,44 @@ def passes_downtrend_reversal_filter(config: Any, coin_data: dict) -> tuple[bool
             f"macd_hist_below_reversal_min ({float(macd_hist):.4f} < "
             f"{config.downtrend_reversal_min_macd_hist:.4f})"
         )
+    return True, 'ok'
+
+
+def passes_downtrend_reversal_filter(config: Any, coin_data: dict) -> tuple[bool, str]:
+    """Allows down-trend fallback entries only for oversold coins with improving tabular odds."""
+    recommendation = str(coin_data.get('recommendation', ''))
+    if recommendation != 'HOLD (Down-Trend)':
+        return True, 'not_downtrend'
+
+    coin = str(coin_data.get('coin', '')).upper()
+    max_rsi = config.downtrend_reversal_max_rsi_by_coin.get(
+        coin, config.downtrend_reversal_max_rsi)
+    min_buy_proba = config.downtrend_reversal_min_buy_proba_by_coin.get(
+        coin, config.downtrend_reversal_min_buy_proba)
+    max_sell_proba = config.downtrend_reversal_max_sell_proba_by_coin.get(
+        coin, config.downtrend_reversal_max_sell_proba)
+    min_proba_edge = config.downtrend_reversal_min_proba_edge_by_coin.get(
+        coin, config.downtrend_reversal_min_proba_edge)
+
+    passed, reason = _reversal_coin_gate(config, coin)
+    if not passed:
+        return False, reason
+
+    passed, reason = _reversal_rsi_gate(coin_data, max_rsi)
+    if not passed:
+        return False, reason
+
+    passed, reason = _reversal_proba_gate(
+        coin_data, min_buy_proba, max_sell_proba, min_proba_edge)
+    if not passed:
+        return False, reason
+
+    passed, reason = _reversal_momentum_gate(config, coin_data)
+    if not passed:
+        return False, reason
+
+    passed, reason = _reversal_macd_gate(config, coin_data)
+    if not passed:
+        return False, reason
 
     return True, 'downtrend_reversal_ok'

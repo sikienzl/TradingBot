@@ -237,6 +237,26 @@ a version heading is assigned when a release is prepared.
   existing sell, and that deepening is floored), plus that the backend label of
   every tabular decision reaches the inference audit even when the rule verdict
   is what survives.
+- `tests/test_entry_filters.py` pins the down-trend reversal gate stage by
+  stage, so splitting `passes_downtrend_reversal_filter()` cannot silently drop
+  a screen: the coin allow-list runs before the disabled switch and is skipped
+  entirely for a candidate with no coin name, while a missing name still reaches
+  the message as `NONE` because the name is upper-cased first, and the allow-list
+  is case-sensitive against the configured set after that upper-case. The RSI
+  screen is pinned exactly at its ceiling and for a non-numeric reading, which is
+  not screened as missing but escapes as a `TypeError` because the missing-value
+  test itself rejects strings. The probability screen is pinned at its exact
+  boundaries, for a missing BUY or SELL probability, for `NaN` - which is not
+  screened at all, since that block has no `NaN` guard and every comparison
+  against it is false, so the candidate keeps walking to the next gate - and for
+  an unparseable reading, which surfaces as a `ValueError` from the conversion.
+  The momentum screen is pinned at both minimums, for the fact that the one
+  period return is checked before the three period return, and for the
+  four-decimal formatting a threshold that needs it produces in the reason. The
+  MACD screen is pinned at its minimum and as the last gate checked, so a
+  candidate that fails both MACD and momentum reports the momentum reason. The
+  recommendation comparison is pinned as an exact string, so a non-string or a
+  differently cased recommendation is treated as "not a down-trend candidate".
 
 ### Changed
 
@@ -346,6 +366,39 @@ a version heading is assigned when a release is prepared.
   statement lists is byte-identical to the original function body. The new tests
   were then run against the original module and passed unchanged, which shows
   they pin behaviour rather than structure.
+- The fourth hotspot comes out of that list, and it is the entry filter that
+  decides whether a falling market may be bought at all.
+  `passes_downtrend_reversal_filter()` in `src/entry_filters.py` sat at
+  complexity 16: one body that checked the recommendation, the coin allow-list
+  and the master switch, the RSI ceiling, both tabular probabilities and their
+  edge, the one and three period returns and the MACD histogram, building a
+  distinct reason string for each rejection. It is now an orchestrator at
+  complexity 7 over five stage helpers - `_reversal_coin_gate()`,
+  `_reversal_rsi_gate()`, `_reversal_proba_gate()`, `_reversal_momentum_gate()`
+  and `_reversal_macd_gate()` - each at complexity 3 to 5, so the largest
+  function in the module is now 7. Each helper returns the same
+  `(passed, reason)` pair the original body produced inline, the stages stay in
+  the original order - which is what keeps the inexpensive coin and RSI checks
+  ahead of the model-dependent probability checks - and every reason string is
+  unchanged, because the journal and the tests quote them. The exception entry
+  is deleted and the `def` line loses its `# noqa: C901`, taking the ratchet
+  from 39 pinned hotspots to 38.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split modules were loaded side by side and fed the same 306 720 filter
+  calls (recommendation variants, coin allow-list enabled, empty and populated,
+  the master switch on and off, RSI missing, `NaN`, at and above the ceiling,
+  probabilities missing, `NaN`, at and past their limits with the edge swept,
+  returns missing, at and below their minimums, MACD missing, at and below its
+  minimum) compared on the returned `(passed, reason)` pair and on the raised
+  exception - zero mismatches over 34 distinct outcomes. An AST inventory showed
+  the same reason templates on both sides. Because the split stays inside one
+  module, two stronger checks were possible: each helper body is byte-identical
+  to the statement list it replaced (`ast.dump()`, with the moved windows found
+  dynamically rather than assumed), and the orchestrator with its five calls
+  replaced by those statement lists is byte-identical to the original function
+  body, docstring included. The new tests were then run against the original
+  module and passed unchanged, which shows they pin behaviour rather than
+  structure.
 
 ## v1.0.33 - 2026-11-27
 

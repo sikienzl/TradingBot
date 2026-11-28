@@ -564,3 +564,146 @@ def test_reversal_gate_accepts_oversold_reversal_candidate() -> None:
         True,
         "downtrend_reversal_ok",
     )
+
+
+# ---------------------------------------------------------------------------
+# downtrend reversal gate - pinned behaviour of the extracted stage helpers
+# ---------------------------------------------------------------------------
+
+def test_reversal_coin_gate_skips_allow_list_for_an_empty_coin() -> None:
+    # The allow-list check is guarded by ``coin and ...``, so a candidate with
+    # no coin name is never reported as "not allowed".
+    config = _Config(downtrend_reversal_allowed_coins={"ETH"})
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(coin="")
+    ) == (True, "downtrend_reversal_ok")
+
+
+def test_reversal_coin_gate_upper_cases_a_missing_coin_name() -> None:
+    config = _Config(downtrend_reversal_allowed_coins={"ETH"})
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(coin=None)
+    ) == (False, "coin_not_allowed_for_reversal (NONE)")
+
+
+def test_reversal_coin_gate_allow_list_is_case_sensitive_after_upper() -> None:
+    config = _Config(downtrend_reversal_allowed_coins={"eth"})
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(coin="eth")
+    ) == (False, "coin_not_allowed_for_reversal (ETH)")
+
+
+def test_reversal_coin_gate_matches_upper_cased_coin_case_insensitively() -> None:
+    config = _Config(downtrend_reversal_allowed_coins={"ETH"})
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(coin="eth")
+    ) == (True, "downtrend_reversal_ok")
+
+
+def test_reversal_rsi_gate_accepts_rsi_exactly_at_the_ceiling() -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(rsi=30.0)
+    ) == (True, "downtrend_reversal_ok")
+
+
+@pytest.mark.parametrize("rsi", ["25", "low"])
+def test_reversal_rsi_gate_propagates_non_numeric_rsi(rsi: str) -> None:
+    # np.isnan() rejects strings outright, so a string RSI is not screened as
+    # "missing" - it escapes as a TypeError and the caller must survive it.
+    config = _Config()
+    with pytest.raises(TypeError):
+        passes_downtrend_reversal_filter(config, _healthy_reversal_coin(rsi=rsi))
+
+
+def test_reversal_proba_gate_accepts_values_exactly_at_their_limits() -> None:
+    config = _Config(downtrend_reversal_min_proba_edge=-0.2)
+    assert passes_downtrend_reversal_filter(
+        config,
+        _healthy_reversal_coin(
+            tabular_buy_proba=0.20, tabular_sell_proba=0.35
+        ),
+    ) == (True, "downtrend_reversal_ok")
+
+
+@pytest.mark.parametrize(
+    "coin_data",
+    [
+        {"tabular_buy_proba": None},
+        {"tabular_sell_proba": None},
+    ],
+)
+def test_reversal_proba_gate_reports_missing_probabilities_before_conversion(
+    coin_data: dict,
+) -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(**coin_data)
+    ) == (False, "missing_tabular_proba")
+
+
+def test_reversal_proba_gate_does_not_screen_out_nan_probabilities() -> None:
+    # Unlike RSI, the probability block has no isnan guard: every comparison
+    # against NaN is False, so the candidate keeps walking to the next gate.
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(tabular_buy_proba=float("nan"))
+    ) == (True, "downtrend_reversal_ok")
+
+
+def test_reversal_proba_gate_propagates_unparseable_probabilities() -> None:
+    config = _Config()
+    with pytest.raises(ValueError):
+        passes_downtrend_reversal_filter(
+            config, _healthy_reversal_coin(tabular_sell_proba="hoch")
+        )
+
+
+def test_reversal_momentum_gate_accepts_returns_exactly_at_the_minimum() -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(ret_1=0.0, ret_3=-0.01)
+    ) == (True, "downtrend_reversal_ok")
+
+
+def test_reversal_momentum_gate_checks_ret_1_before_ret_3() -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(ret_1=None, ret_3=-9.0)
+    ) == (False, "missing_ret_1")
+
+
+def test_reversal_momentum_gate_formats_four_decimal_thresholds() -> None:
+    config = _Config(downtrend_reversal_min_ret_3=-0.0125)
+    passes, reason = passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(ret_3=-0.0126)
+    )
+    assert passes is False
+    assert reason == "ret_3_below_reversal_min (-0.0126 < -0.0125)"
+
+
+def test_reversal_macd_gate_accepts_histogram_exactly_at_the_minimum() -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(macd_hist=0.0)
+    ) == (True, "downtrend_reversal_ok")
+
+
+def test_reversal_macd_gate_is_the_last_gate_checked() -> None:
+    # A candidate that fails MACD but is otherwise healthy still has to pass
+    # every earlier gate first, so the MACD reason only appears when the rest
+    # of the candidate is clean.
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(macd_hist=-0.0001, ret_1=-5.0)
+    ) == (False, "ret_1_below_reversal_min (-5.0000 < 0.0000)")
+
+
+@pytest.mark.parametrize("recommendation", [None, 7, "hold (down-trend)"])
+def test_reversal_gate_compares_recommendation_as_exact_string(
+    recommendation: Any,
+) -> None:
+    config = _Config()
+    assert passes_downtrend_reversal_filter(
+        config, _healthy_reversal_coin(recommendation=recommendation)
+    ) == (True, "not_downtrend")
