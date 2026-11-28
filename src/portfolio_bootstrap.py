@@ -209,7 +209,7 @@ def initialize_dry_run_portfolio(
                 f"Failed to load initial balance from exchange in dry-run mode: {e}")
 
 
-def refresh_live_portfolio_balance(  # noqa: C901
+def refresh_live_portfolio_balance(
     context: PortfolioBootstrapContext,
     *,
     log: logging.Logger = logger,
@@ -228,50 +228,15 @@ def refresh_live_portfolio_balance(  # noqa: C901
     )
 
     if initial_reconciliation:
-        fetch_open_orders = getattr(context.exchange, 'fetch_open_orders', None)
-        if not callable(fetch_open_orders):
-            raise RuntimeError("Cannot reconcile Kraken open orders; refusing to continue")
-        try:
-            open_orders = fetch_open_orders()
-        except ccxt.BaseError as e:
-            raise RuntimeError(
-                "Cannot reconcile Kraken open orders; refusing to continue"
-            ) from e
-        if not isinstance(open_orders, list) or open_orders:
-            raise RuntimeError(
-                "Kraken has open or unrecognized orders; refusing to continue"
-            )
+        _require_no_open_orders(context)
 
     # Live trading mode: always fetch current balance
     try:
-        balance = context.exchange.fetch_balance()
-        free_balances = balance.get('free', {})
-        if not isinstance(free_balances, dict):
-            raise TypeError("Kraken returned an invalid free-balance payload")
-        actual_cash, actual_holdings = extract_cash_and_holdings(
-            free_balances, config.base_currency)
-        balances = [actual_cash, *actual_holdings.values()]
-        if any(not math.isfinite(value) or value < 0 for value in balances):
-            raise ValueError("Kraken returned invalid live balances")
-        if initial_reconciliation:
-            if state_restored and expected is not None:
-                actual = {'cash': actual_cash, **actual_holdings}
-                if not _balances_match(expected, actual):
-                    raise RuntimeError(
-                        "Persisted portfolio does not match Kraken balances; refusing to continue"
-                    )
-            elif actual_holdings:
-                raise RuntimeError(
-                    "Kraken has crypto balances but no reconciled live portfolio state; "
-                    "refusing to continue"
-                )
-        portfolio.cash = actual_cash
-        portfolio.holdings = actual_holdings
-        portfolio.last_update = datetime.now()
-        if portfolio.strict_persistence:
-            portfolio.save_state()
-        log.info(
-            f"Portfolio balance updated. Cash: {portfolio.cash:.2f} {config.base_currency}, Holdings: {portfolio.holdings}")
+        actual_cash, actual_holdings = _fetch_live_balances(context)
+        _require_reconciled_live_state(
+            initial_reconciliation, state_restored, expected,
+            actual_cash, actual_holdings)
+        _apply_live_balances(portfolio, config, actual_cash, actual_holdings, log=log)
     except RuntimeError:
         raise
     except ccxt.BaseError as e:
@@ -282,6 +247,84 @@ def refresh_live_portfolio_balance(  # noqa: C901
         raise RuntimeError(
             "Kraken returned invalid live balances; refusing to continue"
         ) from e
+
+
+def _require_no_open_orders(context: PortfolioBootstrapContext) -> None:
+    """Refuse a first live reconciliation while the exchange has pending orders."""
+    fetch_open_orders = getattr(context.exchange, 'fetch_open_orders', None)
+    if not callable(fetch_open_orders):
+        # RuntimeError, not TypeError: the fail-closed contract of the live
+        # bootstrap is RuntimeError for every unusable reconciliation input.
+        raise RuntimeError(  # noqa: TRY004
+            "Cannot reconcile Kraken open orders; refusing to continue"
+        )
+    try:
+        open_orders = fetch_open_orders()
+    except ccxt.BaseError as e:
+        raise RuntimeError(
+            "Cannot reconcile Kraken open orders; refusing to continue"
+        ) from e
+    if not isinstance(open_orders, list) or open_orders:
+        raise RuntimeError(
+            "Kraken has open or unrecognized orders; refusing to continue"
+        )
+
+
+def _fetch_live_balances(
+    context: PortfolioBootstrapContext,
+) -> tuple[float, dict[str, float]]:
+    """Read the free balances from the exchange and reject an invalid payload."""
+    config = context.config
+    balance = context.exchange.fetch_balance()
+    free_balances = balance.get('free', {})
+    if not isinstance(free_balances, dict):
+        raise TypeError("Kraken returned an invalid free-balance payload")
+    actual_cash, actual_holdings = extract_cash_and_holdings(
+        free_balances, config.base_currency)
+    balances = [actual_cash, *actual_holdings.values()]
+    if any(not math.isfinite(value) or value < 0 for value in balances):
+        raise ValueError("Kraken returned invalid live balances")
+    return actual_cash, actual_holdings
+
+
+def _require_reconciled_live_state(
+    initial_reconciliation: bool,
+    state_restored: bool,
+    expected: dict[str, float] | None,
+    actual_cash: float,
+    actual_holdings: dict[str, float],
+) -> None:
+    """Reject untracked exchange balances on the first live reconciliation."""
+    if initial_reconciliation:
+        if state_restored and expected is not None:
+            actual = {'cash': actual_cash, **actual_holdings}
+            if not _balances_match(expected, actual):
+                raise RuntimeError(
+                    "Persisted portfolio does not match Kraken balances; refusing to continue"
+                )
+        elif actual_holdings:
+            raise RuntimeError(
+                "Kraken has crypto balances but no reconciled live portfolio state; "
+                "refusing to continue"
+            )
+
+
+def _apply_live_balances(
+    portfolio: Any,
+    config: Any,
+    actual_cash: float,
+    actual_holdings: dict[str, float],
+    *,
+    log: logging.Logger = logger,
+) -> None:
+    """Commit validated balances to the portfolio and persist when required."""
+    portfolio.cash = actual_cash
+    portfolio.holdings = actual_holdings
+    portfolio.last_update = datetime.now()
+    if portfolio.strict_persistence:
+        portfolio.save_state()
+    log.info(
+        f"Portfolio balance updated. Cash: {portfolio.cash:.2f} {config.base_currency}, Holdings: {portfolio.holdings}")
 
 
 def _balances_match(expected: dict[str, float], actual: dict[str, float]) -> bool:
