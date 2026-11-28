@@ -13,18 +13,23 @@ from typing import Any
 
 import pytest
 
+import scripts.recommend_tuning_change as recommend_module
 from scripts.recommend_tuning_change import (
     Recommendation,
     _capital_step_hint,
     _coerce_value_for_type,
     _compare_acceptance,
+    _decide_mode,
     _enabled_parameters,
     _make_change,
     _parse_env,
+    _propose_first_change,
+    _record_acceptance,
     _resolve_phase,
     _state_load,
     _state_save,
     _to_float,
+    _tuning_gate,
     main,
     recommend,
 )
@@ -447,6 +452,183 @@ def test_recommendation_dataclass_defaults() -> None:
     assert rec.old_value is None
     assert rec.new_value is None
     assert rec.phase == "phase_1"
+
+
+# ---------------------------------------------------------------------------
+# recommend() stage helpers (split from the original inline body)
+# ---------------------------------------------------------------------------
+def test_record_acceptance_pass_counts_cycle_and_records_stable_params() -> None:
+    state = fresh_state(last_metrics={"profit_factor": 1.2, "avg_pnl": 4.0,
+                                      "max_drawdown_pct": 1.5},
+                        last_stable_params={"MIN_ENTRY_SCORE": 48.0})
+    updates: dict[str, Any] = {}
+    _record_acceptance(
+        POLICY,
+        {"MAX_HOLD_SECONDS": "300", "MIN_ENTRY_SCORE": "50"},
+        state,
+        {"profit_factor": 1.4, "avg_pnl": 5.0, "win_rate": 55.0,
+         "max_drawdown_pct": 1.4},
+        "phase_1",
+        updates,
+    )
+    assert updates["last_acceptance"]["result"] is True
+    assert updates["phase_1_successful_cycles"] == 1
+    # Stable params start from the previous baseline and are overwritten per name.
+    assert updates["last_stable_params"] == {
+        "MAX_HOLD_SECONDS": 300.0, "MIN_ENTRY_SCORE": 50.0}
+
+
+def test_record_acceptance_skips_counting_outside_phase_1() -> None:
+    state = fresh_state(last_metrics={"profit_factor": 1.2, "avg_pnl": 4.0,
+                                      "max_drawdown_pct": 1.5})
+    updates: dict[str, Any] = {}
+    _record_acceptance(
+        POLICY, {}, state,
+        {"profit_factor": 1.4, "avg_pnl": 5.0, "win_rate": 55.0,
+         "max_drawdown_pct": 1.4},
+        "phase_2", updates,
+    )
+    assert updates["last_acceptance"]["result"] is True
+    assert "phase_1_successful_cycles" not in updates
+    assert updates["last_stable_params"] == {}
+
+
+def test_record_acceptance_unknown_result_without_baseline() -> None:
+    updates: dict[str, Any] = {}
+    _record_acceptance(POLICY, {}, fresh_state(), HEALTHY_METRICS, "phase_1", updates)
+    assert updates["last_acceptance"] == {
+        "result": None,
+        "details": ["No previous metrics baseline available."],
+    }
+    assert "last_stable_params" not in updates
+
+
+@pytest.mark.parametrize(
+    ("verdict", "metrics", "expected"),
+    [
+        ("NO_GO", HEALTHY_METRICS, "scorecard verdict is NO_GO."),
+        ("GO", dict(HEALTHY_METRICS, max_drawdown_pct=3.5),
+         "hard drawdown breach (3.5000% > 3.0000%)."),
+        ("GO", {}, "scorecard metrics are missing in status JSON."),
+    ],
+)
+def test_tuning_gate_returns_blocking_recommendation(
+    verdict: str, metrics: dict[str, Any], expected: str
+) -> None:
+    updates = {"phase": "phase_1"}
+    curr_dd = _to_float(metrics.get("max_drawdown_pct"))
+    blocked = _tuning_gate(verdict, metrics, curr_dd, 3.0, "phase_1", updates)
+    assert blocked is not None
+    rec, returned_updates = blocked
+    assert rec.action == "no_change"
+    assert rec.reason == f"No tuning: {expected}"
+    assert returned_updates is updates
+
+
+def test_tuning_gate_allows_healthy_status() -> None:
+    assert _tuning_gate("GO", HEALTHY_METRICS, 1.0, 3.0, "phase_1", {}) is None
+
+
+def test_tuning_gate_verdict_compare_is_case_sensitive() -> None:
+    blocked = _tuning_gate("go", HEALTHY_METRICS, 1.0, 3.0, "phase_1", {})
+    assert blocked is not None
+    assert blocked[0].reason == "No tuning: scorecard verdict is go."
+
+
+@pytest.mark.parametrize(
+    ("avg", "pf", "win", "curr_dd", "expected"),
+    [
+        (5.0, 1.5, 55.0, 1.0, ("aggressive",
+                               "Performance is healthy; suggest slight growth-oriented step.")),
+        (5.0, 1.5, 55.0, None, ("aggressive",
+                                "Performance is healthy; suggest slight growth-oriented step.")),
+        (-2.0, 0.8, 40.0, 2.5, ("defensive",
+                                "Performance is weak; suggest safety-oriented step.")),
+        (0.0, 1.0, 50.0, 1.0, ("defensive",
+                               "Performance is weak; suggest safety-oriented step.")),
+    ],
+)
+def test_decide_mode_directions(
+    avg: float, pf: float, win: float, curr_dd: float | None, expected: tuple[str, str]
+) -> None:
+    assert _decide_mode(avg, pf, win, curr_dd, 3.0) == expected
+
+
+@pytest.mark.parametrize(
+    ("avg", "pf", "win", "curr_dd"),
+    [
+        (1.0, 1.1, 45.0, 1.0),   # pf below 1.2 and win below 50
+        (5.0, 1.5, 55.0, 2.5),   # drawdown above 70% of the hard limit
+        (1.0, 1.0, 50.0, None),  # avg positive but pf exactly 1.0 is not < 1.0
+    ],
+)
+def test_decide_mode_mixed_metrics_returns_none(
+    avg: float, pf: float, win: float, curr_dd: float | None
+) -> None:
+    assert _decide_mode(avg, pf, win, curr_dd, 3.0) is None
+
+
+def test_propose_first_change_records_recommendation() -> None:
+    updates: dict[str, Any] = {}
+    rec, returned = _propose_first_change(
+        POLICY, ["MAX_HOLD_SECONDS"], {"MAX_HOLD_SECONDS": "300"},
+        updates, "aggressive", "growth", "phase_1",
+    )
+    assert (rec.action, rec.parameter, rec.old_value, rec.new_value, rec.phase) == (
+        "propose_change", "MAX_HOLD_SECONDS", 300.0, 360.0, "phase_1")
+    assert rec.reason == "growth"
+    assert returned is updates
+    assert updates["last_recommendation"] == {
+        "parameter": "MAX_HOLD_SECONDS",
+        "old_value": 300.0,
+        "new_value": 360.0,
+        "mode": "aggressive",
+        "reason": "growth",
+        "created_utc": updates["last_recommendation"]["created_utc"],
+    }
+
+
+def test_propose_first_change_falls_back_to_no_change() -> None:
+    updates: dict[str, Any] = {}
+    rec, returned = _propose_first_change(
+        POLICY, ["UNKNOWN_PARAMETER"], {}, updates, "defensive", "safety", "phase_2")
+    assert rec.action == "no_change"
+    assert rec.reason == "No tunable parameter could be adjusted within configured bounds."
+    assert rec.phase == "phase_2"
+    assert returned is updates
+    assert "last_recommendation" not in updates
+
+
+def test_recommend_stages_run_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    for name in ("_record_acceptance", "_tuning_gate", "_decide_mode",
+                 "_propose_first_change"):
+        original = getattr(recommend_module, name)
+
+        def make_wrapper(_name: str, _original: Any) -> Any:
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                calls.append(_name)
+                return _original(*args, **kwargs)
+
+            return wrapper
+
+        monkeypatch.setattr(recommend_module, name, make_wrapper(name, original))
+    recommend(POLICY, status(), {"MAX_HOLD_SECONDS": "300"}, fresh_state())
+    assert calls == ["_record_acceptance", "_tuning_gate", "_decide_mode",
+                     "_propose_first_change"]
+
+
+def test_recommend_returns_gate_block_without_mode_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*_args: Any, **_kwargs: Any) -> Any:  # pragma: no cover - must not run
+        raise AssertionError("mode decision must not run when the gate blocks")
+
+    monkeypatch.setattr(recommend_module, "_decide_mode", boom)
+    monkeypatch.setattr(recommend_module, "_propose_first_change", boom)
+    rec, _updates = recommend(POLICY, status("NO_GO"), {}, fresh_state())
+    assert rec.action == "no_change"
+    assert "scorecard verdict is NO_GO" in rec.reason
 
 
 # ---------------------------------------------------------------------------

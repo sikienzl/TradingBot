@@ -330,6 +330,25 @@ a version heading is assigned when a release is prepared.
   exists. The commit stage is pinned for writing cash, holdings and
   `last_update`, for persisting only under `strict_persistence`, and for the
   exact log line.
+- `tests/test_recommend_tuning_change.py` pins the weekly recommender stage by
+  stage, so splitting `recommend()` cannot silently reorder a gate. The
+  acceptance stage is pinned for counting a successful cycle only in `phase_1`,
+  for seeding `last_stable_params` from the previous baseline rather than
+  replacing it, and for the `None` result when there is no baseline - which is
+  not a failure and therefore must not count. The gate stage is pinned for all
+  three blocking reasons with their exact rendered text, including the
+  four-decimal drawdown rendering, for returning the same `state_updates` object
+  it was handed instead of a copy, for letting a healthy status through, and for
+  the verdict compare being case-sensitive: a lowercase `go` blocks, because the
+  caller normalises the verdict before the gate and not inside it. The mode
+  stage is pinned for both directions, for a missing drawdown reading as healthy
+  rather than blocking, and for the mixed-metrics `None` at a profit factor
+  below 1.2, at a drawdown above 70% of the hard limit, and at a profit factor
+  of exactly 1.0. The proposal stage is pinned for the exact
+  `last_recommendation` record it writes, that the record appears only when a
+  change is actually proposed, and for the no-adjustable-parameter fallback. The
+  orchestrator is pinned for running the four stages in that order and for
+  returning a gate block without ever reaching the mode decision.
 
 ### Changed
 
@@ -604,6 +623,55 @@ a version heading is assigned when a release is prepared.
   against the original module and passed unchanged, and the new stage tests -
   with the four helper imports stripped - also passed against the original
   module, which shows they pin behaviour rather than structure.
+- The eighth hotspot comes out of that list, and it is the one hotspot outside
+  `src/`: `recommend()` in `scripts/recommend_tuning_change.py` decides, once a
+  week under the tuning timer, whether the bot may change its own parameters at
+  all. It sat at complexity 15: one body that recorded the previous cycle's
+  acceptance, refused a non-GO verdict, a hard drawdown breach or missing
+  metrics, read the three decision metrics, chose an aggressive or defensive
+  direction, and then walked the enabled parameters for the first one that could
+  actually move. It is now an orchestrator at complexity 4 over four stage
+  helpers - `_record_acceptance()` (5), `_tuning_gate()` (4), `_decide_mode()` (3)
+  and `_propose_first_change()` (5) - so the largest function in the module is
+  now `load_status()` at 10, which is exactly the limit and therefore needs no
+  exception entry. The stage order is unchanged, which is what keeps the
+  acceptance bookkeeping recorded even when a later gate blocks the cycle, and
+  every reason string, `Recommendation` shape and `state_updates` key is
+  unchanged, because `scripts/run_tuning_cycle.py`, `apply_tuning_recommendation.py`
+  and the tests quote them. The signature is untouched, since the tuning cycle
+  imports `recommend()` by name and the file itself stays a staged wrapper in the
+  Pi package. The exception entry is deleted and the `def` line loses its
+  `# noqa: C901`, taking the ratchet from 35 pinned hotspots to 34. Because the
+  four helpers only add signature and docstring boilerplate, the module grows
+  from 566 to 632 lines; `recommend_tuning_change.py` has no `LINE_CEILINGS`
+  entry, so no ceiling decision was needed.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split modules were loaded side by side and fed the same 300 000 sampled
+  `recommend()` calls (a 61 931 520-case grid over four hard-guardrail settings,
+  fourteen parameter sets including a zero, negative and missing step and an
+  unknown name, four acceptance-criteria shapes, six activation plans including
+  an empty phase and an unknown parameter, eight verdict spellings, sixteen
+  metric shapes including `None`, empty, a missing key, a non-numeric value and
+  an empty string, twelve env sets including unparseable and empty values, and
+  ten recommender states including both phases and a string cycle counter)
+  compared on the returned `(Recommendation, state_updates)` pair, serialised in
+  full, and on the raised exception with its type and message - zero mismatches
+  over two outcome classes, including 415 calls that raise `TypeError` on a
+  missing parameter bound on both sides. Each module's clock was replaced with a
+  call-order counter, so a different number or position of `_utc_now()` reads
+  would have been a mismatch. An AST inventory showed the same 59 string literals
+  on both sides and every original `return` expression still present. Because the
+  split stays inside one module, two stronger checks were possible: the four
+  helper bodies are byte-identical to the statement lists they replaced
+  (`ast.dump()`, with the windows found dynamically and shown to tile the
+  original twenty-four-statement body as 5 + 3 + 4 + 1 + 3 statements), and the
+  orchestrator with its four calls replaced by those statement lists is
+  byte-identical to the original function body, signature included - the only
+  normalisation being the mixed-metrics `else` branch, which returns `None` from
+  the mode helper and is re-injected at the call site for the comparison. The 59
+  tests that existed before the split were then run against the original module
+  copy and passed unchanged, and the 78 tests of the working copy pass against
+  the split module, which shows they pin behaviour rather than structure.
 
 ## v1.0.33 - 2026-11-27
 
