@@ -18,7 +18,12 @@ from src.execution_service import (
     TERMINAL_ORDER_STATUSES,
     EntryHooks,
     RealTradeHooks,
+    _account_terminal_response,
+    _cancel_pending_order,
+    _confirmed_fill_with_fallback,
+    _refresh_until_terminal,
     confirm_order_fill,
+    confirm_order_fill_record,
     execute_real_trade,
     open_new_positions,
     order_fill_details,
@@ -91,6 +96,38 @@ class _ExchangeStub:
         if self.order_error:
             raise self.order_error
         return self.sell_order
+
+
+class _FillExchangeStub:
+    """Exchange stand-in for the fill-confirmation state machine.
+
+    Records the exact ``cancel_order`` / ``fetch_order`` call sequence and can be
+    configured to raise on either side, so the cancel-error chaining stays pinned.
+    """
+
+    def __init__(
+        self,
+        *,
+        cancel_error: Exception | None = None,
+        fetch_result: Any = None,
+        fetch_error: Exception | None = None,
+    ) -> None:
+        self.cancel_error = cancel_error
+        self.fetch_result = fetch_result
+        self.fetch_error = fetch_error
+        self.calls: list[tuple[Any, ...]] = []
+
+    def cancel_order(self, order_id: Any, symbol: str) -> dict[str, Any]:
+        self.calls.append(("cancel_order", order_id, symbol))
+        if self.cancel_error is not None:
+            raise self.cancel_error
+        return {"id": order_id, "status": "canceled"}
+
+    def fetch_order(self, order_id: Any, symbol: str) -> Any:
+        self.calls.append(("fetch_order", order_id, symbol))
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        return self.fetch_result
 
 
 class _Recorder:
@@ -225,6 +262,337 @@ def test_confirm_order_fill_needs_an_order_id_for_an_unconfirmed_response():
             requested_amount=1.0,
             fallback_price=100.0,
         )
+
+
+# ---------------------------------------------------------------------------
+# Fill confirmation state machine - pinned behaviour of the extracted stages
+# ---------------------------------------------------------------------------
+def _terminal_order(**overrides) -> dict[str, Any]:
+    order: dict[str, Any] = {
+        "id": "order-1",
+        "status": "closed",
+        "filled": 1.0,
+        "average": 100.0,
+        "cost": 100.0,
+    }
+    order.update(overrides)
+    return order
+
+
+def _refreshed_order(**overrides) -> dict[str, Any]:
+    order: dict[str, Any] = {
+        "id": "order-1",
+        "status": "closed",
+        "filled": 0.75,
+        "average": 101.0,
+        "cost": 75.75,
+    }
+    order.update(overrides)
+    return order
+
+
+def test_record_returns_the_original_order_for_a_terminal_response():
+    exchange = _FillExchangeStub(fetch_result=_refreshed_order())
+    order = _terminal_order()
+
+    filled, average, cost, used = confirm_order_fill_record(
+        exchange, order, "BTC/EUR", requested_amount=1.0, fallback_price=99.0)
+
+    assert (filled, average, cost) == (1.0, 100.0, 100.0)
+    assert used is order
+    assert exchange.calls == []
+
+
+@pytest.mark.parametrize("status", sorted(TERMINAL_ORDER_STATUSES))
+def test_record_accounts_every_terminal_status_without_refreshing(status):
+    exchange = _FillExchangeStub()
+    filled, average, cost, used = confirm_order_fill_record(
+        exchange, _terminal_order(status=status), "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert (filled, average, cost, used["status"]) == (1.0, 100.0, 100.0, status)
+    assert exchange.calls == []
+
+
+def test_record_treats_a_mixed_case_terminal_status_as_terminal():
+    exchange = _FillExchangeStub()
+    filled, average, cost, used = confirm_order_fill_record(
+        exchange, _terminal_order(status="CLOSED"), "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert (filled, average, cost) == (1.0, 100.0, 100.0)
+    assert used["status"] == "CLOSED"
+    assert exchange.calls == []
+
+
+def test_record_needs_an_order_id_when_a_terminal_response_has_no_fill_details():
+    exchange = _FillExchangeStub()
+    with pytest.raises(ValueError) as excinfo:
+        confirm_order_fill_record(
+            exchange, {"status": "closed", "filled": 0.0}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=100.0)
+
+    assert str(excinfo.value) == (
+        "Terminal order response has no usable fill details or order ID."
+    )
+    assert isinstance(excinfo.value.__cause__, ValueError)
+    assert str(excinfo.value.__cause__) == (
+        "Exchange order response contains invalid fill details."
+    )
+    assert exchange.calls == []
+
+
+@pytest.mark.parametrize("order_id", [None, "", 0])
+def test_record_rejects_a_terminal_response_without_usable_id_or_fill(order_id):
+    order = {"status": "closed", "filled": 0.0}
+    if order_id is not None:
+        order["id"] = order_id
+    with pytest.raises(ValueError, match="no usable fill details or order ID"):
+        confirm_order_fill_record(
+            _FillExchangeStub(), order, "BTC/EUR",
+            requested_amount=1.0, fallback_price=100.0)
+
+
+def test_record_refreshes_a_broken_terminal_response_without_cancelling():
+    exchange = _FillExchangeStub(fetch_result=_refreshed_order())
+    filled, average, cost, used = confirm_order_fill_record(
+        exchange, _terminal_order(filled=0.0), "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert (filled, average, cost) == (0.75, 101.0, 75.75)
+    assert used is exchange.fetch_result
+    assert exchange.calls == [("fetch_order", "order-1", "BTC/EUR")]
+
+
+def test_record_needs_an_order_id_for_an_unconfirmed_response():
+    with pytest.raises(ValueError) as excinfo:
+        confirm_order_fill_record(
+            _FillExchangeStub(), {"status": "open", "amount": 1.0}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=100.0)
+
+    assert str(excinfo.value) == "Unconfirmed order response has no usable order ID."
+    assert excinfo.value.__cause__ is None
+
+
+def test_record_needs_an_exchange_for_an_unconfirmed_response():
+    with pytest.raises(ValueError, match="no usable order ID"):
+        confirm_order_fill_record(
+            None, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=100.0)
+
+
+@pytest.mark.parametrize("order", [None, "not a dict", 7, ["list"]])
+def test_record_rejects_a_non_object_order_response(order):
+    with pytest.raises(TypeError, match="not an object"):
+        confirm_order_fill_record(
+            _FillExchangeStub(), order, "BTC/EUR",
+            requested_amount=1.0, fallback_price=100.0)
+
+
+def test_record_cancel_is_skipped_for_a_terminal_response():
+    exchange = _FillExchangeStub(
+        cancel_error=ccxt.ExchangeError("must not be called"),
+        fetch_result=_refreshed_order(),
+    )
+    confirm_order_fill_record(
+        exchange, _terminal_order(filled=0.0), "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert exchange.calls == [("fetch_order", "order-1", "BTC/EUR")]
+
+
+@pytest.mark.parametrize("error", [ccxt.OrderNotFound("gone"), ccxt.InvalidOrder("bad")])
+def test_record_ignores_order_level_cancel_errors(error):
+    exchange = _FillExchangeStub(cancel_error=error, fetch_result=_refreshed_order())
+    filled, average, cost, _ = confirm_order_fill_record(
+        exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert (filled, average, cost) == (0.75, 101.0, 75.75)
+    assert exchange.calls == [
+        ("cancel_order", "order-1", "BTC/EUR"),
+        ("fetch_order", "order-1", "BTC/EUR"),
+    ]
+
+
+@pytest.mark.parametrize("error", [ccxt.NetworkError("net"), ccxt.ExchangeError("no")])
+def test_record_keeps_a_cancel_error_as_the_cause_of_a_non_terminal_refresh(error):
+    exchange = _FillExchangeStub(
+        cancel_error=error,
+        fetch_result={"id": "order-1", "status": "open", "filled": 0.5},
+    )
+    with pytest.raises(ValueError, match="remains non-terminal") as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert excinfo.value.__cause__ is error
+    assert str(excinfo.value) == (
+        "Order order-1 remains non-terminal (open); "
+        "fill state is not safe to account."
+    )
+
+
+def test_record_reports_an_unknown_status_when_refresh_reports_none():
+    exchange = _FillExchangeStub(
+        fetch_result={"id": "order-1", "status": None, "filled": 0.5},
+    )
+    with pytest.raises(ValueError) as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert str(excinfo.value) == (
+        "Order order-1 remains non-terminal (none); "
+        "fill state is not safe to account."
+    )
+    assert excinfo.value.__cause__ is None
+
+
+@pytest.mark.parametrize("error", [ccxt.NetworkError("net"), ccxt.ExchangeError("no")])
+def test_record_wraps_a_refresh_failure_with_the_refresh_message(error):
+    exchange = _FillExchangeStub(fetch_error=error)
+    with pytest.raises(ValueError) as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert str(excinfo.value) == (
+        "Could not refresh order order-1 to confirm its final state."
+    )
+    assert excinfo.value.__cause__ is error
+
+
+def test_record_propagates_an_unexpected_cancel_error_unwrapped():
+    exchange = _FillExchangeStub(
+        cancel_error=RuntimeError("boom"), fetch_result=_refreshed_order())
+    with pytest.raises(RuntimeError, match="boom") as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert excinfo.value.__cause__ is None
+    assert exchange.calls == [("cancel_order", "order-1", "BTC/EUR")]
+
+
+@pytest.mark.parametrize("refreshed", [None, "nope", 5, ["not", "a", "dict"]])
+def test_record_rejects_a_non_object_refresh(refreshed):
+    exchange = _FillExchangeStub(fetch_result=refreshed)
+    with pytest.raises(TypeError) as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert str(excinfo.value) == "Order order-1 refresh returned an invalid response."
+
+
+def test_record_cannot_recover_a_broken_terminal_response_by_re_reading_it():
+    # A terminal response with usable details is accounted before any refresh, so
+    # the fallback re-read of the original order can only see the same broken
+    # payload it already rejected - the branch can never succeed.
+    exchange = _FillExchangeStub(
+        fetch_result={"id": "order-1", "status": "closed", "filled": 0.0})
+    with pytest.raises(ValueError, match="no usable confirmed fill details"):
+        confirm_order_fill_record(
+            exchange, _terminal_order(filled="not a number"), "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert exchange.calls == [("fetch_order", "order-1", "BTC/EUR")]
+
+
+def test_record_raises_when_both_terminal_and_refresh_are_unusable():
+    exchange = _FillExchangeStub(
+        fetch_result={"id": "order-1", "status": "closed", "filled": 0.0})
+    with pytest.raises(ValueError) as excinfo:
+        confirm_order_fill_record(
+            exchange, _terminal_order(filled=0.0), "BTC/EUR",
+            requested_amount=1.0, fallback_price=99.0)
+
+    assert str(excinfo.value) == (
+        "Order order-1 has no usable confirmed fill details."
+    )
+    assert isinstance(excinfo.value.__cause__, ValueError)
+    assert str(excinfo.value.__cause__) == (
+        "Exchange order response contains invalid fill details."
+    )
+
+
+def test_record_does_not_fall_back_for_a_non_terminal_response():
+    exchange = _FillExchangeStub(
+        fetch_result={"id": "order-1", "status": "closed", "filled": 0.0})
+    with pytest.raises(ValueError, match="no usable confirmed fill details") as excinfo:
+        confirm_order_fill_record(
+            exchange, {"id": "order-1", "status": "open", "filled": 1.0,
+                       "average": 100.0, "cost": 100.0},
+            "BTC/EUR", requested_amount=1.0, fallback_price=99.0)
+
+    assert excinfo.value.__cause__ is not None
+    assert str(excinfo.value.__cause__) == (
+        "Exchange order response contains invalid fill details."
+    )
+    # The pending response is cancelled before it is refreshed, and the usable
+    # details of the original response are deliberately not reused.
+    assert exchange.calls == [
+        ("cancel_order", "order-1", "BTC/EUR"),
+        ("fetch_order", "order-1", "BTC/EUR"),
+    ]
+
+
+def test_confirm_order_fill_delegates_to_the_record_variant():
+    exchange = _FillExchangeStub(fetch_result=_refreshed_order())
+    details = confirm_order_fill(
+        exchange, {"id": "order-1", "status": "open"}, "BTC/EUR",
+        requested_amount=1.0, fallback_price=99.0)
+
+    assert details == (0.75, 101.0, 75.75)
+
+
+def test_account_terminal_response_reports_status_id_and_fill():
+    order = _terminal_order()
+    status, order_id, fill = _account_terminal_response(order, None, 1.0, 99.0)
+
+    assert (status, order_id) == ("closed", None)
+    assert fill == (1.0, 100.0, 100.0, order)
+
+    broken = {"id": "order-2", "status": "open", "amount": 1.0}
+    status, order_id, fill = _account_terminal_response(
+        broken, _FillExchangeStub(), 1.0, 99.0)
+    assert (status, order_id, fill) == ("open", "order-2", None)
+
+
+def test_account_terminal_response_raises_for_a_broken_terminal_without_id():
+    with pytest.raises(ValueError, match="no usable fill details or order ID"):
+        _account_terminal_response(
+            {"status": "rejected", "filled": 0.0}, None, 1.0, 99.0)
+
+
+def test_cancel_pending_order_is_a_no_op_for_a_terminal_status():
+    exchange = _FillExchangeStub(cancel_error=ccxt.ExchangeError("must not run"))
+
+    assert _cancel_pending_order(exchange, "order-1", "BTC/EUR", "closed") is None
+    assert exchange.calls == []
+
+    error = ccxt.NetworkError("net")
+    pending = _FillExchangeStub(cancel_error=error)
+    assert _cancel_pending_order(pending, "order-1", "BTC/EUR", "open") is error
+    assert pending.calls == [("cancel_order", "order-1", "BTC/EUR")]
+
+
+def test_refresh_until_terminal_returns_a_terminal_refresh():
+    refreshed = _refreshed_order()
+    exchange = _FillExchangeStub(fetch_result=refreshed)
+
+    assert _refresh_until_terminal(exchange, "order-1", "BTC/EUR", None) is refreshed
+    assert exchange.calls == [("fetch_order", "order-1", "BTC/EUR")]
+
+
+def test_confirmed_fill_with_fallback_prefers_the_refresh():
+    refreshed = _refreshed_order()
+    original = _terminal_order()
+    result = _confirmed_fill_with_fallback(
+        refreshed, original, "open", "order-1", 1.0, 99.0)
+
+    assert result == (0.75, 101.0, 75.75, refreshed)
 
 
 # ---------------------------------------------------------------------------
