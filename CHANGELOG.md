@@ -5,6 +5,72 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Added
+
+- `src/alert_relay_preflight.py`, a read-only layer-1 module that answers the
+  question the alerting path could not answer before: is the relay actually
+  wired, and can it deliver? The relay unit ships in the repository and the
+  installer enables it, but the release archive deliberately carries no receiver
+  credential, so a broken alerting path was discovered only when an alert fired.
+  The module reads the root-owned relay env file and the Alertmanager template
+  without ever exposing the webhook secret - it reports only whether a URL is
+  configured plus its scheme and host - and returns fail-closed findings for a
+  missing env file, an unexpected owner or mode, a placeholder or non-HTTPS URL,
+  a relay port that the relay unit and the Alertmanager receiver disagree on,
+  and a receiver that is not wired to the loopback relay at all. An unreadable
+  env file is reported as absent rather than partially trusted.
+- An optional delivery probe in the same module: with `--probe` or
+  `TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1` it POSTs one synthetic Alertmanager
+  payload with a distinctive alert name to the loopback relay and requires a
+  2xx, which is the only delivery evidence the repository can produce without a
+  real receiver. The probe is opt-in because it is an outbound HTTPS request, and
+  the configured secret is never copied into the request body.
+- `scripts/check_alert_relay_config.py`, an on-demand CLI that prints the
+  findings without secrets and exits `0` (coherent), `1` (configuration
+  findings) or `2` (the configuration is coherent but delivery failed).
+  `--expect-owner` and `--expect-mode` let an operator state the intended
+  ownership instead of the tool guessing, and `--json` plus `--report-file` /
+  `--no-report` control the machine-readable output.
+- `deploy/alert-relay-preflight.service`/`.timer`, a daily 04:10 read-only check
+  under `ProtectSystem=strict` with a single `ReadWritePaths` for its marker. The
+  unit declares `SuccessExitStatus=0 1 2` on purpose: a finding is data for the
+  marker, not a failed systemd unit, so the alert comes from the metric rather
+  than from unit state.
+- The check publishes a `src.task_status` marker at
+  `results/alert_relay/latest_status.env` and the Pi health unit lists
+  `alert_relay_preflight` as its fifth task, so the existing
+  `TradingScheduledTaskFailed/MarkerMissing/Stale` rules already cover a check
+  that fails or never runs. The new 35th rule
+  `TradingAlertRelayPreflightFailed`
+  (`trading_task_last_exit_code{task="alert_relay_preflight"} != 0`, `for: 30m`,
+  critical) names the broken wiring itself.
+- `scripts/install_monitoring_pi.sh` creates the marker directory and runs the
+  check once without probing after enabling the relay, printing the findings as
+  advisory output; a fresh install therefore reports an unconfigured receiver
+  immediately instead of staying silent until the first real alert.
+- `tests/test_check_alert_relay_config.py` covers the env-file reader, every
+  finding code, the owner/mode comparison against the real account database,
+  the Alertmanager receiver scan, the probe transport (204 accepted, 4xx/5xx,
+  `URLError`, oversized error bodies), atomic marker round-trips, and the CLI
+  exit codes and JSON shape. Ownership expectations are asserted through
+  `expected_owner` so the suite is deterministic under both root and
+  unprivileged runners.
+
+### Changed
+
+- `docs/MONITORING.md` gained an *Alert relay preflight* section, the
+  `alert_relay_preflight` task entry and a pointer replacing the previous advice
+  to "test delivery with a staging receiver"; `SERVER_README.md` and
+  `docs/ARCHITECTURE_AUDIT.md` describe the same capability, keeping observed
+  deployment state separate from intended behaviour.
+- The Pi release staging list in `.github/workflows/release.yml` now ships the
+  new script, module and both units and marks them release-blocking, and
+  `.github/scripts/tests/test_pi_package_manifest.py` asserts the two units are
+  staged, so the check is present in the published package rather than only in
+  the repository. The cluster archive already includes every `src/` module and
+  `scripts/` file, so no cluster-side packaging change was needed and cluster
+  behaviour is unchanged.
+
 ## v1.0.34 - 2026-11-28
 
 ### Added

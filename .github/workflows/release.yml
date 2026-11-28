@@ -85,6 +85,7 @@ jobs:
              scripts/prune_jsonl_stores.py \
              scripts/manage_model_release.py \
              scripts/alert_webhook_relay.py \
+             scripts/check_alert_relay_config.py \
              scripts/daily_dryrun_review.py \
              scripts/run_daily_dryrun_review.sh \
              "${PKG}/scripts/"
@@ -106,6 +107,8 @@ jobs:
              deploy/alertmanager.yml \
              deploy/trading-operational-health.service \
              deploy/trading-operational-health.timer \
+             deploy/alert-relay-preflight.service \
+             deploy/alert-relay-preflight.timer \
              deploy/fill-reconciliation.service \
              deploy/fill-reconciliation.timer \
              deploy/jsonl-retention.service \
@@ -168,6 +171,10 @@ jobs:
             "${PKG}/deploy/research-signal.timer"
             "${PKG}/deploy/trading-operational-health.service"
             "${PKG}/deploy/trading-operational-health.timer"
+            "${PKG}/deploy/alert-relay-preflight.service"
+            "${PKG}/deploy/alert-relay-preflight.timer"
+            "${PKG}/scripts/check_alert_relay_config.py"
+            "${PKG}/src/alert_relay_preflight.py"
             "${PKG}/deploy/fill-reconciliation.service"
             "${PKG}/deploy/fill-reconciliation.timer"
             "${PKG}/deploy/jsonl-retention.service"

@@ -306,3 +306,13 @@ groups:
         annotations:
           summary: "Active model release artifacts do not match their manifest"
           description: "A shipped CPU or Hailo artifact was replaced, truncated, or edited after promotion, so the checksums in the release manifest no longer describe what the bot loads. Roll back to the last known-good release."
+
+      - alert: TradingAlertRelayPreflightFailed
+        expr: trading_task_last_exit_code{task="alert_relay_preflight"} != 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alert delivery path is not usable"
+          description: "The alert relay preflight exited {{ $value }}: 1 means /etc/trading-alert-relay.env or the Alertmanager webhook wiring is wrong (a placeholder URL, a wrong file mode, or a receiver URL that does not match the relay port), 2 means the relay rejected the synthetic test alert so the private receiver is unreachable. Until this clears, no alert in this file can reach an operator. results/alert_relay/latest_status.env records the codes."
+

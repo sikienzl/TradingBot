@@ -1,0 +1,31 @@
+[Unit]
+Description=Trading Bot - Verify the alert relay configuration and Alertmanager wiring
+# Read-only by design: this unit reads the relay environment file and the
+# Alertmanager config and writes only its own status marker. It never edits
+# either file, never restarts the relay and never contacts the exchange.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=trading
+Group=trading
+WorkingDirectory=/opt/trading_2
+Environment=PYTHONPATH=/opt/trading_2
+Environment=TRADING_ALERT_RELAY_ENV_FILE=/etc/trading-alert-relay.env
+Environment=TRADING_ALERTMANAGER_CONFIG=/etc/alertmanager/alertmanager.yml
+Environment=TRADING_ALERT_RELAY_PREFLIGHT_REPORT=/opt/trading_2/results/alert_relay/latest_status.env
+# Probing posts a real notification to the private receiver, so it is opt-in:
+# set TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1 in a drop-in when the receiver is
+# meant to receive test alerts. Left off, the unit only checks configuration.
+# Environment=TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1
+ExecStart=/opt/trading_2/.venv/bin/python -m scripts.check_alert_relay_config
+# 1 means "a configuration finding" and 2 means "the relay rejected the test
+# alert"; both are operator findings, not unit failures. The alerts read the
+# marker, so keeping the unit clean separates "the timer is broken" from
+# "alerts cannot be delivered".
+SuccessExitStatus=0 1 2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/trading_2/results/alert_relay

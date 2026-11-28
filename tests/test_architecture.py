@@ -37,6 +37,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
     1: (
         "ai_copilot_log",
         "ai_copilot_service",
+        "alert_relay_preflight",
         "analyze_trade_journal",
         "analytics",
         "backtesting",

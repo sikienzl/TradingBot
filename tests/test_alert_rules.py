@@ -306,6 +306,9 @@ NEW_ALERTS = {
         "and trading_model_release_present == 0"
     ),
     "TradingModelReleaseArtifactMismatch": "trading_model_release_artifacts_ok == 0",
+    "TradingAlertRelayPreflightFailed": (
+        'trading_task_last_exit_code{task="alert_relay_preflight"} != 0'
+    ),
 }
 
 
