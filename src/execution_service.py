@@ -72,7 +72,117 @@ def order_fill_details(
     return filled, average, cost
 
 
-def confirm_order_fill_record(  # noqa: C901
+def _account_terminal_response(
+    order: dict[str, Any],
+    exchange: Any,
+    requested_amount: float,
+    fallback_price: float,
+) -> tuple[str, Any, tuple[float, float, float, dict[str, Any]] | None]:
+    """Classify the response and account an already terminal order.
+
+    Returns ``(status, order_id, fill)``. ``fill`` is the accounted result of a
+    terminal response; ``order_id`` is the handle a non-terminal response has to
+    be refreshed with.
+    """
+    status = str(order.get("status", "")).lower()
+    terminal_statuses = TERMINAL_ORDER_STATUSES
+    if status in terminal_statuses:
+        try:
+            filled, average, cost = order_fill_details(
+                order, requested_amount, fallback_price)
+            return status, None, (filled, average, cost, order)
+        except (TypeError, ValueError) as exc:
+            order_id = order.get("id")
+            if not order_id:
+                raise ValueError(
+                    "Terminal order response has no usable fill details or order ID."
+                ) from exc
+    else:
+        order_id = order.get("id")
+        if not order_id or exchange is None:
+            raise ValueError(
+                "Unconfirmed order response has no usable order ID."
+            )
+    return status, order_id, None
+
+
+def _cancel_pending_order(
+    exchange: Any,
+    order_id: Any,
+    symbol: str,
+    status: str,
+) -> Exception | None:
+    """Best-effort cancel of a non-terminal order, returning the cancel error."""
+    cancel_error = None
+    if status not in TERMINAL_ORDER_STATUSES:
+        try:
+            exchange.cancel_order(order_id, symbol)
+        except (ccxt.OrderNotFound, ccxt.InvalidOrder):
+            pass
+        except (ccxt.NetworkError, ccxt.ExchangeError) as exc:
+            cancel_error = exc
+    return cancel_error
+
+
+def _refresh_until_terminal(
+    exchange: Any,
+    order_id: Any,
+    symbol: str,
+    cancel_error: Exception | None,
+) -> dict[str, Any]:
+    """Re-read the order and require a terminal status before accounting it."""
+    try:
+        refreshed_order = exchange.fetch_order(order_id, symbol)
+    except (ccxt.NetworkError, ccxt.ExchangeError) as exc:
+        raise ValueError(
+            f"Could not refresh order {order_id} to confirm its final state."
+        ) from exc
+
+    if not isinstance(refreshed_order, dict):
+        raise TypeError(f"Order {order_id} refresh returned an invalid response.")
+    refreshed_status = str(refreshed_order.get("status", "")).lower()
+    if refreshed_status not in TERMINAL_ORDER_STATUSES:
+        error = ValueError(
+            f"Order {order_id} remains non-terminal ({refreshed_status or 'unknown'}); "
+            "fill state is not safe to account."
+        )
+        if cancel_error:
+            raise error from cancel_error
+        raise error
+    return refreshed_order
+
+
+def _confirmed_fill_with_fallback(
+    refreshed_order: dict[str, Any],
+    order: dict[str, Any],
+    status: str,
+    order_id: Any,
+    requested_amount: float,
+    fallback_price: float,
+) -> tuple[float, float, float, dict[str, Any]]:
+    """Account the refreshed order, falling back to the original terminal one."""
+    try:
+        filled, average, cost = order_fill_details(
+            refreshed_order, requested_amount, fallback_price)
+        return filled, average, cost, refreshed_order
+    except (TypeError, ValueError) as exc:
+        if status in TERMINAL_ORDER_STATUSES:
+            try:
+                filled, average, cost = order_fill_details(
+                    order, requested_amount, fallback_price)
+                return filled, average, cost, order
+            except (TypeError, ValueError):
+                pass
+        else:
+            raise ValueError(
+                f"Order {order_id} has no usable confirmed fill details."
+            ) from exc
+        raise ValueError(
+            f"Order {order_id} has no usable confirmed fill details."
+        ) from exc
+
+
+def confirm_order_fill_record(
     exchange: Any,
     order: dict[str, Any],
     symbol: str,
@@ -89,73 +199,14 @@ def confirm_order_fill_record(  # noqa: C901
     """
     if not isinstance(order, dict):
         raise TypeError("Exchange order response is not an object.")
-    status = str(order.get("status", "")).lower()
-    terminal_statuses = TERMINAL_ORDER_STATUSES
-    if status in terminal_statuses:
-        try:
-            filled, average, cost = order_fill_details(
-                order, requested_amount, fallback_price)
-            return filled, average, cost, order
-        except (TypeError, ValueError) as exc:
-            order_id = order.get("id")
-            if not order_id:
-                raise ValueError(
-                    "Terminal order response has no usable fill details or order ID."
-                ) from exc
-    else:
-        order_id = order.get("id")
-        if not order_id or exchange is None:
-            raise ValueError(
-                "Unconfirmed order response has no usable order ID."
-            )
-
-    cancel_error = None
-    if status not in terminal_statuses:
-        try:
-            exchange.cancel_order(order_id, symbol)
-        except (ccxt.OrderNotFound, ccxt.InvalidOrder):
-            pass
-        except (ccxt.NetworkError, ccxt.ExchangeError) as exc:
-            cancel_error = exc
-
-    try:
-        refreshed_order = exchange.fetch_order(order_id, symbol)
-    except (ccxt.NetworkError, ccxt.ExchangeError) as exc:
-        raise ValueError(
-            f"Could not refresh order {order_id} to confirm its final state."
-        ) from exc
-
-    if not isinstance(refreshed_order, dict):
-        raise TypeError(f"Order {order_id} refresh returned an invalid response.")
-    refreshed_status = str(refreshed_order.get("status", "")).lower()
-    if refreshed_status not in terminal_statuses:
-        error = ValueError(
-            f"Order {order_id} remains non-terminal ({refreshed_status or 'unknown'}); "
-            "fill state is not safe to account."
-        )
-        if cancel_error:
-            raise error from cancel_error
-        raise error
-
-    try:
-        filled, average, cost = order_fill_details(
-            refreshed_order, requested_amount, fallback_price)
-        return filled, average, cost, refreshed_order
-    except (TypeError, ValueError) as exc:
-        if status in terminal_statuses:
-            try:
-                filled, average, cost = order_fill_details(
-                    order, requested_amount, fallback_price)
-                return filled, average, cost, order
-            except (TypeError, ValueError):
-                pass
-        else:
-            raise ValueError(
-                f"Order {order_id} has no usable confirmed fill details."
-            ) from exc
-        raise ValueError(
-            f"Order {order_id} has no usable confirmed fill details."
-        ) from exc
+    status, order_id, fill = _account_terminal_response(
+        order, exchange, requested_amount, fallback_price)
+    if fill is not None:
+        return fill
+    cancel_error = _cancel_pending_order(exchange, order_id, symbol, status)
+    refreshed_order = _refresh_until_terminal(exchange, order_id, symbol, cancel_error)
+    return _confirmed_fill_with_fallback(
+        refreshed_order, order, status, order_id, requested_amount, fallback_price)
 
 
 def confirm_order_fill(

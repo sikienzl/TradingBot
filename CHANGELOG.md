@@ -257,6 +257,30 @@ a version heading is assigned when a release is prepared.
   candidate that fails both MACD and momentum reports the momentum reason. The
   recommendation comparison is pinned as an exact string, so a non-string or a
   differently cased recommendation is treated as "not a down-trend candidate".
+- `tests/test_execution_service.py` pins the fill-confirmation state machine
+  stage by stage, so splitting `confirm_order_fill_record()` cannot silently
+  reorder the exchange calls: a terminal response is accounted from its own
+  fill details before anything is refreshed, and that holds for every status in
+  `TERMINAL_ORDER_STATUSES` and for a mixed-case spelling of one. A terminal
+  response without usable details is only recoverable through its order ID, so
+  `None`, `""` and `0` all raise instead of being treated as an ID, and a
+  pending response without an ID or without an exchange raises the same "no
+  usable order ID" message. The cancel step is pinned as skipped for a terminal
+  status, as silent for `OrderNotFound` and `InvalidOrder`, and as a stored
+  cause for a network or exchange error, which is what makes a later
+  non-terminal refresh report the failed cancel as `__cause__`; an unexpected
+  error from `cancel_order` is deliberately not wrapped. The refresh step is
+  pinned for its own message on a fetch failure, for rejecting a non-object
+  response, and for the exact non-terminal text - which renders a missing
+  status as `(none)`, because `str(None)` is a truthy string and never reaches
+  the `unknown` fallback. The fill step is pinned for preferring the refreshed
+  order, for falling back to the original response only while the refreshed one
+  is unusable, and for raising when both are unusable, and the unreachable
+  variant is pinned too: a terminal response that is already usable returns
+  before the refresh, so re-reading a broken terminal response cannot recover
+  it. `order_fill_details()` is pinned as permissive for a refresh that omits
+  fill fields, since the requested amount and the fallback price fill the gap,
+  which is why an unusable refresh fixture has to state `filled: 0.0`.
 
 ### Changed
 
@@ -399,6 +423,46 @@ a version heading is assigned when a release is prepared.
   body, docstring included. The new tests were then run against the original
   module and passed unchanged, which shows they pin behaviour rather than
   structure.
+- The fifth hotspot comes out of that list, and it is the path that decides
+  whether an exchange order response may be booked as a fill at all.
+  `confirm_order_fill_record()` in `src/execution_service.py` sat at complexity
+  16: one body that classified the response status, tried to account a terminal
+  response, cancelled a pending one, refreshed it until terminal and only then
+  read the confirmed fill, with a fallback to the original response. It is now
+  an orchestrator at complexity 3 over four stage helpers -
+  `_account_terminal_response()` (5), `_cancel_pending_order()` (4),
+  `_refresh_until_terminal()` (5) and `_confirmed_fill_with_fallback()` (4) -
+  so the largest function in the module is now `_open_candidate_positions()` at
+  9. The stage order is unchanged, which is what keeps the free re-read of an
+  already terminal response ahead of a cancel, and every exception message and
+  `__cause__` chain is unchanged, because the bot log and the tests quote them.
+  The exception entry is deleted and the `def` line never needed a `# noqa`,
+  taking the ratchet from 38 pinned hotspots to 37. Because the four helpers
+  only add signature and docstring boilerplate, the module grows from 751 to
+  802 lines, so `LINE_CEILINGS["execution_service.py"]` is raised to 802 as an
+  explicit decision recorded in `tests/test_architecture.py`: the cyclomatic
+  ratchet, not the line budget, is the meaningful bound for this file.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split modules were loaded side by side and fed the same 121 854
+  confirmation calls (every status in `TERMINAL_ORDER_STATUSES` plus `open`,
+  `closed` variants, mixed case and a missing status, fill details valid,
+  missing, `NaN` and non-numeric, order ID present, `None`, `""` and `0`,
+  exchange absent, cancel raising nothing, `OrderNotFound`, `InvalidOrder`,
+  `NetworkError`, `ExchangeError` or `RuntimeError`, refresh returning a
+  terminal order, a non-terminal order, `None`, a non-object, or raising a
+  network or exchange error, cross-producted across the cancel outcomes)
+  compared on the returned `(filled, average, cost, order)` tuple, on which
+  order payload was accounted, on the exchange call sequence and on the raised
+  exception and its full `__cause__` chain - zero mismatches over 12 distinct
+  outcomes. An AST inventory showed the same seven raise-site message templates
+  on both sides. Because the split stays inside one module, two stronger checks
+  were possible: each helper body is byte-identical to the statement list it
+  replaced (`ast.dump()`, with the four moved windows found dynamically and
+  shown to tile the original twelve-statement body exactly), and the
+  orchestrator with its four calls replaced by those statement lists is
+  byte-identical to the original function body, docstring included. The new
+  tests were then run against the original module and passed unchanged, which
+  shows they pin behaviour rather than structure.
 
 ## v1.0.33 - 2026-11-27
 

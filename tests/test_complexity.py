@@ -75,7 +75,6 @@ EXCEPTIONS: dict[str, int] = {
     "src/ai_copilot_service.py::can_run_ai_copilot": 12,
     "src/analyze_trade_journal.py::summarize": 12,
     "src/backtesting.py::Backtester.run": 12,
-    "src/execution_service.py::confirm_order_fill_record": 16,
     "src/execution_service.py::execute_real_trade": 15,
     "src/export_pnl_metrics.py::read_ai_copilot_usage": 11,
     "src/fill_reconciliation.py::reconcile_journal_fills": 11,
