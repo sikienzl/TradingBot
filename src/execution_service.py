@@ -258,7 +258,143 @@ def _confirm_fill(
     return filled, average, cost, order
 
 
-def execute_real_trade(  # noqa: C901
+def _require_trading_allowed(
+    exchange: Any,
+    config: Any,
+    action: str,
+    coin: str,
+    logger: logging.Logger,
+) -> bool:
+    """Reject a live trade while the kill switch is latched or no exchange exists.
+
+    Both guards log their own reason and keep the order off the exchange.
+    """
+    if kill_switch_active(config):
+        logger.critical(
+            "Trading kill switch is active at %s; refusing %s order for %s.",
+            os.fspath(getattr(config, 'kill_switch_file', '.trading_kill_switch')),
+            action,
+            coin,
+        )
+        return False
+    if exchange is None:
+        logger.error(
+            "Real trade cannot be executed in simulation mode or without an exchange.")
+        return False
+    return True
+
+
+def _market_size_gate(
+    exchange: Any,
+    config: Any,
+    coin: str,
+    price: float,
+    amount_in_base_currency: float,
+    symbol: str,
+    logger: logging.Logger,
+) -> tuple[Any, bool]:
+    """Resolve the market and check the order against the exchange minimum.
+
+    Returns ``(market, ok)``; ``market`` is needed by the cost estimate later, so it
+    is handed back even when the size check rejects the trade.
+    """
+    market = exchange.market(symbol)
+    min_amount_base = market['limits']['amount']['min'] * \
+        price if market['limits']['amount']['min'] else 0
+    if amount_in_base_currency < min_amount_base and min_amount_base > 0:
+        logger.warning(
+            f"Trade amount {amount_in_base_currency:.2f} {config.base_currency} for {coin} is below the minimum of {min_amount_base:.2f} {config.base_currency}. Trade not executed.")
+        return market, False
+    return market, True
+
+
+def _verify_open_orders_and_owner(
+    exchange: Any,
+    hooks: RealTradeHooks,
+    symbol: str,
+    logger: logging.Logger,
+) -> bool:
+    """Fail closed unless the symbol has no open order and this process owns it.
+
+    An unreadable open-order list is treated like an existing order: the bot may not
+    stack a second order on top of a state it cannot see.
+    """
+    try:
+        open_orders = exchange.fetch_open_orders(symbol)
+    except (AttributeError, ccxt.BaseError) as exc:
+        logger.error(
+            "Cannot verify open orders for %s; refusing execution: %s",
+            symbol,
+            exc,
+        )
+        return False
+    if not isinstance(open_orders, list) or open_orders:
+        logger.error(
+            "Open or unrecognized orders exist for %s; refusing another order.",
+            symbol,
+        )
+        return False
+    if hooks.assert_execution_owner is not None:
+        hooks.assert_execution_owner()
+    return True
+
+
+def _run_action_step(
+    exchange: Any,
+    config: Any,
+    portfolio: Any,
+    performance: dict[str, Any],
+    hooks: RealTradeHooks,
+    coin: str,
+    action: str,
+    price: float,
+    amount_in_base_currency: float,
+    symbol: str,
+    market: Any,
+    *,
+    signal_source: str,
+    signal_confidence: float | None,
+    recommendation: str,
+    reason: str,
+    client_order_id: str | None,
+    logger: logging.Logger,
+) -> bool:
+    """Run the requested side and report whether the balance may be refreshed.
+
+    An unknown ``action`` keeps the previous behaviour: neither side runs and the
+    caller still refreshes the portfolio balance.
+    """
+    if action == "buy":
+        bought = _execute_real_buy(
+            exchange, config, portfolio, performance, hooks, coin, price,
+            amount_in_base_currency, symbol,
+            signal_source=signal_source,
+            signal_confidence=signal_confidence,
+            recommendation=recommendation,
+            reason=reason,
+            market_info=market,
+            client_order_id=client_order_id,
+            logger=logger,
+        )
+        if not bought:
+            return False
+    elif action == "sell":
+        sold = _execute_real_sell(
+            exchange, config, portfolio, performance, hooks, coin, price,
+            amount_in_base_currency, symbol,
+            signal_source=signal_source,
+            recommendation=recommendation,
+            reason=reason,
+            market_info=market,
+            client_order_id=client_order_id,
+            logger=logger,
+        )
+        if not sold:
+            return False
+    return True
+
+
+def execute_real_trade(
     exchange: Any,
     config: Any,
     portfolio: Any,
@@ -283,74 +419,30 @@ def execute_real_trade(  # noqa: C901
     submission cannot be recovered and only the kill-switch latch keeps the bot
     from trading on an unknown position.
     """
-    if kill_switch_active(config):
-        logger.critical(
-            "Trading kill switch is active at %s; refusing %s order for %s.",
-            os.fspath(getattr(config, 'kill_switch_file', '.trading_kill_switch')),
-            action,
-            coin,
-        )
-        return False
-    if exchange is None:
-        logger.error(
-            "Real trade cannot be executed in simulation mode or without an exchange.")
+    if not _require_trading_allowed(exchange, config, action, coin, logger):
         return False
 
     symbol = f"{coin}/{config.base_currency}"
     try:
-        market = exchange.market(symbol)
-        min_amount_base = market['limits']['amount']['min'] * \
-            price if market['limits']['amount']['min'] else 0
-        if amount_in_base_currency < min_amount_base and min_amount_base > 0:
-            logger.warning(
-                f"Trade amount {amount_in_base_currency:.2f} {config.base_currency} for {coin} is below the minimum of {min_amount_base:.2f} {config.base_currency}. Trade not executed.")
+        market, market_ok = _market_size_gate(
+            exchange, config, coin, price, amount_in_base_currency, symbol, logger)
+        if not market_ok:
             return False
 
-        try:
-            open_orders = exchange.fetch_open_orders(symbol)
-        except (AttributeError, ccxt.BaseError) as exc:
-            logger.error(
-                "Cannot verify open orders for %s; refusing execution: %s",
-                symbol,
-                exc,
-            )
+        if not _verify_open_orders_and_owner(exchange, hooks, symbol, logger):
             return False
-        if not isinstance(open_orders, list) or open_orders:
-            logger.error(
-                "Open or unrecognized orders exist for %s; refusing another order.",
-                symbol,
-            )
-            return False
-        if hooks.assert_execution_owner is not None:
-            hooks.assert_execution_owner()
 
-        if action == "buy":
-            bought = _execute_real_buy(
-                exchange, config, portfolio, performance, hooks, coin, price,
-                amount_in_base_currency, symbol,
-                signal_source=signal_source,
-                signal_confidence=signal_confidence,
-                recommendation=recommendation,
-                reason=reason,
-                market_info=market,
-                client_order_id=client_order_id,
-                logger=logger,
-            )
-            if not bought:
-                return False
-        elif action == "sell":
-            sold = _execute_real_sell(
-                exchange, config, portfolio, performance, hooks, coin, price,
-                amount_in_base_currency, symbol,
-                signal_source=signal_source,
-                recommendation=recommendation,
-                reason=reason,
-                market_info=market,
-                client_order_id=client_order_id,
-                logger=logger,
-            )
-            if not sold:
-                return False
+        if not _run_action_step(
+            exchange, config, portfolio, performance, hooks, coin, action, price,
+            amount_in_base_currency, symbol, market,
+            signal_source=signal_source,
+            signal_confidence=signal_confidence,
+            recommendation=recommendation,
+            reason=reason,
+            client_order_id=client_order_id,
+            logger=logger,
+        ):
+            return False
         hooks.update_portfolio_balance()
         return True
     except ccxt.InsufficientFunds as e:

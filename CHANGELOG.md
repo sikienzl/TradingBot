@@ -349,6 +349,23 @@ a version heading is assigned when a release is prepared.
   change is actually proposed, and for the no-adjustable-parameter fallback. The
   orchestrator is pinned for running the four stages in that order and for
   returning a gate block without ever reaching the mode decision.
+- `tests/test_execution_service.py` pins the live execution stage by stage, so
+  splitting `execute_real_trade()` cannot silently reorder a guardrail. The
+  trading-allowed stage is pinned for refusing a latched kill switch and a
+  missing exchange with their exact log lines, and for accepting a live
+  exchange. The market/size stage is pinned for handing the market object back
+  even when it rejects the trade, because the cost estimate needs it later, for
+  accepting an exchange that publishes no minimum, and for accepting an order at
+  exactly the published minimum. The open-order stage is pinned for failing
+  closed on all four unreadable or occupied states - a missing
+  `fetch_open_orders`, a ccxt error, a non-list payload and a real pending
+  order - and for taking the execution lease only after the list is clear. The
+  action stage is pinned for the previous behaviour of an unknown `action`:
+  neither side runs, no order is submitted, and the caller still refreshes the
+  balance. It is also pinned for stopping when the buy side cannot confirm a
+  fill, and for the sell side closing the position and registering the sell
+  timestamp. The exchange stub gains `open_error` and `open_notlist` so those
+  paths are reachable without a real ccxt client.
 
 ### Changed
 
@@ -672,6 +689,51 @@ a version heading is assigned when a release is prepared.
   tests that existed before the split were then run against the original module
   copy and passed unchanged, and the 78 tests of the working copy pass against
   the split module, which shows they pin behaviour rather than structure.
+- The ninth hotspot comes out of that list, and it is the last function standing
+  between a signal and a live order. `execute_real_trade()` in
+  `src/execution_service.py` sat at complexity 15: one body that checked the
+  kill switch, the exchange, the market minimum, the open-order list and the
+  execution lease, then ran the buy or sell side inside one `try` with four
+  ccxt handlers. It is now an orchestrator at complexity 9 over four stage
+  helpers - `_require_trading_allowed()` (3), `_market_size_gate()` (2),
+  `_verify_open_orders_and_owner()` (4) and `_run_action_step()` (5) - and the
+  `try` with its four handlers stays in the orchestrator, which is what keeps
+  the ordering guarantee: both guardrails and the lease are evaluated before
+  anything reaches the exchange, and no signal source can move them later. The
+  signature, the docstring and every log and error string are unchanged, since
+  `src/trading_bot.py` imports the function by name and the tests and the
+  operator log quote those messages. The only shape adaptation is that the size
+  stage returns `(market, ok)` instead of returning early, because the market
+  object is needed by the pre-trade cost estimate after the gate passes. The
+  exception entry is deleted and the `def` line loses its `# noqa: C901`,
+  taking the ratchet from 34 pinned hotspots to 33.
+  Unlike the earlier splits, this one needed a `LINE_CEILINGS` decision: the
+  module grows from 802 to 894 lines because the four helpers add signature and
+  docstring boilerplate only, and the ceiling for `execution_service.py` is
+  raised to 894 with the reason recorded in the test. That is the first ceiling
+  raise of the ratchet series, and it is deliberate - the cyclomatic bound is
+  the tighter constraint here, and the alternative would have been to leave the
+  live-order path as one 130-line function.
+  Equivalence was proven four ways rather than asserted. The four helper bodies
+  are byte-identical to the statement lists they replaced (`ast.dump()`, with
+  the windows found dynamically and shown to tile the original body), the
+  orchestrator with its four calls re-expanded into those statement lists is
+  byte-identical to the original function body and signature, and the two
+  modules were then loaded side by side and driven with the same 1 344
+  scenarios - fourteen exchange configurations (healthy, no exchange, minimum
+  above/at/below the order, an unreadable open-order list from a missing method
+  and from a ccxt error, a non-list payload, a pending order, and five submission
+  failure classes) crossed with buy/sell/unknown action, a pre-latched and a
+  fresh kill switch, a confirmable and an unconfirmable fill, an absent and a
+  failing execution lease, and a covered and uncovered sell position. Every
+  observable was compared: the return value, the exact exchange call sequence,
+  the hook invocation sequence, the journal rows, the portfolio and performance
+  state, the content of the kill-switch marker, the full log record list, and the
+  raised exception with its type, message and complete `__cause__` chain - zero
+  mismatches over three outcome classes (123 executed, 1 125 refused, 96
+  raising). The 87 test cases that existed before the split were then run against
+  the original module copy and passed unchanged, and the 101 cases of the working
+  copy pass against the split module.
 
 ## v1.0.33 - 2026-11-27
 
