@@ -296,30 +296,15 @@ def _make_change(
     return typed
 
 
-def recommend(  # noqa: C901
+def _record_acceptance(
     policy: dict[str, Any],
-    status: dict[str, Any],
     env_values: dict[str, str],
     state: dict[str, Any],
-) -> tuple[Recommendation, dict[str, Any]]:
-    phase = _resolve_phase(policy, state)
-    enabled = _enabled_parameters(policy, phase)
-
-    verdict = str(status.get("verdict", "ERROR")).upper()
-    metrics = status.get("metrics", {}) or {}
-
-    hard = policy.get("hard_guardrails", {})
-    hard_dd = float(hard.get("max_drawdown_pct_hard", 3.0))
-    curr_dd = _to_float(metrics.get("max_drawdown_pct"))
-
-    state_updates: dict[str, Any] = {
-        "phase": phase,
-        "last_run_utc": _utc_now(),
-        "last_status_verdict": verdict,
-        "last_metrics": metrics,
-    }
-
-    # Evaluate previous cycle acceptance if possible.
+    metrics: dict[str, Any],
+    phase: str,
+    state_updates: dict[str, Any],
+) -> None:
+    """Evaluate previous cycle acceptance and record it in the state."""
     acceptance = (
         policy.get("optimization_cycle", {}).get("acceptance_criteria", {})
     )
@@ -348,6 +333,20 @@ def recommend(  # noqa: C901
                 stable[name] = v
         state_updates["last_stable_params"] = stable
 
+
+def _tuning_gate(
+    verdict: str,
+    metrics: dict[str, Any],
+    curr_dd: float | None,
+    hard_dd: float,
+    phase: str,
+    state_updates: dict[str, Any],
+) -> tuple[Recommendation, dict[str, Any]] | None:
+    """Blocking ``no_change`` recommendation, or ``None`` when tuning may proceed.
+
+    Each guard keeps the recommendation shape of the original inline block, so
+    the orchestrator only has to forward the pair.
+    """
     if verdict != "GO":
         reason = f"No tuning: scorecard verdict is {verdict}."
         return Recommendation(action="no_change", reason=reason, phase=phase), state_updates
@@ -362,15 +361,17 @@ def recommend(  # noqa: C901
         reason = "No tuning: scorecard metrics are missing in status JSON."
         return Recommendation(action="no_change", reason=reason, phase=phase), state_updates
 
-    pf = _to_float(metrics.get("profit_factor"))
-    avg = _to_float(metrics.get("avg_pnl"))
-    win = _to_float(metrics.get("win_rate"))
+    return None
 
-    if None in (pf, avg, win):
-        reason = "No tuning: required metrics (profit_factor/avg_pnl/win_rate) missing."
-        return Recommendation(action="no_change", reason=reason, phase=phase), state_updates
 
-    # Decide directional mode.
+def _decide_mode(
+    avg: float,
+    pf: float,
+    win: float,
+    curr_dd: float | None,
+    hard_dd: float,
+) -> tuple[str, str] | None:
+    """Directional mode plus its explanation, or ``None`` for mixed metrics."""
     if avg > 0 and pf >= 1.2 and win >= 50 and (curr_dd is None or curr_dd <= hard_dd * 0.7):
         mode = "aggressive"
         mode_reason = "Performance is healthy; suggest slight growth-oriented step."
@@ -378,17 +379,20 @@ def recommend(  # noqa: C901
         mode = "defensive"
         mode_reason = "Performance is weak; suggest safety-oriented step."
     else:
-        return (
-            Recommendation(
-                action="no_change",
-                reason=(
-                    "No tuning: mixed metrics. Keep current settings for another cycle."
-                ),
-                phase=phase,
-            ),
-            state_updates,
-        )
+        return None
+    return mode, mode_reason
 
+
+def _propose_first_change(
+    policy: dict[str, Any],
+    enabled: list[str],
+    env_values: dict[str, str],
+    state_updates: dict[str, Any],
+    mode: str,
+    mode_reason: str,
+    phase: str,
+) -> tuple[Recommendation, dict[str, Any]]:
+    """First adjustable enabled parameter, or a ``no_change`` fallback."""
     param_cfg_by_name = {
         str(p.get("name")): p for p in policy.get("tunable_parameters", [])
     }
@@ -433,6 +437,68 @@ def recommend(  # noqa: C901
             phase=phase,
         ),
         state_updates,
+    )
+
+
+def recommend(
+    policy: dict[str, Any],
+    status: dict[str, Any],
+    env_values: dict[str, str],
+    state: dict[str, Any],
+) -> tuple[Recommendation, dict[str, Any]]:
+    phase = _resolve_phase(policy, state)
+    enabled = _enabled_parameters(policy, phase)
+
+    verdict = str(status.get("verdict", "ERROR")).upper()
+    metrics = status.get("metrics", {}) or {}
+
+    hard = policy.get("hard_guardrails", {})
+    hard_dd = float(hard.get("max_drawdown_pct_hard", 3.0))
+    curr_dd = _to_float(metrics.get("max_drawdown_pct"))
+
+    state_updates: dict[str, Any] = {
+        "phase": phase,
+        "last_run_utc": _utc_now(),
+        "last_status_verdict": verdict,
+        "last_metrics": metrics,
+    }
+
+    _record_acceptance(policy, env_values, state, metrics, phase, state_updates)
+
+    blocked = _tuning_gate(verdict, metrics, curr_dd, hard_dd, phase, state_updates)
+    if blocked is not None:
+        return blocked
+
+    pf = _to_float(metrics.get("profit_factor"))
+    avg = _to_float(metrics.get("avg_pnl"))
+    win = _to_float(metrics.get("win_rate"))
+
+    if None in (pf, avg, win):
+        reason = "No tuning: required metrics (profit_factor/avg_pnl/win_rate) missing."
+        return Recommendation(action="no_change", reason=reason, phase=phase), state_updates
+
+    decided = _decide_mode(avg, pf, win, curr_dd, hard_dd)
+    if decided is None:
+        return (
+            Recommendation(
+                action="no_change",
+                reason=(
+                    "No tuning: mixed metrics. Keep current settings for another cycle."
+                ),
+                phase=phase,
+            ),
+            state_updates,
+        )
+    mode, mode_reason = decided
+
+    return _propose_first_change(
+        policy,
+        enabled,
+        env_values,
+        state_updates,
+        mode,
+        mode_reason,
+        phase,
     )
 
 
