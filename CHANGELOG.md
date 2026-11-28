@@ -5,6 +5,8 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+## v1.0.34 - 2026-11-28
+
 ### Added
 
 - `src/inference_decision_stats.py`, a layer-1 module that records which tabular

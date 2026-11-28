@@ -1,0 +1,381 @@
+v1.0.34 - Inference backend visibility, release validation and the complexity ratchet
+
+Date: 2026-11-28
+
+Summary
+
+This release is thirteen pull requests (#49 to #61) and three themes. First, the
+two blind spots the audit kept reporting as unmeasurable are now instrumented:
+which tabular inference backend actually served each decision, and which paired
+model release a host is actually running. Both are read-only counters and gauges
+with fail-closed reads, and both are alertable, so a cluster deployment that
+quietly stopped using its Hailo device, or a live host whose model no longer
+matches its validated package, pages instead of being discovered after a bad
+trade. Second, the Ruff cyclomatic-complexity gate is ratcheted from 25 to 10
+with every existing hotspot pinned by name and score, so the exception list can
+only ever shrink. Third, nine of those hotspots come out of the list - including
+the risk-state guardrail, the analysis pipeline, the down-trend entry filter, the
+fill-confirmation state machine, the scorecard verdict, the live balance
+reconciliation, the weekly tuning recommender and the live order path - each
+split into ordered stage helpers with equivalence proven by differential
+execution over millions of inputs plus an AST identity check, not asserted.
+No signal, entry rule, risk rule, threshold or strategy parameter changed, and
+the decision pyramid keeps its ordering in every split.
+
+Changes
+
+Inference backend per decision
+- New `src/inference_decision_stats.py` (layer 1) records which tabular backend
+  served each decision. Until now a `hailo -> cpu -> rules_only` fallback was
+  visible only in the bot log, so an audit could not tell whether a cluster
+  deployment had quietly stopped using its Hailo device. `analyze_coin` is the
+  single choke point where the cascade's backend tag is observable, so the
+  counter is recorded there and covers the cascade, a direct CatBoost model and
+  an injected predictor without touching the pyramid. A candidate rejected by
+  the volume, spread or ATR gate never reaches inference and produces no
+  counter, so the mix describes real inference decisions. The backend label is
+  normalised to `hailo`, `cpu`, `rules_only` or `other`; an unknown label is
+  reported as `other` rather than guessed.
+- A cumulative counter file at `results/inference/backend_stats.json`
+  (`TRADING_INFERENCE_STATS_FILE`, `off` disables it) is written with the
+  standard temp-file + `fsync` + `os.replace` sequence and holds the per-backend
+  totals, the last backend and the last write time. Writes are throttled to one
+  per `TRADING_INFERENCE_STATS_MIN_WRITE_SECONDS` (default 15) so the 100-second
+  loop cannot hammer the SD card, while a backend change is always written
+  immediately - the event monitoring cares about. The throttle uses the marker's
+  own timestamp, so it also holds across a restart.
+- Reads fail closed: a missing file is an empty start, an unreadable, malformed,
+  wrong-version or contradictory counter file is reported as unknown and never
+  invents a backend, and a write failure is logged once and returns without
+  affecting the decision. No module imports `hailo_platform`, `catboost` or
+  `sklearn`.
+- Read-only Prometheus gauges in `scripts/export_operational_health.py`:
+  `trading_inference_decisions_total`, `trading_inference_backend_share`,
+  `trading_inference_stats_age_seconds`, `trading_inference_stats_present` and
+  `trading_inference_expected_backend_hailo`. The exporter only reads the
+  counter file, so it keeps its `ProtectSystem=strict`, and the expected backend
+  comes from `TABULAR_MODEL_BACKEND` rather than a guess.
+  `deploy/trading-operational-health.service` points at the bot's counter file
+  and `scripts/install_pi.sh` creates and owns `results/inference/`.
+
+Paired model release validation and visibility
+- The release manifest now stores full validation reports. A promoted release
+  used to keep only the release ID, the shared feature/label contract, the
+  training-data hash and artifact checksums, so after promotion an operator
+  could not see what the release had measured and had to keep the trainer
+  workspace alive. `src.model_release.promote_release` also stores a
+  `validation_reports` side for CPU and Hailo - each side's feature contract,
+  features, label map, validation metrics, training provenance and walk-forward
+  folds as the trainer recorded them, plus the recommended confidence threshold
+  when one was derived. Promotion now requires both metadata files to carry the
+  validation metrics (`rows`, `accuracy`, `macro_f1`, `threshold_macro_f1`,
+  `threshold_coverage`) and the training provenance (`label_map`,
+  `label_horizon`, `train_rows`, `validation_rows`), so a release cannot be
+  activated from a run that never evaluated anything. A malformed `walk_forward`
+  report is rejected rather than ignored.
+- `src.model_release.validate_release` inspects a stored release before anything
+  reads it: the manifest must be a complete object with every required key, its
+  release ID must match its directory, its per-side feature contract, label map
+  and training-data checksum must agree with the release contract, the artifact
+  set must be exactly the four paired artifacts at their expected paths with
+  usable checksums, and a missing release directory is reported by name instead
+  of as an unrelated ancestor path. Nothing about a validated release can be
+  trusted from the manifest alone, so the artifact hash pass still runs after
+  the manifest pass.
+- `scripts/manage_model_release.py validate`, a read-only inspection command,
+  prints the release contract, both sides' validation metrics and training
+  provenance, any recorded walk-forward folds and the artifact checksums, and
+  exits non-zero with the reason for an incomplete, contradictory or tampered
+  release. It never activates anything and is deliberately never scorecard-gated,
+  so an operator can verify a rollback target after a `NO-GO`.
+- `src.train_catboost_model` records its walk-forward folds in `walk_forward`
+  and their averages in `walk_forward_summary`, and evaluates walk-forward once
+  instead of twice, so the release manifest and the existing
+  `walk_forward_report.csv` come from the same folds.
+- Packaging fix: `scripts/manage_model_release.py` and `src/model_release.py`
+  are staged in the Pi release archive and are release-blocking in
+  `required_files`. `docs/USAGE.md` instructs operators to run the release CLI on
+  the Pi, but the staging list never copied it, so the documented model-swap path
+  was missing from the published package.
+- `src.model_release.read_active_release`, a fail-closed read-only view of which
+  paired release a host is actually running. Promotion, rollback and `validate`
+  all reported the release they acted on, but nothing answered "which model
+  served this decision?" afterwards, so a release that was swapped, left dangling
+  or edited in place was invisible until a decision looked wrong. The reader
+  resolves `TRADING_MODEL_RELEASE_ROOT` (unset, `off`, `none`, `false`, `no` or
+  `disabled` all mean "not configured"), follows only an `active` symlink whose
+  target is a release directory directly under `releases/`, re-validates the
+  manifest shape and re-hashes every artifact, and returns the release ID, path,
+  feature contract, feature tuple, training-data hash, per-artifact checksums,
+  manifest timestamp, verification flag and the first verification problem. It
+  never raises: a missing, dangling, absolute or out-of-tree link, an invalid
+  release ID and an unreadable or malformed manifest are all reported as "no
+  active release", and an unreadable or mismatched artifact is reported as an
+  unverified release with a reason. Stdlib only, so the deployment gate can
+  exercise it without any machine-learning package installed.
+- Startup visibility in `src/bot_bootstrap.log_active_release`, called from
+  `load_tabular_predictor` before the first prediction when
+  `USE_TABULAR_MODEL=true`. It logs the active release ID, contract, feature
+  count, training-data hash and verification result; logs an error naming the
+  problem when the stored artifacts no longer match their manifest; warns when
+  the root has no usable release; and warns when `TABULAR_MODEL_PATH` resolves
+  outside the active release - the case where the manifest does not describe the
+  model actually being loaded. A deployment without `TRADING_MODEL_RELEASE_ROOT`
+  logs nothing at all, keeping the single-Pi profile that points at a plain model
+  directory quiet.
+- Read-only model release gauges in `scripts/export_operational_health.py`:
+  `trading_model_release_enabled`, and only when a root is configured
+  `trading_model_release_present`, `trading_model_release_artifacts_ok`,
+  `trading_model_release_features` and `trading_model_release_age_seconds`. The
+  exporter reads the release tree and never writes to it, so it keeps its
+  `ProtectSystem=strict`. The root is opt-in through `/etc/trading-health.env`
+  (`deploy/trading-health.env.example`) rather than defaulted, because a host
+  that never promotes paired releases must not page on a missing release.
+
+Complexity ratchet
+- The Ruff cyclomatic-complexity gate (`C901`) is ratcheted from 25 to 10, so new
+  code cannot add a function above that threshold. The 42 functions already above
+  it keep working unchanged: each carries an explicit `# noqa: C901` on its `def`
+  line, and `tests/test_complexity.py` pins every one by qualified name together
+  with its current score. The ratchet then closes in both directions: a new
+  hotspot fails Ruff and that test, a pinned hotspot that gains branches fails the
+  pinned ceiling, and a hotspot split below the limit is forced out of the list,
+  because Ruff's unused-`noqa` check (RUF100) rejects a suppression that no
+  longer suppresses anything and the test rejects the leftover entry. The
+  exception list can therefore only ever shrink - it stands at 33 entries in
+  this release, all at or below complexity 15.
+- The test re-implements the complexity count with `ast` only, because the
+  quality job installs nothing but Ruff and the test job has no Ruff, so neither
+  side can ask the other for the number. Its counting rules were validated to
+  match Ruff 0.17 exactly on all 907 functions in the repository, including the
+  two that are easy to get wrong: a nested `def` adds one to its enclosing
+  function and a `try` with an `else` clause adds one, while boolean operators,
+  conditional expressions, comprehensions and `lambda` add nothing. The threshold
+  itself is cross-checked against `pyproject.toml`, so the gate and the ratchet
+  cannot drift apart.
+- The 42 `# noqa: C901` markers are comment-only edits and were verified as such:
+  the `ast.dump()` of every touched file is byte-identical to the same file at
+  `main`, and each diff hunk is exactly one `def` line plus the marker.
+
+Nine hotspots out of the list
+- `src/model_release.py::_validate_manifest_shape()` (25, the largest function in
+  the repository) is now an orchestrator at 4 over six helpers, so the largest
+  function in that module is 10. Call order is unchanged, which matters because
+  the first defect is what an operator sees while fixing a manifest top-down, and
+  every message string is unchanged because the release CLI and the tests quote
+  them. Equivalence was proven by feeding the pre-split and post-split modules
+  the same 217 malformed manifests against three release directory names - 651
+  comparisons, identical exception type and message in every case - plus an AST
+  inventory showing the same 20 message templates on both sides.
+- `src/risk_state.py::parse_risk_state()` (16), the guardrail that decides
+  whether the bot may trade at all, is now an orchestrator at 3 over six readers,
+  each at 2 to 4. Each reader keeps the statement shape of the block it replaced,
+  the calls stay in the order the on-disk document lists its fields, and every
+  message string is unchanged, because an operator reads them while
+  hand-repairing `data/risk_state.json` on a Pi. Equivalence was proven three
+  ways: 126 payloads compared as both the raised exception and the full
+  `RiskState` repr with zero mismatches, an AST inventory with the same 12 message
+  templates, and each helper body byte-identical to the statement list it
+  replaced. The new tests also passed unchanged against the original module.
+- `src/coin_analysis.py::analyze_coin()` (17), the function every candidate
+  passes through, is now an orchestrator at 6 over five helpers. The order of the
+  stages is what keeps the pyramid honest: the inexpensive technical gate still
+  runs before any inference is attempted, a candidate the ATR gate rejects never
+  reaches a model, and a model verdict still cannot bypass a technical gate.
+  Equivalence was proven over 42 000 decision contexts (rising, falling, flat and
+  noisy histories, rule BUY/SELL/HOLD, models absent, unconfident,
+  confident-buy or confident-sell, sell probability swept across the veto
+  threshold, entry gate and sell blocking on and off, ATR gate rejecting
+  candidates before inference) compared on recommendation, score, signal source,
+  confidence, reason, raised exception, full log record sequence and the backend
+  labels offered to the inference audit - zero mismatches.
+- `src/entry_filters.py::passes_downtrend_reversal_filter()` (16), the entry
+  filter that decides whether a falling market may be bought at all, is now an
+  orchestrator at 7 over five stage helpers. The stages stay in the original
+  order, which is what keeps the inexpensive coin and RSI checks ahead of the
+  model-dependent probability checks, and every reason string is unchanged.
+  Equivalence was proven over 306 720 filter calls compared on the returned
+  `(passed, reason)` pair and the raised exception - zero mismatches over 34
+  distinct outcomes.
+- `src/execution_service.py::confirm_order_fill_record()` (16), the path that
+  decides whether an exchange order response may be booked as a fill, is now an
+  orchestrator at 3 over four stage helpers, so the largest function in the
+  module is 9. The stage order is unchanged, which is what keeps the free
+  re-read of an already terminal response ahead of a cancel, and every exception
+  message and `__cause__` chain is unchanged. Equivalence was proven over 121 854
+  confirmation calls (every terminal status plus `open` and `closed` variants,
+  mixed case, missing status, fill details valid/missing/`NaN`/non-numeric, order
+  ID present/`None`/`""`/`0`, exchange absent, cancel raising nothing,
+  `OrderNotFound`, `InvalidOrder`, `NetworkError`, `ExchangeError` or
+  `RuntimeError`, refresh outcomes cross-producted across the cancel outcomes)
+  compared on the returned tuple, which payload was accounted, the exchange call
+  sequence and the full `__cause__` chain - zero mismatches over 12 outcomes.
+  Because the helpers only add signature and docstring boilerplate, the module
+  grows from 751 to 802 lines and `LINE_CEILINGS["execution_service.py"]` is
+  raised to 802 as an explicit decision recorded in `tests/test_architecture.py`.
+- `src/go_no_go_scorecard.py::_evaluate_verdict()` (16), the verdict the
+  scorecard publishes to the status job, the alert rule and the operator, is now
+  an orchestrator at 3 over four stage helpers. The signature is untouched - 22
+  arguments, 11 defaulted - because `evaluate_scorecard()` calls it with
+  keywords. Equivalence was proven over 4 882 800 verdict calls (an exhaustive
+  grid over the eleven required metrics at their boundary values plus 120 000
+  randomised cases) compared on the returned `(verdict, reasons)` pair and the
+  reason ordering - zero mismatches, with the eight-reason worst case returned in
+  the same order on both sides.
+- `src/portfolio_bootstrap.py::refresh_live_portfolio_balance()` (16), the
+  startup path that decides whether a live bot may trade against the balances it
+  thinks it has, is now an orchestrator at 6 over four stage helpers. The stage
+  order is unchanged, which is what keeps the pending-order check ahead of the
+  balance read and every validation ahead of the commit. Equivalence was proven
+  over 280 000 refresh calls (state file present or absent, `load_state()`
+  succeeding or failing, the order list empty, populated, a non-list, a ccxt
+  error or a `ValueError`, ten balance payload shapes, strict persistence on and
+  off, base balances finite, negative, `NaN` or `inf`, holdings empty, tracked,
+  untracked, negative or `NaN`, plus 40 000 randomised cases) compared on the
+  return value, resulting cash, holdings, `last_update` and initial value, the
+  number of `save_state()` calls, the exact exchange call sequence, the raised
+  exception with its full `__cause__` chain and the emitted log records - zero
+  mismatches.
+- `scripts/recommend_tuning_change.py::recommend()` (15), the only hotspot
+  outside `src/` and the function that decides once a week whether the bot may
+  change its own parameters, is now an orchestrator at 4 over four stage helpers.
+  The acceptance bookkeeping is still recorded even when a later gate blocks the
+  cycle, and every reason string, `Recommendation` shape and `state_updates` key
+  is unchanged, because `scripts/run_tuning_cycle.py`,
+  `apply_tuning_recommendation.py` and the tests quote them. Equivalence was
+  proven over 300 000 sampled calls drawn from a 61 931 520-case grid, with each
+  module's clock replaced by a call-order counter so a different number or
+  position of `_utc_now()` reads would have been a mismatch - zero mismatches,
+  including 415 calls that raise `TypeError` on a missing parameter bound on both
+  sides.
+- `src/execution_service.py::execute_real_trade()` (15), the last function
+  standing between a signal and a live order, is now an orchestrator at 9 over
+  four stage helpers, and the `try` with its four ccxt handlers stays in the
+  orchestrator. That is what keeps the ordering guarantee: both guardrails and
+  the lease are evaluated before anything reaches the exchange, and no signal
+  source can move them later. This split needed a `LINE_CEILINGS` decision - the
+  module grows from 802 to 894 lines and the ceiling for `execution_service.py`
+  is raised to 894 with the reason recorded in the test. That is the first
+  ceiling raise of the ratchet series and it is deliberate: the cyclomatic bound
+  is the tighter constraint here, and the alternative would have been to leave
+  the live-order path as one 130-line function. Equivalence was proven over 1 344
+  scenarios (fourteen exchange configurations crossed with buy/sell/unknown
+  action, a pre-latched and a fresh kill switch, a confirmable and an
+  unconfirmable fill, an absent and a failing execution lease, and a covered and
+  uncovered sell position) comparing the return value, the exact exchange call
+  sequence, the hook invocation sequence, the journal rows, the portfolio and
+  performance state, the kill-switch marker, the full log record list and the
+  raised exception with its complete `__cause__` chain - zero mismatches over
+  three outcome classes (123 executed, 1 125 refused, 96 raising).
+
+Alerting
+- `deploy/trading-alerts.yml` now has 34 rules (was 29). Five are new:
+  `TradingInferenceBackendCountersMissing` (warning, 2h) when a deployment with
+  `USE_TABULAR_MODEL=true` publishes no usable counters,
+  `TradingInferenceBackendFallback` (warning, 30m) when a deployment configured
+  for `TABULAR_MODEL_BACKEND=hailo` served more than half its decisions from CPU
+  or rules-only, `TradingInferenceRulesOnlyDecisions` (critical, 1h) when more
+  than 5% of decisions are rules-only on any profile,
+  `TradingModelReleaseMissing` (critical, 30m) when a host configures a release
+  root that has no usable `active` release, and
+  `TradingModelReleaseArtifactMismatch` (critical, 10m) when the live release's
+  artifacts no longer match their manifest checksums - the state where the bot is
+  trading on a model that the validated package no longer describes. A
+  CatBoost-only Pi publishes `trading_inference_expected_backend_hailo=0`, so the
+  fallback alert cannot fire on a profile that never expects Hailo; a rules-only
+  deployment publishes no share gauges at all; and an unset release root publishes
+  `trading_model_release_enabled 0` and no other release gauge, so none of the
+  five can fire on a profile that does not use the feature.
+
+Testing
+- New `tests/test_inference_decision_stats.py` covers path and interval
+  resolution, backend normalisation, the fail-closed read matrix, the atomic
+  write with no temp-file leftovers, accumulation and restart continuity, the
+  throttle window, the immediate write on a backend change, the disabled no-op, a
+  single log line for a permanently unwritable path, and the `analyze_coin` hook:
+  a CPU prediction, a rules-only fallback, an untagged predictor falling back to
+  the configured backend, and no counter at all for an ATR-gated candidate.
+- `tests/test_model_release.py` covers the manifest report round trip, promotion
+  refused for missing validation metrics or provenance on either side, a
+  malformed walk-forward report, the stored-manifest validation matrix, and the
+  active-release reader matrix (the environment values that mean "not
+  configured", a root that is unset or has no `active` link, a dangling,
+  absolute, directory or out-of-tree link, a malformed manifest, a release
+  followed correctly after a rollback, and a swapped or deleted artifact reported
+  as unverified with the failing artifact named). It also pins the manifest shape
+  checks that previously had only incidental coverage, so splitting
+  `_validate_manifest_shape()` cannot silently drop a defect; three deliberately
+  multi-defect manifests assert that the earliest defect is the one reported.
+- `.github/scripts/tests/test_model_release_cli.py` drives the real release CLI
+  end to end in the release tooling job - promote, inspect the staged layout,
+  validate, promote a second candidate, validate the first again, then roll back -
+  and asserts the `NO-GO` refusal, a tampered artifact, a missing release, that
+  the library entry points behave like the CLI, that the CLI is staged in the Pi
+  package, and that no numpy/pandas/catboost/sklearn/torch import appears on the
+  release path. The job installs no third-party packages, so this is also the
+  guard that keeps the release CLI usable on a bare controller.
+- Release visibility is covered at every layer that reads it:
+  `tests/test_bot_bootstrap.py` for each startup log state,
+  `tests/test_operational_health.py` for the exported gauge set in five release
+  states plus `main()` from the environment, and `tests/test_alert_rules.py`
+  against a release promoted by the real `promote_release`, so both new rules are
+  checked against metrics the exporter actually emits. `tests/conftest.py` clears
+  `TRADING_MODEL_RELEASE_ROOT` for every test so a developer or CI environment
+  that has one set cannot change what unrelated tests observe.
+- Each of the nine splits adds stage-by-stage pins so the split cannot silently
+  drop or reorder a gate: `tests/test_risk_state.py`,
+  `tests/test_coin_analysis.py`, `tests/test_entry_filters.py`,
+  `tests/test_execution_service.py` (both the fill-confirmation state machine and
+  the live execution path), `tests/test_go_no_go_scorecard.py`,
+  `tests/test_portfolio_bootstrap.py` and `tests/test_recommend_tuning_change.py`.
+  Several pin counter-intuitive behaviour deliberately: a `NaN` probability that
+  is not screened at all because that block has no `NaN` guard, a negative crypto
+  amount that never reaches the balance check because
+  `extract_cash_and_holdings()` drops amounts `<= 0` first, a lowercase `go`
+  verdict that blocks because the caller normalises before the gate, and an
+  unknown `action` in live execution where neither side runs and the caller still
+  refreshes the balance.
+- Gate results on this release: `pytest tests/` 2208 passed; the slim CI
+  environment simulation 2182 passed and 2 skipped; ruff clean; mypy 0 errors
+  across 78 source files; deployment config check exit 0; release tooling tests
+  30 passed; cluster-starter tests 5 passed.
+
+Documentation
+- `docs/ARCHITECTURE_AUDIT.md` records the inference backend mix and the active
+  model release as measured rather than inferred, and keeps the observed
+  deployment facts separate from the intended ones.
+- `docs/CONFIGURATION.md` documents `TRADING_INFERENCE_STATS_FILE`,
+  `TRADING_INFERENCE_STATS_MIN_WRITE_SECONDS` and
+  `TRADING_MODEL_RELEASE_ROOT` with their defaults and rollbacks,
+  `docs/MONITORING.md` covers the new gauges and the five new rules, and
+  `docs/USAGE.md` covers the `validate` subcommand.
+
+Notes
+- Release profiles: both are built. This release changes behaviour on both, but
+  adds nothing that either profile requires. The single-node Raspberry Pi stays
+  autonomous - no Hailo-8, no second node, no K3s, no PostgreSQL, no tunnel - and
+  rules-only operation is unaffected: a rules-only deployment publishes no
+  inference share gauges and no model release gauges, so none of the five new
+  rules can fire there. The CM5 cluster profile gains the Hailo fallback alert,
+  which is the profile that has a Hailo device to fall back from.
+- Behaviour change to expect: none in the decision path. Every split preserves
+  the stage order, the message strings and the returned shapes, and the two new
+  features are read-only observers. The only new writes are
+  `results/inference/backend_stats.json` and, for a host that opts in, reading
+  `TRADING_MODEL_RELEASE_ROOT`.
+- Operational changes for an existing install: extract this package and re-run
+  `scripts/install_pi.sh` so `results/inference/` is created and owned, then
+  re-run `scripts/install_monitoring_pi.sh` to re-copy the alert rules. Nothing
+  in this release requires touching a running container or a cluster service.
+- New files on disk: `results/inference/backend_stats.json`, git-ignored runtime
+  state under the deployment directory.
+- Migration and rollback: no migration step exists or is needed. Set
+  `TRADING_INFERENCE_STATS_FILE=off` to stop the counter, and leave
+  `TRADING_MODEL_RELEASE_ROOT` unset to keep the release reader silent. The
+  complexity ratchet has no runtime effect; to relax it locally, raise
+  `max-complexity` in `pyproject.toml`, which `tests/test_complexity.py` rejects
+  in CI by design.
+- Known open items carried forward: the retention policy for the hourly
+  reconciliation reports under `results/fill_reconciliation/` is still undecided,
+  the alert receiver itself is still unverified end to end, and coverage has no
+  floor in CI yet. These are the next release's candidates, not blockers here.
