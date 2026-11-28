@@ -78,7 +78,6 @@ EXCEPTIONS: dict[str, int] = {
     "src/execution_service.py::execute_real_trade": 15,
     "src/export_pnl_metrics.py::read_ai_copilot_usage": 11,
     "src/fill_reconciliation.py::reconcile_journal_fills": 11,
-    "src/go_no_go_scorecard.py::_evaluate_verdict": 16,
     "src/hailo_runtime.py::HailoModelMetadata.load": 12,
     "src/historical_backtest.py::ReplaySettings.validate": 13,
     "src/historical_backtest.py::load_ohlcv": 13,
