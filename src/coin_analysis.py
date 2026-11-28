@@ -240,7 +240,158 @@ def apply_ml_signal(
     return recommendation, score, signal_source, signal_confidence
 
 
-def analyze_coin(  # noqa: C901
+def _compute_indicators(
+    ohlcv_df,
+    config,
+) -> tuple:
+    """Derive the indicator set the rules and the analysis report are built from."""
+    rsi = calculate_rsi(ohlcv_df['close'], config.rsi_period)
+    sma_short = calculate_sma(
+        ohlcv_df['close'], config.sma_period_short)
+    sma_long = calculate_sma(
+        ohlcv_df['close'], config.sma_period_long)
+    close = ohlcv_df['close']
+    ema_20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ret_1 = float(close.pct_change(
+        1).iloc[-1]) if len(ohlcv_df) >= 2 else 0.0
+    ret_3 = float(close.pct_change(
+        3).iloc[-1]) if len(ohlcv_df) >= 4 else 0.0
+    return rsi, sma_short, sma_long, close, ema_20, ret_1, ret_3
+
+
+def _atr_gate(
+    ohlcv_df,
+    config,
+    current_price,
+    coin,
+) -> tuple:
+    """Report the volatility gate that decides whether optional inference may run."""
+    atr_14 = float(calculate_atr(ohlcv_df, 14))
+    atr_pct = (
+        atr_14 / current_price
+        if math.isfinite(atr_14) and math.isfinite(current_price) and current_price > 0
+        else None
+    )
+    minimum_atr_pct = float(getattr(config, 'min_entry_atr_pct', 0.0))
+    allow_optional_models = (
+        minimum_atr_pct <= 0
+        or (atr_pct is not None and atr_pct >= minimum_atr_pct)
+    )
+    if not allow_optional_models:
+        logger.info(
+            "Skipping optional inference for %s before model calls: ATR gate not met",
+            coin,
+        )
+    return atr_14, atr_pct, allow_optional_models
+
+
+def _tabular_sell_veto(
+    config,
+    coin,
+    model_backend,
+    model_name,
+    tab_decision,
+    tab_confidence,
+    tab_sell_proba,
+    tabular_sell_veto,
+    recommendation,
+    score,
+    signal_source,
+    signal_confidence,
+) -> tuple:
+    """Turn a decisive tabular SELL into a veto and leave the signal alone otherwise."""
+    if (
+        config.tabular_block_on_sell
+        and tab_decision == 'verkaufen'
+        and tab_confidence >= max(
+            config.tabular_min_confidence,
+            config.tabular_sell_block_min_proba,
+        )
+        and tab_sell_proba >= config.tabular_sell_block_min_proba
+        and recommendation in ['HOLD', 'HOLD (Up-Trend)', 'HOLD (Down-Trend)', 'BUY', 'STRONG BUY']
+    ):
+        tabular_sell_veto = True
+        recommendation = 'WEAK SELL'
+        score = min(score, 25)
+        signal_source = model_backend
+        signal_confidence = tab_sell_proba
+        logger.info(
+            f"  🛡️ {model_name} sell-filter active for {coin}: "
+            f"P(sell)={tab_sell_proba*100:.0f}% >= "
+            f"{config.tabular_sell_block_min_proba*100:.0f}%")
+    return tabular_sell_veto, recommendation, score, signal_source, signal_confidence
+
+
+def _tabular_entry_gate(
+    config,
+    coin,
+    model_name,
+    rule_recommendation,
+    rule_score,
+    tab_decision,
+    tab_confidence,
+    tab_sell_proba,
+    tabular_sell_veto,
+    should_apply,
+    gate_reason,
+) -> bool:
+    """Keep a rule entry alive below the sell-veto threshold and log every gate verdict."""
+    if (
+        config.tabular_block_on_sell
+        and tab_decision == 'verkaufen'
+        and rule_recommendation in ['BUY', 'STRONG BUY']
+        and not tabular_sell_veto
+    ):
+        should_apply = False
+        gate_reason = 'sell_below_entry_veto_threshold'
+        logger.info(
+            "  🛡️ %s sell signal below entry-veto threshold for %s; "
+            "preserving rule BUY (P(sell)=%.0f%%, threshold=%.0f%%)",
+            model_name,
+            coin,
+            tab_sell_proba * 100,
+            config.tabular_sell_block_min_proba * 100,
+        )
+    required_confidence = config.tabular_buy_min_confidence if tab_decision == 'kaufen' else config.tabular_min_confidence
+    if tab_confidence >= required_confidence and not should_apply:
+        logger.info(
+            f"  🚧 {model_name} gated for {coin}: {gate_reason} "
+            f"(rule={rule_recommendation}, rule_score={rule_score}, "
+            f"tab_decision={tab_decision}, tab_confidence={tab_confidence*100:.0f}%)"
+        )
+    return should_apply
+
+
+def _apply_tabular_decision(
+    model_backend,
+    tab_decision,
+    tab_confidence,
+    should_apply,
+    recommendation,
+    score,
+    signal_source,
+    signal_confidence,
+) -> tuple:
+    """Weave an accepted tabular decision into the recommendation and the score."""
+    if should_apply:
+        signal_source = model_backend
+        signal_confidence = tab_confidence
+        if tab_decision == 'kaufen':
+            if recommendation in ['HOLD', 'HOLD (Up-Trend)', 'HOLD (Down-Trend)']:
+                recommendation = 'BUY'
+                score = max(score, 72)
+            elif recommendation in ['BUY', 'STRONG BUY']:
+                score = min(score + int(tab_confidence * 12), 97)
+        elif tab_decision == 'verkaufen':
+            if recommendation in ['HOLD', 'HOLD (Up-Trend)', 'BUY', 'STRONG BUY']:
+                recommendation = 'WEAK SELL'
+                score = min(score, 28)
+            elif recommendation in ['SELL', 'WEAK SELL']:
+                score = max(score - int(tab_confidence * 8), 3)
+    return recommendation, score, signal_source, signal_confidence
+
+
+def analyze_coin(
     config: Any,
     fetch_ohlcv: Callable[..., pd.DataFrame | None],
     ml_predictor: Any,
@@ -262,17 +413,9 @@ def analyze_coin(  # noqa: C901
         return None
 
     # Calculate indicators
-    rsi = calculate_rsi(ohlcv_df['close'], config.rsi_period)
-    sma_short = calculate_sma(
-        ohlcv_df['close'], config.sma_period_short)
-    sma_long = calculate_sma(
-        ohlcv_df['close'], config.sma_period_long)
-    close = ohlcv_df['close']
-    ema_20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
-    ret_1 = float(close.pct_change(
-        1).iloc[-1]) if len(ohlcv_df) >= 2 else 0.0
-    ret_3 = float(close.pct_change(
-        3).iloc[-1]) if len(ohlcv_df) >= 4 else 0.0
+    rsi, sma_short, sma_long, close, ema_20, ret_1, ret_3 = _compute_indicators(
+        ohlcv_df, config
+    )
 
     # Simple strategy based on indicators
     recommendation, score = rule_recommender(
@@ -285,22 +428,9 @@ def analyze_coin(  # noqa: C901
     tab_sell_proba = None
     tabular_sell_veto = False
     macd_hist = None
-    atr_14 = float(calculate_atr(ohlcv_df, 14))
-    atr_pct = (
-        atr_14 / current_price
-        if math.isfinite(atr_14) and math.isfinite(current_price) and current_price > 0
-        else None
+    atr_14, atr_pct, allow_optional_models = _atr_gate(
+        ohlcv_df, config, current_price, coin
     )
-    minimum_atr_pct = float(getattr(config, 'min_entry_atr_pct', 0.0))
-    allow_optional_models = (
-        minimum_atr_pct <= 0
-        or (atr_pct is not None and atr_pct >= minimum_atr_pct)
-    )
-    if not allow_optional_models:
-        logger.info(
-            "Skipping optional inference for %s before model calls: ATR gate not met",
-            coin,
-        )
 
     rule_recommendation = recommendation
     rule_score = score
@@ -343,25 +473,13 @@ def analyze_coin(  # noqa: C901
 
             # A decisive tabular SELL is a separate veto; HOLD or low-confidence
             # predictions are not treated as sell evidence.
-            if (
-                config.tabular_block_on_sell
-                and tab_decision == 'verkaufen'
-                and tab_confidence >= max(
-                    config.tabular_min_confidence,
-                    config.tabular_sell_block_min_proba,
-                )
-                and tab_sell_proba >= config.tabular_sell_block_min_proba
-                and recommendation in ['HOLD', 'HOLD (Up-Trend)', 'HOLD (Down-Trend)', 'BUY', 'STRONG BUY']
-            ):
-                tabular_sell_veto = True
-                recommendation = 'WEAK SELL'
-                score = min(score, 25)
-                signal_source = model_backend
-                signal_confidence = tab_sell_proba
-                logger.info(
-                    f"  🛡️ {model_name} sell-filter active for {coin}: "
-                    f"P(sell)={tab_sell_proba*100:.0f}% >= "
-                    f"{config.tabular_sell_block_min_proba*100:.0f}%")
+            tabular_sell_veto, recommendation, score, signal_source, (
+                signal_confidence
+            ) = _tabular_sell_veto(
+                config, coin, model_backend, model_name, tab_decision,
+                tab_confidence, tab_sell_proba, tabular_sell_veto, recommendation,
+                score, signal_source, signal_confidence,
+            )
 
             should_apply, gate_reason = should_apply_tabular_signal(
                 config,
@@ -370,45 +488,18 @@ def analyze_coin(  # noqa: C901
                 tab_decision=tab_decision,
                 tab_confidence=tab_confidence,
             )
-            if (
-                config.tabular_block_on_sell
-                and tab_decision == 'verkaufen'
-                and rule_recommendation in ['BUY', 'STRONG BUY']
-                and not tabular_sell_veto
-            ):
-                should_apply = False
-                gate_reason = 'sell_below_entry_veto_threshold'
-                logger.info(
-                    "  🛡️ %s sell signal below entry-veto threshold for %s; "
-                    "preserving rule BUY (P(sell)=%.0f%%, threshold=%.0f%%)",
-                    model_name,
-                    coin,
-                    tab_sell_proba * 100,
-                    config.tabular_sell_block_min_proba * 100,
-                )
-            required_confidence = config.tabular_buy_min_confidence if tab_decision == 'kaufen' else config.tabular_min_confidence
-            if tab_confidence >= required_confidence and not should_apply:
-                logger.info(
-                    f"  🚧 {model_name} gated for {coin}: {gate_reason} "
-                    f"(rule={rule_recommendation}, rule_score={rule_score}, "
-                    f"tab_decision={tab_decision}, tab_confidence={tab_confidence*100:.0f}%)"
-                )
+            should_apply = _tabular_entry_gate(
+                config, coin, model_name, rule_recommendation, rule_score,
+                tab_decision, tab_confidence, tab_sell_proba, tabular_sell_veto,
+                should_apply, gate_reason,
+            )
 
-            if should_apply:
-                signal_source = model_backend
-                signal_confidence = tab_confidence
-                if tab_decision == 'kaufen':
-                    if recommendation in ['HOLD', 'HOLD (Up-Trend)', 'HOLD (Down-Trend)']:
-                        recommendation = 'BUY'
-                        score = max(score, 72)
-                    elif recommendation in ['BUY', 'STRONG BUY']:
-                        score = min(score + int(tab_confidence * 12), 97)
-                elif tab_decision == 'verkaufen':
-                    if recommendation in ['HOLD', 'HOLD (Up-Trend)', 'BUY', 'STRONG BUY']:
-                        recommendation = 'WEAK SELL'
-                        score = min(score, 28)
-                    elif recommendation in ['SELL', 'WEAK SELL']:
-                        score = max(score - int(tab_confidence * 8), 3)
+            recommendation, score, signal_source, signal_confidence = (
+                _apply_tabular_decision(
+                    model_backend, tab_decision, tab_confidence, should_apply,
+                    recommendation, score, signal_source, signal_confidence,
+                )
+            )
         except (IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as e:
             if config.tabular_model_backend == 'hailo':
                 logger.error(

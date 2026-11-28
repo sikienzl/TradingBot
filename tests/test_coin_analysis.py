@@ -556,3 +556,244 @@ def test_atr_gate_skips_optional_models_before_inference(monkeypatch, caplog):
     assert result["signal_source"] == "rules"
     assert calls == []
     assert "ATR gate not met" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# analyze_coin - pinned behaviour of the extracted analysis stages
+#
+# These tests describe the observable contract of the indicator set, the ATR
+# gate, the tabular sell veto, the tabular entry gate and the tabular decision
+# maths. They pin the behaviour that the helper split must preserve exactly.
+# --------------------------------------------------------------------------- #
+
+def test_analyze_coin_indicator_set_exact_values() -> None:
+    frame = _ohlcv(60)
+    result = analyze_coin(
+        _Config(), _fetcher(frame), None, None, "BTC", 100.0,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert result["rsi"] == pytest.approx(100.0)
+    assert result["sma_short"] == pytest.approx(104.95)
+    assert result["sma_long"] == pytest.approx(103.45)
+    assert result["ema_20"] == pytest.approx(104.95258968935856)
+    assert result["ret_1"] == pytest.approx(0.000945179584121103)
+    assert result["ret_3"] == pytest.approx(0.0028409090909091717)
+
+
+def test_analyze_coin_flat_history_rsi_is_nan_and_returns_zero() -> None:
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60, drift=0.0)), None, None, "BTC", 100.0,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert math.isnan(result["rsi"])
+    assert result["sma_short"] == 100.0
+    assert result["sma_long"] == 100.0
+    assert result["ema_20"] == 100.0
+    assert result["ret_1"] == 0.0
+    assert result["ret_3"] == 0.0
+
+
+def test_analyze_coin_short_history_return_fallbacks() -> None:
+    # Two rows: ret_1 is computable, ret_3 needs four rows and falls back to 0.
+    result = analyze_coin(
+        _Config(ohlcv_limit=7), _fetcher(_ohlcv(2)), None, None, "BTC", 100.0,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert result["ret_1"] == pytest.approx(0.1 / 100.0)
+    assert result["ret_3"] == 0.0
+
+    result = analyze_coin(
+        _Config(ohlcv_limit=7), _fetcher(_ohlcv(4)), None, None, "BTC", 100.0,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert result["ret_1"] == pytest.approx(0.1 / 100.2)
+    assert result["ret_3"] == pytest.approx(0.3 / 100.0)
+
+
+def test_analyze_coin_atr_pct_is_none_for_non_positive_price() -> None:
+    # ATR(14) stays reportable while the percentage guard rejects price <= 0.
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60)), None, None, "BTC", 0.0,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert result["atr_14"] == pytest.approx(1.0)
+    assert result["atr_pct"] is None
+
+
+def test_analyze_coin_atr_pct_uses_the_current_price() -> None:
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60)), None, None, "BTC", 105.9,
+        rule_recommender=_rules(),
+    )
+    assert result is not None
+    assert result["atr_pct"] == pytest.approx(1.0 / 105.9)
+
+
+def test_analyze_coin_sell_veto_reports_the_model_backend_and_sell_proba(caplog) -> None:
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.85, "backend": "hailo",
+         "proba": {"kaufen": 0.05, "halten": 0.10, "verkaufen": 0.85}}
+    )
+    with caplog.at_level("INFO"):
+        result = analyze_coin(
+            _Config(tabular_sell_block_min_proba=0.6), _fetcher(_ohlcv(60)),
+            None, tabular, "BTC", 100.0, rule_recommender=_rules("BUY", 70),
+        )
+    assert result is not None
+    assert result["tabular_sell_veto"] is True
+    # The veto stamps the backend label and the sell probability, then the
+    # strong_override tabular signal pushes WEAK SELL from 25 to 19.
+    assert (result["recommendation"], result["score"]) == ("WEAK SELL", 19)
+    assert result["signal_source"] == "hailo"
+    assert result["signal_confidence"] == 0.85
+    assert result["tabular_sell_proba"] == 0.85
+    assert "sell-filter active for BTC: P(sell)=85% >= 60%" in caplog.text
+
+
+def test_analyze_coin_sell_veto_needs_the_sell_probability_threshold(caplog) -> None:
+    # Confidence clears the veto but P(sell) does not, so the entry gate keeps
+    # the rule BUY and the veto flag stays False.
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.85,
+         "proba": {"kaufen": 0.10, "halten": 0.10, "verkaufen": 0.55}}
+    )
+    with caplog.at_level("INFO"):
+        result = analyze_coin(
+            _Config(tabular_sell_block_min_proba=0.6), _fetcher(_ohlcv(60)),
+            None, tabular, "BTC", 100.0, rule_recommender=_rules("BUY", 70),
+        )
+    assert result is not None
+    assert result["tabular_sell_veto"] is False
+    assert (result["recommendation"], result["score"]) == ("BUY", 70)
+    assert result["signal_source"] == "rules"
+    assert "sell signal below entry-veto threshold for BTC; " \
+        "preserving rule BUY (P(sell)=55%, threshold=60%)" in caplog.text
+
+
+def test_analyze_coin_gated_tabular_log_reports_rule_and_model_fields(caplog) -> None:
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.7,
+         "proba": {"kaufen": 0.1, "halten": 0.2, "verkaufen": 0.7}}
+    )
+    with caplog.at_level("INFO"):
+        result = analyze_coin(
+            _Config(tabular_block_on_sell=False,
+                    tabular_override_min_confidence=0.95),
+            _fetcher(_ohlcv(60)), None, tabular, "BTC", 100.0,
+            rule_recommender=_rules("BUY", 60),
+        )
+    assert result is not None
+    assert (result["recommendation"], result["score"]) == ("BUY", 60)
+    assert "gated for BTC: gated_by_rules (rule=BUY, rule_score=60, " \
+        "tab_decision=verkaufen, tab_confidence=70%)" in caplog.text
+
+
+def test_analyze_coin_tabular_buy_lifts_hold_to_buy_floor(caplog) -> None:
+    tabular = _TabularPredictor(
+        {"decision": "kaufen", "confidence": 0.6,
+         "proba": {"kaufen": 0.6, "halten": 0.35, "verkaufen": 0.05}}
+    )
+    with caplog.at_level("INFO"):
+        result = analyze_coin(
+            _Config(tabular_source_gate_enabled=False), _fetcher(_ohlcv(60)),
+            None, tabular, "BTC", 100.0, rule_recommender=_rules("HOLD", 50),
+        )
+    assert result is not None
+    assert (result["recommendation"], result["score"]) == ("BUY", 72)
+    assert result["signal_source"] == "catboost"
+    assert result["signal_confidence"] == 0.6
+
+
+def test_analyze_coin_tabular_buy_boosts_existing_buy_by_confidence() -> None:
+    tabular = _TabularPredictor(
+        {"decision": "kaufen", "confidence": 0.8,
+         "proba": {"kaufen": 0.8, "halten": 0.15, "verkaufen": 0.05}}
+    )
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60)), None, tabular, "BTC", 100.0,
+        rule_recommender=_rules("BUY", 60),
+    )
+    assert result is not None
+    # score + int(confidence * 12) = 60 + 9.
+    assert (result["recommendation"], result["score"]) == ("BUY", 69)
+
+
+def test_analyze_coin_tabular_buy_boost_is_capped_at_97() -> None:
+    tabular = _TabularPredictor(
+        {"decision": "kaufen", "confidence": 0.9,
+         "proba": {"kaufen": 0.9, "halten": 0.08, "verkaufen": 0.02}}
+    )
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60)), None, tabular, "BTC", 100.0,
+        rule_recommender=_rules("STRONG BUY", 90),
+    )
+    assert result is not None
+    assert (result["recommendation"], result["score"]) == ("STRONG BUY", 97)
+
+
+def test_analyze_coin_tabular_sell_turns_hold_into_weak_sell_floor(caplog) -> None:
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.6,
+         "proba": {"kaufen": 0.05, "halten": 0.35, "verkaufen": 0.6}}
+    )
+    with caplog.at_level("INFO"):
+        result = analyze_coin(
+            _Config(tabular_block_on_sell=False,
+                    tabular_source_gate_enabled=False),
+            _fetcher(_ohlcv(60)), None, tabular, "BTC", 100.0,
+            rule_recommender=_rules("HOLD", 50),
+        )
+    assert result is not None
+    assert (result["recommendation"], result["score"]) == ("WEAK SELL", 28)
+    assert result["signal_source"] == "catboost"
+    assert result["signal_confidence"] == 0.6
+
+
+def test_analyze_coin_tabular_sell_deepens_existing_sell_by_confidence() -> None:
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.9,
+         "proba": {"kaufen": 0.02, "halten": 0.08, "verkaufen": 0.9}}
+    )
+    result = analyze_coin(
+        _Config(tabular_block_on_sell=False), _fetcher(_ohlcv(60)),
+        None, tabular, "BTC", 100.0, rule_recommender=_rules("SELL", 20),
+    )
+    assert result is not None
+    # score - int(confidence * 8) = 20 - 7.
+    assert (result["recommendation"], result["score"]) == ("SELL", 13)
+
+
+def test_analyze_coin_tabular_sell_deepening_is_floored_at_3() -> None:
+    tabular = _TabularPredictor(
+        {"decision": "verkaufen", "confidence": 0.95,
+         "proba": {"kaufen": 0.01, "halten": 0.04, "verkaufen": 0.95}}
+    )
+    result = analyze_coin(
+        _Config(tabular_block_on_sell=False), _fetcher(_ohlcv(60)),
+        None, tabular, "BTC", 100.0, rule_recommender=_rules("WEAK SELL", 10),
+    )
+    assert result is not None
+    assert (result["recommendation"], result["score"]) == ("WEAK SELL", 3)
+
+
+def test_analyze_coin_records_the_backend_label_of_every_tabular_decision(monkeypatch) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(
+        "src.coin_analysis.record_backend_selection", seen.append
+    )
+    tabular = _TabularPredictor(
+        {"decision": "halten", "confidence": 0.7, "backend": "hailo",
+         "proba": {"kaufen": 0.2, "halten": 0.7, "verkaufen": 0.1}}
+    )
+    result = analyze_coin(
+        _Config(), _fetcher(_ohlcv(60)), None, tabular, "BTC", 100.0,
+        rule_recommender=_rules("HOLD", 50),
+    )
+    assert result is not None
+    assert seen == ["hailo"]
+    assert result["signal_source"] == "rules"
