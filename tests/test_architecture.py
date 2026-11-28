@@ -128,10 +128,11 @@ TRADING_BOT_IMPORTERS: frozenset[str] = frozenset({"init_kraken_paper"})
 LINE_CEILINGS: dict[str, int] = {
     "trading_bot.py": 2055,
     # Explicit decision: raising this ceiling is the cost of splitting
-    # confirm_order_fill_record (cc 16 -> 3 + four stage helpers). The split adds
+    # confirm_order_fill_record (cc 16 -> 3 + four stage helpers) and
+    # execute_real_trade (cc 15 -> 9 + four stage helpers). Both splits add
     # signature/docstring boilerplate only, no new behaviour, and the cyclomatic
     # complexity ratchet in test_complexity.py is the tighter bound here.
-    "execution_service.py": 802,
+    "execution_service.py": 894,
     "entry_selection.py": 750,
     "public_paper_dashboard.py": 695,
     "historical_backtest.py": 637,

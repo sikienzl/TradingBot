@@ -21,7 +21,11 @@ from src.execution_service import (
     _account_terminal_response,
     _cancel_pending_order,
     _confirmed_fill_with_fallback,
+    _market_size_gate,
     _refresh_until_terminal,
+    _require_trading_allowed,
+    _run_action_step,
+    _verify_open_orders_and_owner,
     confirm_order_fill,
     confirm_order_fill_record,
     execute_real_trade,
@@ -56,6 +60,8 @@ class _ExchangeStub:
         open_orders: list[dict[str, Any]] | None = None,
         closed_orders: list[dict[str, Any]] | None = None,
         order_error: Exception | None = None,
+        open_error: Exception | None = None,
+        open_notlist: bool = False,
     ) -> None:
         self.min_amount = min_amount
         self.buy_order = {"id": "buy-1", "status": "closed"} if buy_order is None else buy_order
@@ -63,6 +69,8 @@ class _ExchangeStub:
         self.open_orders = open_orders or []
         self.closed_orders = closed_orders
         self.order_error = order_error
+        self.open_error = open_error
+        self.open_notlist = open_notlist
         self.calls: list[tuple[Any, ...]] = []
 
     def market(self, symbol: str) -> dict[str, Any]:
@@ -71,6 +79,10 @@ class _ExchangeStub:
 
     def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]:
         self.calls.append(("open_orders", symbol))
+        if self.open_error is not None:
+            raise self.open_error
+        if self.open_notlist:
+            return "not-a-list"  # type: ignore[return-value]
         return self.open_orders
 
     def fetch_closed_orders(self, symbol: str) -> list[dict[str, Any]]:
@@ -905,6 +917,165 @@ def test_kill_switch_blocks_live_orders_before_exchange_call(tmp_path, action):
     assert executed is False
     assert exchange.calls == []
     assert recorder.events == []
+
+
+# ---------------------------------------------------------------------------
+# Real trade stages - pinned behaviour of the extracted stages
+# ---------------------------------------------------------------------------
+def test_require_trading_allowed_rejects_a_latched_kill_switch(tmp_path, caplog):
+    kill_switch = tmp_path / "STOP_TRADING"
+    kill_switch.touch()
+    config = _Config()
+    config.kill_switch_file = str(kill_switch)
+
+    with caplog.at_level(logging.CRITICAL, logger="src.execution_service"):
+        allowed = _require_trading_allowed(
+            _ExchangeStub(), config, "buy", "BTC",
+            logging.getLogger("src.execution_service"))
+
+    assert allowed is False
+    assert "kill switch is active" in caplog.text
+
+
+def test_require_trading_allowed_rejects_a_missing_exchange(caplog):
+    with caplog.at_level(logging.ERROR, logger="src.execution_service"):
+        allowed = _require_trading_allowed(
+            None, _Config(), "sell", "BTC",
+            logging.getLogger("src.execution_service"))
+
+    assert allowed is False
+    assert "without an exchange" in caplog.text
+
+
+def test_require_trading_allowed_accepts_a_live_exchange():
+    assert _require_trading_allowed(
+        _ExchangeStub(), _Config(), "buy", "BTC",
+        logging.getLogger("src.execution_service")) is True
+
+
+def test_market_size_gate_hands_the_market_back_on_rejection():
+    exchange = _ExchangeStub(min_amount=1.0)
+
+    market, ok = _market_size_gate(
+        exchange, _Config(), "BTC", 100.0, 50.0, "BTC/EUR",
+        logging.getLogger("src.execution_service"))
+
+    assert ok is False
+    assert market == {"limits": {"amount": {"min": 1.0}}}
+    assert exchange.calls == [("market", "BTC/EUR")]
+
+
+def test_market_size_gate_accepts_when_the_exchange_publishes_no_minimum():
+    exchange = _ExchangeStub(min_amount=None)
+
+    market, ok = _market_size_gate(
+        exchange, _Config(), "BTC", 100.0, 50.0, "BTC/EUR",
+        logging.getLogger("src.execution_service"))
+
+    assert ok is True
+    assert market == {"limits": {"amount": {"min": None}}}
+
+
+def test_market_size_gate_accepts_at_the_published_minimum():
+    exchange = _ExchangeStub(min_amount=0.5)
+
+    assert _market_size_gate(
+        exchange, _Config(), "BTC", 100.0, 50.0, "BTC/EUR",
+        logging.getLogger("src.execution_service"))[1] is True
+
+
+@pytest.mark.parametrize(
+    "stub_kwargs",
+    [{"open_error": AttributeError("no fetch_open_orders")},
+     {"open_error": ccxt.NetworkError("unreachable")},
+     {"open_notlist": True},
+     {"open_orders": [{"id": "pending"}]}],
+)
+def test_verify_open_orders_fails_closed_on_unreadable_or_occupied_state(stub_kwargs, caplog):
+    exchange = _ExchangeStub(**stub_kwargs)
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+
+    with caplog.at_level(logging.ERROR, logger="src.execution_service"):
+        ok = _verify_open_orders_and_owner(
+            exchange, recorder.real_hooks(), "BTC/EUR",
+            logging.getLogger("src.execution_service"))
+
+    assert ok is False
+    assert exchange.calls == [("open_orders", "BTC/EUR")]
+    assert recorder.events == []
+
+
+def test_verify_open_orders_takes_the_execution_lease_once_clear():
+    exchange = _ExchangeStub()
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    hooks = replace(recorder.real_hooks(),
+                    assert_execution_owner=lambda: recorder.events.append(("owner",)))
+
+    assert _verify_open_orders_and_owner(
+        exchange, hooks, "BTC/EUR",
+        logging.getLogger("src.execution_service")) is True
+    assert recorder.events == [("owner",)]
+
+
+def test_run_action_step_lets_an_unknown_action_reach_the_balance_refresh():
+    exchange = _ExchangeStub()
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+
+    ok = _run_action_step(
+        exchange, _Config(), _portfolio(), _performance(), recorder.real_hooks(),
+        "BTC", "hold", 100.0, 50.0, "BTC/EUR", None,
+        signal_source="rules", signal_confidence=None,
+        recommendation="HOLD", reason="", client_order_id=None,
+        logger=logging.getLogger("src.execution_service"))
+
+    assert ok is True
+    assert exchange.calls == []
+    assert recorder.events == []
+
+
+def test_run_action_step_stops_when_the_buy_side_fails(tmp_path):
+    config = _Config()
+    config.kill_switch_file = str(tmp_path / "STOP")
+    exchange = _ExchangeStub()
+    recorder = _Recorder(fill_error=ValueError("remains non-terminal"))
+
+    ok = _run_action_step(
+        exchange, config, _portfolio(), _performance(), recorder.real_hooks(),
+        "BTC", "buy", 100.0, 50.0, "BTC/EUR", None,
+        signal_source="rules", signal_confidence=None,
+        recommendation="BUY", reason="ENTRY", client_order_id=None,
+        logger=logging.getLogger("src.execution_service"))
+
+    assert ok is False
+    assert exchange.calls == [("buy", "BTC/EUR", 0.5)]
+    assert recorder.events == [("confirm_fill", "buy-1")]
+
+
+def test_run_action_step_runs_the_sell_side():
+    exchange = _ExchangeStub()
+    portfolio = _portfolio()
+    portfolio.holdings["BTC"] = 1.0
+    portfolio.open_trades["BTC"] = {
+        "buy_price": 90.0, "amount_coin": 1.0, "amount_base": 90.0,
+        "signal_source": "rules", "signal_confidence": None,
+        "recommendation": "HOLD",
+    }
+    performance = _performance()
+    recorder = _Recorder(fill=(1.0, 110.0, 110.0))
+
+    ok = _run_action_step(
+        exchange, _Config(), portfolio, performance, recorder.real_hooks(),
+        "BTC", "sell", 110.0, 110.0, "BTC/EUR", None,
+        signal_source="rules", signal_confidence=None,
+        recommendation="SELL", reason="EXIT", client_order_id=None,
+        logger=logging.getLogger("src.execution_service"))
+
+    assert ok is True
+    assert exchange.calls == [("sell", "BTC/EUR", 1.0)]
+    assert portfolio.open_trades == {}
+    assert portfolio.holdings["BTC"] == 1.0
+    assert recorder.journal_rows[0]["action"] == "sell"
+    assert recorder.events[-1] == ("sell_ts", "BTC")
 
 
 # ---------------------------------------------------------------------------
