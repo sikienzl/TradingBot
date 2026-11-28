@@ -217,6 +217,26 @@ a version heading is assigned when a release is prepared.
   on-disk order is the one reported, and seven broken JSON files are driven
   through `read_risk_state()` to prove the runtime path still fails closed with
   `unreadable` set for each of them.
+- `tests/test_coin_analysis.py` pins the analysis stages that `analyze_coin()`
+  runs, so splitting that function cannot silently drop a gate: the exact
+  indicator set the module computes for a rising history (RSI, both SMAs, EMA 20
+  and the one and three period returns), the fallbacks a short history produces
+  (RSI stays `nan` and scores zero when the history has no drift, a two row
+  history still yields a one period return while the three period return is
+  zero), the ATR gate on a non-positive price (the ATR itself is still computed
+  while the ATR ratio becomes unknown, which is what keeps an instrument without
+  a usable price out of inference), and the ATR ratio against the current price
+  rather than the last candle. The tabular signal path is pinned on both sides
+  of the veto: a confident model that predicts selling vetoes a rule BUY and
+  reports the backend and the sell probability, a confident model whose sell
+  probability stays below the veto threshold must preserve that rule BUY, and
+  the gated log line reports the rule side and the model side together. The
+  score remapping is pinned for every direction (a model BUY lifts a rule HOLD
+  to the BUY floor and boosts an existing BUY by its confidence, the boost is
+  capped, a model SELL turns a rule HOLD into the WEAK SELL floor and deepens an
+  existing sell, and that deepening is floored), plus that the backend label of
+  every tabular decision reaches the inference audit even when the rule verdict
+  is what survives.
 
 ### Changed
 
@@ -294,6 +314,38 @@ a version heading is assigned when a release is prepared.
   identical, and the `return RiskState(...)` is identical once the two local
   variables are renamed. The new tests were then run against the original module
   and passed unchanged, which shows they pin behaviour rather than structure.
+- The third hotspot comes out of that list, and it is the function every
+  candidate passes through. `analyze_coin()` in `src/coin_analysis.py` sat at
+  complexity 17: one body that computed the indicators, applied the ATR gate,
+  asked the tabular model for a verdict, used that verdict to veto a rule BUY,
+  and then remapped the rule score. It is now an orchestrator at complexity 6
+  over five helpers - `_compute_indicators()`, `_atr_gate()`,
+  `_tabular_sell_veto()`, `_tabular_entry_gate()` and
+  `_apply_tabular_decision()` - each at complexity 1 to 8, so the largest
+  function in the module is now 10, which is the gate itself. The order of the
+  stages is what keeps the decision pyramid honest: the inexpensive technical
+  gate still runs before any inference is attempted, a candidate the ATR gate
+  rejects never reaches a model, and a model verdict still cannot bypass a
+  technical gate. Every log message and every returned field is unchanged,
+  because the journal, the scorecard and the tests quote them. The exception
+  entry is deleted and the `def` line loses its `# noqa: C901`, taking the
+  ratchet from 40 pinned hotspots to 39.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split modules were loaded side by side and fed the same 42 000 decision
+  contexts (rising, falling, flat and noisy histories, rule BUY/SELL/HOLD,
+  models that are absent, unconfident, confident-buy or confident-sell, with the
+  sell probability swept across the veto threshold, the entry gate enabled and
+  disabled, sell blocking enabled and disabled, and the ATR gate rejecting
+  candidates before inference), compared on the returned recommendation, score,
+  signal source, confidence and reason, on the raised exception, on the full log
+  record sequence and on the backend labels offered to the inference audit -
+  zero mismatches. An AST inventory showed the same 10 log message templates on
+  both sides. Because the split stays inside one module, two stronger checks were
+  possible: each helper body is byte-identical to the statement list it replaced
+  (`ast.dump()`), and the orchestrator with its five calls replaced by those
+  statement lists is byte-identical to the original function body. The new tests
+  were then run against the original module and passed unchanged, which shows
+  they pin behaviour rather than structure.
 
 ## v1.0.33 - 2026-11-27
 
