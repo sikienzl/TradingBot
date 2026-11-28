@@ -36,9 +36,10 @@ apt-get install -y -q grafana
 _ok "Packages installed."
 
 mkdir -p /opt/trading_2/results/scorecards/textfile
+mkdir -p /opt/trading_2/results/alert_relay
 chown -R trading:trading /opt/trading_2/results
 
-for unit in pnl-exporter.service scorecard-status.service scorecard-status.timer node-exporter-textfile.service trading-operational-health.service trading-operational-health.timer trading-alert-relay.service; do
+for unit in pnl-exporter.service scorecard-status.service scorecard-status.timer node-exporter-textfile.service trading-operational-health.service trading-operational-health.timer trading-alert-relay.service alert-relay-preflight.service alert-relay-preflight.timer; do
   src="${INSTALL_DIR}/deploy/${unit}"
   dst="${SYSTEMD_DIR}/${unit}"
   [[ -f "$src" ]] || _die "Missing unit file: $src"
@@ -71,7 +72,26 @@ systemctl enable --now scorecard-status.timer
 systemctl enable --now trading-operational-health.timer
 systemctl start trading-operational-health.service
 systemctl enable --now trading-alert-relay.service prometheus-alertmanager.service
+systemctl enable --now alert-relay-preflight.timer
 systemctl restart prometheus
+
+# Verify the receiver wiring immediately. Without --probe this only reads the
+# configuration, so installing monitoring never sends a test notification; a
+# finding here means alerts cannot be delivered and an operator has to fix it.
+_info "Checking alert relay configuration..."
+relay_preflight_status=0
+(cd "$INSTALL_DIR" && PYTHONPATH="$INSTALL_DIR" "$INSTALL_DIR/.venv/bin/python" \
+  -m scripts.check_alert_relay_config --no-probe) || relay_preflight_status=$?
+chown -R trading:trading /opt/trading_2/results/alert_relay
+if [[ "$relay_preflight_status" -eq 0 ]]; then
+  _ok "Alert relay configuration is coherent."
+else
+  _info "The alert relay configuration has findings (above): no Alertmanager"
+  _info "notification can reach the private receiver until they are fixed."
+  _info "Verify delivery end to end after setting"
+  _info "TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1 in a drop-in, then run"
+  _info "  sudo systemctl start alert-relay-preflight.service"
+fi
 
 # ── Grafana provisioning ───────────────────────────────────────────────────────
 _info "Configuring Grafana..."

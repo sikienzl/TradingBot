@@ -18,7 +18,11 @@ Environment=TRADING_BOT_LOG_FILE=/opt/trading_2/logs/bot.log
 # crash or a blocked apply, so a dead timer is visible without journal-reading.
 # jsonl_retention is the daily store retention pass; it writes the same marker
 # format, so the generic scheduled-task alerts cover it as well.
-Environment=TRADING_TASK_STATUS_FILES=daily_review=/opt/trading_2/results/daily_review/latest_status.env,scorecard=/opt/trading_2/results/scorecards/latest_status.env,weekly_tuning=/opt/trading_2/results/tuning/latest_status.env,jsonl_retention=/opt/trading_2/results/jsonl_retention/latest_status.env
+# alert_relay_preflight is the daily read-only check of the alerting path
+# itself (scripts/check_alert_relay_config.py). Its exit code is the only
+# signal that an alert could ever reach an operator, so it is listed here
+# rather than inventing a parallel metric.
+Environment=TRADING_TASK_STATUS_FILES=daily_review=/opt/trading_2/results/daily_review/latest_status.env,scorecard=/opt/trading_2/results/scorecards/latest_status.env,weekly_tuning=/opt/trading_2/results/tuning/latest_status.env,jsonl_retention=/opt/trading_2/results/jsonl_retention/latest_status.env,alert_relay_preflight=/opt/trading_2/results/alert_relay/latest_status.env
 Environment=TRADING_DISK_PATHS=/opt/trading_2
 Environment=TRADING_HEALTH_METRICS_FILE=/opt/trading_2/results/scorecards/textfile/trading_health.prom
 # Fill reconciliation summary written by the bot at startup and by

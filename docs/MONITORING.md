@@ -277,8 +277,9 @@ Scheduled-task, capacity, and analytics gauges come from the same timer:
   published, so a profile that does not run a timer exports nothing for it.
   The Pi unit lists `daily_review`, `scorecard`
   (`results/scorecards/latest_status.env`), `weekly_tuning`
-  (`results/tuning/latest_status.env`) and `jsonl_retention`
-  (`results/jsonl_retention/latest_status.env`): each wrapper writes a marker on
+  (`results/tuning/latest_status.env`), `jsonl_retention`
+  (`results/jsonl_retention/latest_status.env`) and `alert_relay_preflight`
+  (`results/alert_relay/latest_status.env`): each wrapper writes a marker on
   every attempt, including a crash before its main step, so a stopped timer is
   visible as a stale or failed task instead of as silence.
 - `TRADING_DISK_PATHS` (comma-separated) exports `trading_disk_total_bytes`,
@@ -402,7 +403,8 @@ fallback alerts. A configured release root with no usable `active` release
 (`TradingModelReleaseMissing`, critical) and a live release whose artifacts no
 longer match their manifest checksums (`TradingModelReleaseArtifactMismatch`,
 critical) are the model release alerts - the second is the state where the bot is
-trading on a model the validated package no longer describes. 
+trading on a model the validated package no longer describes. An alerting path
+that cannot deliver is reported by `TradingAlertRelayPreflightFailed`, critical.
 `tests/test_alert_rules.py`
 fails when one of those rules references a metric the exporter does not emit.
 The installer
@@ -411,8 +413,11 @@ monitoring, create `/etc/trading-alert-relay.env` from
 `deploy/trading-alert-relay.env.example` with the organization's private HTTPS
 webhook URL, owned by `root:trading` with mode `0640`. Never commit the URL or
 provider credentials. The relay binds only to `127.0.0.1:9095`; Alertmanager
-posts to that local endpoint, and the relay forwards only to HTTPS. Test
-delivery with a staging receiver before relying on alerts operationally.
+posts to that local endpoint, and the relay forwards only to HTTPS.
+
+Because the credential deliberately never enters Git, no CI job can tell a
+working alerting path from a deployment that silently never delivers. That gap is
+what `alert-relay-preflight.timer` closes - see **Alert relay preflight** below.
 
 Useful checks after installation:
 
@@ -422,6 +427,52 @@ cat /opt/trading_2/results/scorecards/textfile/trading_health.prom
 promtool check rules /etc/prometheus/rules/trading-alerts.yml
 amtool check-config /etc/alertmanager/alertmanager.yml
 ```
+
+## Alert relay preflight
+
+`scripts/check_alert_relay_config.py` (implemented in
+`src/alert_relay_preflight.py`) answers the one monitoring question the
+dashboards cannot: would an alert actually reach an operator? It reads
+`/etc/trading-alert-relay.env` and `/etc/alertmanager/alertmanager.yml`
+read-only and reports every finding with a stable code - a missing or unreadable
+env file, an owner or mode that is not `root:trading`/`0640`, a URL that is
+absent, not HTTPS, unparseable or still the template placeholder, a relay port
+that is not a usable TCP port, an Alertmanager config with no webhook receiver,
+a receiver that posts somewhere other than the endpoint the relay binds, and
+`send_resolved` not enabled. Every input fails closed: a preflight that cannot
+read its inputs never reports the alerting path as healthy.
+
+```sh
+# configuration only - never sends anything
+sudo -u trading /opt/trading_2/.venv/bin/python -m scripts.check_alert_relay_config
+# verify real delivery: posts one obviously synthetic test alert through the
+# loopback relay, so the private receiver really receives it
+sudo -u trading /opt/trading_2/.venv/bin/python -m scripts.check_alert_relay_config --probe
+cat /opt/trading_2/results/alert_relay/latest_status.env
+systemctl status alert-relay-preflight.timer
+```
+
+With `--probe` the relay answers `204` only after its HTTPS receiver accepted the
+payload, which is why a probe is delivery evidence rather than a connectivity
+check. Probing is opt-in because it is a real notification: the unit leaves
+`TRADING_ALERT_RELAY_PREFLIGHT_PROBE` unset and `--no-probe` overrides an
+environment setting, so the daily `04:10` run (`Persistent=true`) only ever
+re-reads the configuration unless an operator enables probing in a drop-in.
+
+Exit codes are stable: `0` coherent (with `--probe`: accepted), `1` at least one
+configuration finding, `2` coherent but the relay rejected the test alert. Each
+run writes `results/alert_relay/latest_status.env` in the scheduled-task marker
+format, so the health exporter publishes it as the `alert_relay_preflight` task
+and `TradingAlertRelayPreflightFailed` fires when that exit code is non-zero for
+30 minutes; a preflight that never runs is caught by the generic
+`TradingScheduledTask*` rules. The unit itself accepts `0 1 2` as a clean exit,
+which keeps "the timer is broken" separate from "alerts cannot be delivered".
+
+Nothing here mutates a deployment: the preflight never writes to either file,
+never restarts the relay and never contacts anything except the loopback relay.
+`scripts/install_monitoring_pi.sh` runs it once without `--probe` at install time
+and prints the findings, so a broken receiver configuration is visible the moment
+monitoring is installed rather than at the first real incident.
 
 ## JSONL store retention
 

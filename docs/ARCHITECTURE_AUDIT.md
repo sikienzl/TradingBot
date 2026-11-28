@@ -416,9 +416,37 @@ promote/validate/rollback cycle in the release tooling job - the only CI job
 without third-party dependencies, which is also what keeps the release CLI free
 of numpy, pandas and CatBoost imports.
 
-**Next:** Configure the private receiver on each deployment and validate
-delivery in staging. Keep the dashboard read-only and the Pi monitoring path
-independent from cluster services.
+The relay ships as a repository unit and the installer enables it, but the
+release archive deliberately carries no receiver credential, so a deployment had
+no evidence that the alerting path is configured or able to deliver; a missing
+receiver was discovered only when an alert fired. The repository side of that
+gap is now observable. `src.alert_relay_preflight` (read-only, layer 1) reads the
+root-owned relay env file and the Alertmanager template without ever exposing the
+webhook secret, reporting only whether a URL is set plus its scheme and host, and
+returns fail-closed findings for a missing file, an unexpected owner/mode, a
+placeholder or non-HTTPS URL, a relay port the relay unit and the Alertmanager
+receiver do not agree on, and a receiver that is not wired to the local relay at
+all. With `TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1` (or `--probe`) it additionally
+POSTs one synthetic alert with a distinctive name to the loopback relay and
+requires a 2xx, which is the only delivery evidence the repository can produce
+without a real receiver; the secret is never copied into the request.
+`scripts/check_alert_relay_config.py` runs the check on demand and
+`deploy/alert-relay-preflight.timer` runs it daily at 04:10, publishing the
+result as the fifth operational-health task, so `TradingAlertRelayPreflightFailed`
+fires when the wiring is broken while `TradingScheduledTask*` fires when the check
+itself never runs; the unit declares `SuccessExitStatus=0 1 2` because a finding
+is data, not a failed unit. The installer runs the check once without probing and
+prints the findings. Observed state is unchanged: the receiver on the inspected
+host stays operator-managed and no delivery evidence exists in Git, and enabling
+the probe stays an operator decision because a probe is an outbound HTTPS
+request. The cluster profile is unaffected - the check only reads files that the
+Pi monitoring installer owns.
+
+**Next:** Configure the private receiver on each deployment, then let
+`alert-relay-preflight.timer` (or `scripts/check_alert_relay_config.py --probe`)
+verify the env file, the Alertmanager wiring and relay delivery on the node
+itself. Keep the dashboard read-only and the Pi monitoring path independent from
+cluster services.
 
 ## Prioritized implementation order
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Trading Bot - Alert relay configuration preflight timer (daily)
+
+[Timer]
+# Early morning, after the 03:30 store retention pass and well before the
+# 21:00 dry-run review. Alert routing only breaks when something changed -
+# a rotated credential, an edited Alertmanager file, a relay that stopped -
+# so a daily read-only check is enough to notice within a day instead of
+# discovering it during an incident. Persistent=true catches up after
+# downtime so a Pi that was off for a week still reports.
+OnCalendar=*-*-* 04:10:00
+AccuracySec=60s
+Persistent=true
+Unit=alert-relay-preflight.service
+
+[Install]
+WantedBy=timers.target

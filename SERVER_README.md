@@ -1059,6 +1059,9 @@ This installs and enables:
   `/etc/trading-health.env`, which is created from
   `deploy/trading-health.env.example`)
 - `trading-alert-relay.service` (loopback-only webhook relay)
+- `alert-relay-preflight.timer` (daily read-only check that the relay and
+  Alertmanager are actually wired to deliver; run once during install without
+  `--probe`, so no test notification is sent)
 - local Prometheus scraping on port 9090, Alertmanager on 9093 and the
   `deploy/trading-alerts.yml` rule file
 - Grafana dashboard at port 3000 (Login: admin / admin)
@@ -1098,7 +1101,8 @@ two-node CM5 cluster are deployed differently:
 - `trading-bot-pi-<version>.tar.gz` - single Raspberry Pi: runtime scripts,
   the `docs/` guides, `requirements-pi.txt`, systemd units (including the
   weekly scorecard, research-signal, auto-tuning, daily dry-run review,
-  JSONL store retention, operational-health and alert-relay units), the Prometheus/Alertmanager and
+  JSONL store retention, operational-health, alert-relay and alert-relay
+  preflight units), the Prometheus/Alertmanager and
   Grafana config files the monitoring installer copies (including
   `deploy/alertmanager.yml` and the `deploy/*.env.example` templates), the
   analytics PostgreSQL backup wrappers and their service/timer units

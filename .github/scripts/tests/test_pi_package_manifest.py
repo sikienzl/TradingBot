@@ -114,6 +114,8 @@ class PiPackageManifestTest(unittest.TestCase):
             "trading-operational-health.service",
             "trading-operational-health.timer",
             "trading-alert-relay.service",
+            "alert-relay-preflight.service",
+            "alert-relay-preflight.timer",
         ):
             self.assertIn(f"deploy/{unit}", staged)
 
