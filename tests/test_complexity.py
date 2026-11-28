@@ -88,7 +88,6 @@ EXCEPTIONS: dict[str, int] = {
     "src/market_data.py::fetch_market_data": 11,
     "src/market_observations.py::_valid_rows": 12,
     "src/open_trade_manager.py::manage_open_trades": 12,
-    "src/portfolio_bootstrap.py::refresh_live_portfolio_balance": 16,
     "src/public_market_recorder.py::PublicMarketRecorder._record_candles": 12,
     "src/public_paper_dashboard.py::_read_bot_log": 14,
     "src/public_paper_dashboard.py::load_dashboard_data": 14,

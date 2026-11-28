@@ -307,6 +307,29 @@ a version heading is assigned when a release is prepared.
   eight soft reasons come back in baseline, recent-window, source-delta order,
   the optional arguments default to disabled gates, and the GO reason is the one
   fixed sentence the status job prints.
+- `tests/test_portfolio_bootstrap.py` pins the live balance refresh stage by
+  stage, so splitting `refresh_live_portfolio_balance()` cannot silently reorder
+  the reconciliation: the open-order check runs before `fetch_balance`, which is
+  what keeps a pending order from being hidden behind a fresh balance read. An
+  exchange client without `fetch_open_orders` raises `RuntimeError` with no
+  chained cause - the fail-closed contract of this bootstrap is `RuntimeError`
+  for every unusable reconciliation input, not `TypeError` - while a ccxt error
+  from the same call keeps its cause. The order-list check is pinned for
+  accepting only an empty list, so `[{...}]`, a dict and a string all refuse.
+  The balance stage is pinned for the `(cash, holdings)` pair it returns, for a
+  payload with no `free` key reading as empty, for a non-dict `free` map raising
+  `TypeError`, for a payload without `.get` raising `AttributeError`, and for
+  every non-finite or negative base balance raising `ValueError` - all
+  unwrapped, because the `RuntimeError` wrapping happens only in the
+  orchestrator. It also pins the actual, slightly surprising behaviour that a
+  negative crypto amount never reaches that check, because
+  `extract_cash_and_holdings()` drops amounts `<= 0` first. The reconciliation
+  stage is pinned for being skipped entirely outside the first run, for
+  accepting a persisted snapshot that matches within tolerance, for refusing a
+  mismatch, and for refusing untracked crypto balances only when no snapshot
+  exists. The commit stage is pinned for writing cash, holdings and
+  `last_update`, for persisting only under `strict_persistence`, and for the
+  exact log line.
 
 ### Changed
 
@@ -531,6 +554,56 @@ a version heading is assigned when a release is prepared.
   function body. The tests that existed before the split were then run against
   the original module and passed unchanged, which shows they pin behaviour rather
   than structure.
+- The seventh hotspot comes out of that list, and it is the startup path that
+  decides whether a live bot may trade against the balances it thinks it has.
+  `refresh_live_portfolio_balance()` in `src/portfolio_bootstrap.py` sat at
+  complexity 16: one body that restored persisted state, refused an unusable
+  restore, checked the exchange for pending orders, read the free balances,
+  validated them, reconciled them against the restored snapshot and only then
+  committed them. It is now an orchestrator at complexity 6 over four stage
+  helpers - `_require_no_open_orders()` (4), `_fetch_live_balances()` (3),
+  `_require_reconciled_live_state()` (5) and `_apply_live_balances()` (2) - so
+  the largest function in the module is now `initialize_simulation_portfolio_from_kraken()`
+  at 10. The stage order is unchanged, which is what keeps the pending-order
+  check ahead of the balance read and every validation ahead of the commit, and
+  every message, exception type and `__cause__` chain is unchanged, because the
+  bot log and the tests quote them. The signature is untouched, since
+  `update_portfolio_balance()` and `src/trading_bot.py` call it with the same
+  keyword-only `log`. The exception entry is deleted and the `def` line loses
+  its `# noqa: C901`, taking the ratchet from 36 pinned hotspots to 35. Because
+  the four helpers only add signature and docstring boilerplate, the module
+  grows from 293 to 336 lines; `portfolio_bootstrap.py` has no `LINE_CEILINGS`
+  entry, so no ceiling decision was needed.
+  One suppression is new: the moved `if not callable(fetch_open_orders): raise
+  RuntimeError(...)` guard now sits at function top level instead of nested
+  inside `if initial_reconciliation:`, and Ruff's TRY004 only fires on the
+  un-nested form - verified by compiling both shapes. It carries the repo's
+  existing `# noqa: TRY004` convention with a comment naming why
+  `RuntimeError` is deliberate here.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split modules were loaded side by side and fed the same 280 000 refresh
+  calls (an exhaustive grid over the state file present or absent, `last_update`
+  seeded or not, `load_state()` succeeding or failing, the order list empty,
+  populated, a non-list, a ccxt error or a `ValueError`, `fetch_open_orders`
+  present or absent, ten balance payload shapes including `None`, a missing
+  `free` key, a non-dict `free` map and every exchange error class, strict
+  persistence on and off, base balances finite, negative, `NaN` or `inf`, and
+  holdings empty, tracked, untracked, negative or `NaN` - plus 40 000 randomised
+  cases) compared on the return value, the resulting cash, holdings,
+  `last_update` and initial value, the number of `save_state()` calls, the exact
+  exchange call sequence, the raised exception with its full `__cause__` chain
+  and the emitted log records - zero mismatches over three distinct outcome
+  classes. An AST inventory showed the same 15 raise sites and 20 message
+  templates and f-strings on both sides. Because the split stays inside one
+  module, two stronger checks were possible: each helper body is byte-identical
+  to the statement list it replaced (`ast.dump()`, with the four moved windows
+  found dynamically and shown to tile the original twelve-statement `try` body
+  exactly), and the orchestrator with its four calls replaced by those statement
+  lists is byte-identical to the original function body, docstring and
+  signature included. The tests that existed before the split were then run
+  against the original module and passed unchanged, and the new stage tests -
+  with the four helper imports stripped - also passed against the original
+  module, which shows they pin behaviour rather than structure.
 
 ## v1.0.33 - 2026-11-27
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import ccxt
@@ -18,6 +19,10 @@ from src.portfolio import Portfolio
 from src.portfolio_bootstrap import (
     PortfolioBootstrapContext,
     PortfolioBootstrapHooks,
+    _apply_live_balances,
+    _fetch_live_balances,
+    _require_no_open_orders,
+    _require_reconciled_live_state,
     currency_aliases,
     extract_cash_and_holdings,
     initialize_dry_run_portfolio,
@@ -528,3 +533,174 @@ def test_live_refresh_rejects_malformed_or_non_finite_balances(tmp_path, payload
         refresh_live_portfolio_balance(
             _context(_config(simulate_data=False), portfolio, exchange))
     assert portfolio.last_update is None
+
+
+# --- live balance refresh stages ---------------------------------------------
+# These pin the behaviour of the four stage helpers that the live refresh is
+# split into. They assert the ACTUAL contract of each stage in isolation: the
+# RuntimeError wrapping of ccxt/AttributeError/TypeError/ValueError happens only
+# in the orchestrator, so the stages themselves raise unwrapped.
+
+def test_require_no_open_orders_accepts_empty_list(tmp_path):
+    exchange = FakeExchange({"free": {"EUR": 1.0}})
+    _require_no_open_orders(_context(_config(), _portfolio(tmp_path), exchange))
+    assert exchange.calls == ["fetch_open_orders"]
+
+
+def test_require_no_open_orders_without_capability(tmp_path):
+    class NoOrdersExchange:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def fetch_balance(self):
+            self.calls.append("fetch_balance")
+            return {"free": {"EUR": 1.0}}
+
+    exchange = NoOrdersExchange()
+    with pytest.raises(RuntimeError, match="Cannot reconcile Kraken open orders") as info:
+        _require_no_open_orders(_context(_config(), _portfolio(tmp_path), exchange))
+    # Fail-closed contract: RuntimeError, not TypeError, and nothing chained.
+    assert info.value.__cause__ is None
+    assert exchange.calls == []
+
+
+def test_require_no_open_orders_wraps_ccxt_error(tmp_path):
+    class Boom(FakeExchange):
+        def fetch_open_orders(self):
+            self.calls.append("fetch_open_orders")
+            raise ccxt.NetworkError("unreachable")
+
+    with pytest.raises(RuntimeError, match="Cannot reconcile Kraken open orders") as info:
+        _require_no_open_orders(_context(_config(), _portfolio(tmp_path), Boom()))
+    assert isinstance(info.value.__cause__, ccxt.NetworkError)
+
+
+@pytest.mark.parametrize("orders", [[{"id": "o1"}], {"not": "a list"}, "orders"])
+def test_require_no_open_orders_refuses_unusable_order_lists(tmp_path, orders):
+    exchange = FakeExchange({"free": {"EUR": 1.0}})
+    exchange.fetch_open_orders = lambda: orders
+
+    with pytest.raises(RuntimeError, match="open or unrecognized orders") as info:
+        _require_no_open_orders(_context(_config(), _portfolio(tmp_path), exchange))
+    assert info.value.__cause__ is None
+
+
+def test_fetch_live_balances_returns_cash_and_holdings(tmp_path):
+    exchange = FakeExchange({"free": {"ZEUR": 120.5, "XBT": 1.5, "ADA": 4.0}})
+    assert _fetch_live_balances(
+        _context(_config(simulate_data=False), _portfolio(tmp_path), exchange)
+    ) == (120.5, {"XBT": 1.5, "ADA": 4.0})
+    assert exchange.calls == ["fetch_balance"]
+
+
+def test_fetch_live_balances_missing_free_key_is_empty(tmp_path):
+    exchange = FakeExchange({"total": {"EUR": 5.0}})
+    assert _fetch_live_balances(
+        _context(_config(simulate_data=False), _portfolio(tmp_path), exchange)
+    ) == (0.0, {})
+
+
+def test_fetch_live_balances_rejects_non_dict_free_payload(tmp_path):
+    exchange = FakeExchange({"free": "not-a-dict"})
+
+    with pytest.raises(TypeError, match="invalid free-balance payload"):
+        _fetch_live_balances(
+            _context(_config(simulate_data=False), _portfolio(tmp_path), exchange))
+
+
+@pytest.mark.parametrize("payload", [None, 7])
+def test_fetch_live_balances_propagates_attribute_error(tmp_path, payload):
+    exchange = FakeExchange(payload)
+
+    with pytest.raises(AttributeError):
+        _fetch_live_balances(
+            _context(_config(simulate_data=False), _portfolio(tmp_path), exchange))
+
+
+@pytest.mark.parametrize("payload", [
+    {"free": {"EUR": float("nan")}},
+    {"free": {"EUR": float("inf")}},
+    {"free": {"EUR": -1.0}},
+    {"free": {"EUR": 10.0, "BTC": float("nan")}},
+    {"free": {"EUR": 10.0, "XBT": float("inf")}},
+])
+def test_fetch_live_balances_rejects_non_finite_or_negative(tmp_path, payload):
+    exchange = FakeExchange(payload)
+
+    with pytest.raises(ValueError, match="invalid live balances"):
+        _fetch_live_balances(
+            _context(_config(simulate_data=False), _portfolio(tmp_path), exchange))
+
+
+def test_fetch_live_balances_ignores_non_positive_crypto_amounts(tmp_path):
+    # extract_cash_and_holdings drops amounts <= 0 before the finite check, so a
+    # negative crypto balance is not a rejection - pin that actual behaviour.
+    exchange = FakeExchange({"free": {"EUR": 10.0, "BTC": -2.0, "ADA": 0.0}})
+
+    assert _fetch_live_balances(
+        _context(_config(simulate_data=False), _portfolio(tmp_path), exchange)
+    ) == (10.0, {})
+
+
+def test_require_reconciled_live_state_skips_when_not_initial():
+    # No reconciliation window: foreign crypto balances are accepted.
+    _require_reconciled_live_state(False, False, None, 120.5, {"BTC": 0.1})
+    _require_reconciled_live_state(False, True, {"cash": 1.0}, 120.5, {"BTC": 0.1})
+
+
+def test_require_reconciled_live_state_accepts_matching_snapshot():
+    _require_reconciled_live_state(
+        True, True, {"cash": 120.5, "XBT": 1.5}, 120.5, {"XBT": 1.5})
+
+
+def test_require_reconciled_live_state_refuses_persisted_mismatch():
+    with pytest.raises(RuntimeError, match="does not match Kraken balances"):
+        _require_reconciled_live_state(
+            True, True, {"cash": 100.0}, 120.5, {})
+
+
+def test_require_reconciled_live_state_refuses_extra_currency_when_no_snapshot():
+    with pytest.raises(RuntimeError, match="no reconciled live portfolio state"):
+        _require_reconciled_live_state(True, False, None, 120.5, {"BTC": 0.1})
+
+
+def test_require_reconciled_live_state_allows_cash_only_without_snapshot():
+    _require_reconciled_live_state(True, False, None, 120.5, {})
+
+
+def test_apply_live_balances_without_strict_persistence_does_not_save(tmp_path, caplog):
+    portfolio = _portfolio(tmp_path)
+    portfolio.strict_persistence = False
+    saved = portfolio.save_state()
+    assert saved
+    state_before = Path(portfolio.state_file).read_text()
+
+    with caplog.at_level(logging.INFO):
+        _apply_live_balances(portfolio, _config(simulate_data=False),
+                             120.5, {"XBT": 1.5})
+
+    assert portfolio.cash == 120.5
+    assert portfolio.holdings == {"XBT": 1.5}
+    assert portfolio.last_update is not None
+    assert Path(portfolio.state_file).read_text() == state_before
+    assert ("Portfolio balance updated. Cash: 120.50 EUR, Holdings: {'XBT': 1.5}"
+            in caplog.text)
+
+
+def test_apply_live_balances_with_strict_persistence_saves(tmp_path):
+    portfolio = _portfolio(tmp_path)
+    portfolio.strict_persistence = True
+
+    _apply_live_balances(portfolio, _config(simulate_data=False), 42.0, {})
+
+    assert json.loads(Path(portfolio.state_file).read_text())["cash"] == 42.0
+
+
+def test_live_refresh_checks_open_orders_before_fetching_balance(tmp_path):
+    portfolio = _portfolio(tmp_path)
+    exchange = FakeExchange({"free": {"EUR": 120.5}})
+
+    refresh_live_portfolio_balance(
+        _context(_config(simulate_data=False), portfolio, exchange))
+
+    assert exchange.calls == ["fetch_open_orders", "fetch_balance"]
