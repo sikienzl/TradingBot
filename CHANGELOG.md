@@ -281,6 +281,32 @@ a version heading is assigned when a release is prepared.
   it. `order_fill_details()` is pinned as permissive for a refresh that omits
   fill fields, since the requested amount and the fallback price fill the gap,
   which is why an unusable refresh fixture has to state `filled: 0.0`.
+- `tests/test_go_no_go_scorecard.py` pins the scorecard verdict pipeline stage by
+  stage, so splitting `_evaluate_verdict()` cannot silently reorder a gate or
+  move a boundary. The hard stage is pinned for collecting all four reasons in
+  evaluation order instead of returning at the first one, for the trade floor
+  `max(1, int(min_closed_trades * 0.5))` - which truncates, so 101 required
+  trades means 50, and the `max(1, ...)` means 0 and 1 required trades both
+  demand at least one - and for the exact rendered text, which quotes the
+  recomputed floor rather than the configured minimum. The boundary directions
+  are pinned on both stages: `realized_pnl <= 0` makes exactly zero a hard fail,
+  `profit_factor < 1.0` accepts exactly 1.0, the hard drawdown limit is
+  `> max_allowed_drawdown_pct * 1.5` so 15.0 is accepted at a 10% limit while
+  15.01 is not, and a zero allowed drawdown makes any positive drawdown a hard
+  fail. Every soft comparison is strict, so a metric that meets its threshold
+  exactly is not a soft fail - pinned for all five baseline gates, including the
+  four-decimal and six-decimal formatting the reason strings produce. The recent
+  window is pinned for `recent_closed_trades > 0` short-circuiting both of its
+  gates at once, so an empty window reports nothing, and a single trade enables
+  both. The source-delta stage is pinned for requiring the sample minimum on both
+  sources, for comparing the delta with `<` so a delta equal to the minimum is
+  accepted, and for `min_source_trades_for_delta = 0` keeping the gate active for
+  two empty sources because the sample check is `>=`. The sentinel minimums are
+  pinned as disabling their gate, and the composition is pinned as ordered: a
+  hard fail short-circuits every soft gate and returns all four reasons, the
+  eight soft reasons come back in baseline, recent-window, source-delta order,
+  the optional arguments default to disabled gates, and the GO reason is the one
+  fixed sentence the status job prints.
 
 ### Changed
 
@@ -463,6 +489,48 @@ a version heading is assigned when a release is prepared.
   byte-identical to the original function body, docstring included. The new
   tests were then run against the original module and passed unchanged, which
   shows they pin behaviour rather than structure.
+- The sixth hotspot comes out of that list, and it is the verdict the scorecard
+  publishes to the status job, the alert rule and the operator. The metrics
+  themselves were already a separate function, so what remained was the decision
+  rule: `_evaluate_verdict()` in `src/go_no_go_scorecard.py` sat at complexity
+  16, one body that collected four hard no-go conditions, returned early, then
+  collected five baseline soft fails, two recent-window soft fails and one
+  CatBoost-versus-rules soft fail before choosing `NO_GO`, `HOLD` or `GO`. It is
+  now an orchestrator at complexity 3 over four stage helpers -
+  `_hard_fail_reasons()` (5), `_baseline_soft_fail_reasons()` (6),
+  `_recent_window_soft_fail_reasons()` (3) and `_source_delta_soft_fail_reasons()`
+  (3) - so the largest function in the module is now 6. Each helper returns the
+  reason list the original body appended to, the stages stay in the original
+  order, which is what keeps the hard conditions ahead of the soft ones, and
+  every reason string is unchanged, because the scorecard output and the tests
+  quote them. The signature is untouched - 22 arguments, 11 of them defaulted -
+  because `evaluate_scorecard()` calls it with keywords. The exception entry is
+  deleted and the `def` line loses its `# noqa: C901`, taking the ratchet from
+  37 pinned hotspots to 36. Because the four helpers only add signature,
+  docstring and accumulator boilerplate, the module grows from 416 to 510 lines;
+  `go_no_go_scorecard.py` has no `LINE_CEILINGS` entry, so no ceiling decision
+  was needed this time.
+  Equivalence was proven four ways rather than asserted. The pre-split and
+  post-split functions were fed the same 4 882 800 verdict calls (an exhaustive
+  grid over the eleven required metrics at their boundary values - trade counts
+  at, below and just above the truncating floor, realised PnL at zero and either
+  sign, profit factor at 1.0, drawdown at the 1.5x band and at a zero limit,
+  every soft threshold met exactly and missed by one step, both recent-window
+  gates enabled and disabled, the source sample counts below, at and above their
+  minimum, the delta below, at and above its minimum, and both `-1e18` sentinel
+  minimums - plus 120 000 randomised cases) compared on the returned
+  `(verdict, reasons)` pair, and on the reason ordering - zero mismatches over
+  three distinct verdicts, with the eight-reason worst case returned in the same
+  order on both sides. An AST inventory showed the same 48 reason templates on
+  both sides. Because the split stays inside one module, two stronger checks were
+  possible: each helper body is byte-identical to the statement list it replaced
+  (`ast.dump()`, with the four moved windows found dynamically and shown to tile
+  the original eighteen-statement body exactly, the only additions being the
+  repeated `soft_fails` accumulator declarations), and the orchestrator with its
+  four calls replaced by those statement lists is byte-identical to the original
+  function body. The tests that existed before the split were then run against
+  the original module and passed unchanged, which shows they pin behaviour rather
+  than structure.
 
 ## v1.0.33 - 2026-11-27
 
