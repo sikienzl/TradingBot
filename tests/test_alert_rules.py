@@ -48,11 +48,13 @@ def render(
     *,
     dry_run: bool,
     model_release_root: str | None = None,
+    fill_mismatch_streak: int = 0,
 ) -> str:
     """Operational-health exporter output for one deployment configuration."""
     marker = tmp_path / "latest_status.env"
     marker.write_text(
         "exit_code=0\nfinished_unixtime=1764000000\n", encoding="utf-8")
+    history = write_pass_history(tmp_path, mismatch_streak=fill_mismatch_streak)
     return render_metrics(
         tmp_path / "STOP", "http://localhost:18001/health",
         tmp_path / "signal.json", tmp_path / "journal.csv", tmp_path / "bot.log",
@@ -66,7 +68,8 @@ def render(
         scorecard_gate=scorecard_gate_settings(gate_env),
         deployment_env_file=write_deployment_env(tmp_path, dry_run=dry_run),
         fill_report_file=write_fill_marker(tmp_path),
-        retention_report_file=write_retention_marker(tmp_path),
+        fill_history_file=history,
+        retention_report_file=write_retention_marker(tmp_path, fill_store=history),
         inference_stats_file=write_inference_stats_marker(tmp_path),
         model_release_root=(
             str(write_release_root(tmp_path))
@@ -151,7 +154,10 @@ def write_fill_marker(tmp_path: Path, *, age: timedelta = timedelta(minutes=10))
 
 
 def write_retention_marker(
-    tmp_path: Path, *, age: timedelta = timedelta(hours=9)
+    tmp_path: Path,
+    *,
+    age: timedelta = timedelta(hours=9),
+    fill_store: Path | None = None,
 ) -> Path:
     """Retention run summary as ``scripts/prune_jsonl_stores.py`` writes it.
 
@@ -159,12 +165,19 @@ def write_retention_marker(
     reports the current size of each store, not a size from the marker. The
     ``news_bytes``/``verdict_bytes`` counters in the marker deliberately say 20
     while the files are 19 bytes, so a test can tell the two apart.
+
+    ``fill_store`` lets a caller reuse the pass history it built itself; the fill
+    store is the same file the reconciliation writers append to, so this helper
+    must never overwrite it.
     """
     stamp = datetime(2026, 11, 25, 12, 0, tzinfo=UTC) - age
     news_store = tmp_path / "research_news_items.jsonl"
     news_store.write_text('{"record_id":"n1"}\n', encoding="utf-8")
     verdict_store = tmp_path / "verdict_history.jsonl"
     verdict_store.write_text('{"record_id":"v1"}\n', encoding="utf-8")
+    if fill_store is None:
+        fill_store = tmp_path / "pass_history.jsonl"
+        fill_store.write_text('{"record_id":"pass:1"}\n', encoding="utf-8")
     marker = tmp_path / "retention.env"
     marker.write_text(
         "schema_version=1\nstatus=complete\nreason=ok\nexit_code=0\n"
@@ -177,10 +190,56 @@ def write_retention_marker(
         f"verdict_enabled=1\nverdict_path={verdict_store}\nverdict_days=730\n"
         "verdict_min_records=512\nverdict_scanned=1\nverdict_pruned=0\n"
         "verdict_kept=1\nverdict_undated=0\nverdict_malformed=0\n"
-        "verdict_records=1\nverdict_bytes=20\nverdict_error=\n",
+        "verdict_records=1\nverdict_bytes=20\nverdict_error=\n"
+        f"fill_enabled=1\nfill_path={fill_store}\nfill_days=90\n"
+        "fill_min_records=1024\nfill_scanned=3\nfill_pruned=0\nfill_kept=3\n"
+        "fill_undated=0\nfill_malformed=0\nfill_records=3\nfill_bytes=42\n"
+        "fill_error=\n",
         encoding="utf-8",
     )
     return marker
+
+
+def write_pass_history(
+    tmp_path: Path, *, mismatch_streak: int = 0, age: timedelta = timedelta(minutes=10)
+) -> Path:
+    """Fill reconciliation pass history as ``src.fill_reconciliation_history`` writes it.
+
+    Built with the real appender so the exporter is tested against the record
+    shape the writers actually produce. The passes are stamped backwards from
+    ``NOW`` at the hourly timer interval, and the newest ``mismatch_streak`` of
+    them find a quantity mismatch, which is the shape the streak and age alerts
+    key on.
+    """
+    from src.fill_reconciliation_history import append_pass_record
+
+    stamp = datetime(2026, 11, 25, 12, 0, tzinfo=UTC) - age
+    path = tmp_path / "pass_history.jsonl"
+    total = 4
+    for index in range(total):
+        checked = stamp - timedelta(hours=total - 1 - index)
+        mismatched = index >= total - mismatch_streak
+        append_pass_record(
+            str(path),
+            {
+                "complete": True,
+                "reason": "reconciled",
+                "checked_at": checked,
+                "lookback_days": 30,
+                "journal_rows": 4,
+                "orders": 4,
+                "counts": {"matched": 3, "partial_fill": 1},
+                "quantity_mismatch": 1 if mismatched else 0,
+                "fee_mismatch": 0,
+                "exchange_calls": 2,
+                "exchange_errors": 0,
+                "journal_quantity_base": 1.0,
+                "exchange_quantity_base": 0.5 if mismatched else 1.0,
+                "journal_fee_base": 2.0,
+                "exchange_fee_base": 2.0,
+            },
+        )
+    return path
 
 
 def write_inference_stats_marker(
@@ -204,11 +263,16 @@ def write_inference_stats_marker(
 
 
 def exported_metric_names(tmp_path: Path) -> set[str]:
-    """Metric families the operational-health exporter really emits."""
+    """Metric families the operational-health exporter really emits.
+
+    Rendered with a mismatch streak, because the streak-dependent gauges only
+    exist while one is running - an alert keyed on them is still a real alert.
+    """
     body = render(
         tmp_path,
         {"SCORECARD_STATUS_JSON": str(tmp_path / "absent.json")},
         dry_run=False,
+        fill_mismatch_streak=3,
     )
     return set(re.findall(r"^# TYPE (\S+) gauge$", body, re.MULTILINE))
 
@@ -286,6 +350,20 @@ NEW_ALERTS = {
     "TradingFillReconciliationMarkerMissing": (
         "trading_fill_reconciliation_enabled == 1 "
         "and trading_fill_reconciliation_present == 0"
+    ),
+    "TradingFillReconciliationMismatchStreak": (
+        "trading_fill_reconciliation_mismatch_streak > 6"
+    ),
+    "TradingFillReconciliationMismatchPersisting": (
+        "trading_fill_reconciliation_mismatch_age_seconds > 86400"
+    ),
+    "TradingFillReconciliationHistoryMissing": (
+        "trading_fill_reconciliation_enabled == 1 "
+        "and trading_fill_reconciliation_history_never_reconciled == 1"
+    ),
+    "TradingFillReconciliationHistoryStale": (
+        "trading_fill_reconciliation_enabled == 1 "
+        "and trading_fill_reconciliation_history_age_seconds > 10800"
     ),
     "TradingJsonlStoreOverRetentionGuard": "trading_jsonl_store_bytes > 268435456",
     "TradingJsonlStoreGrowing": "trading_jsonl_store_bytes > 16777216",
@@ -380,7 +458,13 @@ def test_disabled_gate_is_visible_as_gate_enabled_zero(tmp_path) -> None:
     assert values["trading_scorecard_gate_live_enabled"] == 1
 
 
-def fill_render(tmp_path: Path, marker: Path | None, *, dry_run: bool) -> dict[str, float]:
+def fill_render(
+    tmp_path: Path,
+    marker: Path | None,
+    *,
+    dry_run: bool,
+    history: Path | None = None,
+) -> dict[str, float]:
     """Gauge values for one fill reconciliation marker state."""
     body = render_metrics(
         tmp_path / "STOP", "", tmp_path / "signal.json", tmp_path / "journal.csv",
@@ -389,6 +473,7 @@ def fill_render(tmp_path: Path, marker: Path | None, *, dry_run: bool) -> dict[s
         scorecard_gate=scorecard_gate_settings(gate_env(tmp_path, None)),
         deployment_env_file=write_deployment_env(tmp_path, dry_run=dry_run),
         fill_report_file=marker,
+        fill_history_file=history,
     )
     return gauge_values(body)
 
@@ -446,6 +531,48 @@ def test_missing_fill_marker_only_publishes_presence(tmp_path) -> None:
     assert "trading_fill_reconciliation_age_seconds" not in values
 
 
+def test_pass_history_gauges_date_the_current_mismatch_streak(tmp_path) -> None:
+    """The streak and age gauges are what the marker cannot answer."""
+    history = write_pass_history(tmp_path, mismatch_streak=3)
+    values = fill_render(tmp_path, write_fill_marker(tmp_path), dry_run=False,
+                        history=history)
+    assert values["trading_fill_reconciliation_history_present"] == 1
+    assert values["trading_fill_reconciliation_history_never_reconciled"] == 0
+    assert values["trading_fill_reconciliation_history_records"] == 4
+    assert values["trading_fill_reconciliation_mismatch_streak"] == 3
+    # The streak started two hourly passes before the newest one, which is 10
+    # minutes old, so the first bad pass is just over two hours old.
+    assert 7700 < values["trading_fill_reconciliation_mismatch_age_seconds"] < 7900
+    assert 500 < values["trading_fill_reconciliation_history_age_seconds"] < 700
+
+
+def test_clean_pass_history_reports_no_streak_and_no_age(tmp_path) -> None:
+    """Without a streak there is nothing to date, so the age gauge stays absent."""
+    history = write_pass_history(tmp_path)
+    values = fill_render(tmp_path, write_fill_marker(tmp_path), dry_run=False,
+                        history=history)
+    assert values["trading_fill_reconciliation_mismatch_streak"] == 0
+    assert "trading_fill_reconciliation_mismatch_age_seconds" not in values
+
+
+def test_unusable_pass_history_is_reported_as_never_reconciled(tmp_path) -> None:
+    """A missing or corrupt history is 'unknown', never 'everything matched'."""
+    empty = tmp_path / "empty_history.jsonl"
+    empty.write_text("", encoding="utf-8")
+    for history in (tmp_path / "absent_history.jsonl", empty):
+        values = fill_render(tmp_path, write_fill_marker(tmp_path), dry_run=False,
+                            history=history)
+        assert values["trading_fill_reconciliation_history_present"] == 0
+        assert values["trading_fill_reconciliation_history_never_reconciled"] == 1
+        assert "trading_fill_reconciliation_mismatch_streak" not in values
+
+
+def test_history_gauges_are_absent_without_a_configured_history(tmp_path) -> None:
+    """A host that never configured a history publishes no history gauge."""
+    values = fill_render(tmp_path, write_fill_marker(tmp_path), dry_run=False)
+    assert "trading_fill_reconciliation_history_present" not in values
+
+
 def test_jsonl_store_gauges_report_current_store_sizes(tmp_path) -> None:
     """The size gauges come from the real files, not from the marker counters."""
     body = render(
@@ -458,6 +585,10 @@ def test_jsonl_store_gauges_report_current_store_sizes(tmp_path) -> None:
     assert values['trading_jsonl_store_bytes{store="verdict"}'] == 19
     assert values['trading_jsonl_store_records{store="news"}'] == 1
     assert values['trading_jsonl_store_pruned{store="verdict"}'] == 0
+    # The fill store is the reconciliation pass history, which the retention
+    # unit must see as a third store rather than as an unbounded file.
+    assert values['trading_jsonl_store_records{store="fill"}'] == 3
+    assert values['trading_jsonl_store_bytes{store="fill"}'] > 23
 
 
 def test_jsonl_store_gauges_are_absent_without_a_retention_marker(tmp_path) -> None:

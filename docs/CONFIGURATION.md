@@ -263,12 +263,12 @@ alert read. See [Monitoring](MONITORING.md).
 
 ## JSONL store retention
 
-The two append-only JSONL stores - the per-item news store and the verdict
-history - are never rewritten by their writers, so both grow on every run.
-`src.jsonl_retention` holds the policy and `scripts/prune_jsonl_stores.py`
-applies it from `jsonl-retention.timer` (daily `03:30`, `Persistent=true`). No
-store module imports the retention code: appending can never depend on it, and
-the pruner is the only mutator.
+The three append-only JSONL stores - the per-item news store, the verdict
+history and the fill reconciliation pass history - are never rewritten by their
+writers, so all three grow on every run. `src.jsonl_retention` holds the policy
+and `scripts/prune_jsonl_stores.py` applies it from `jsonl-retention.timer`
+(daily `03:30`, `Persistent=true`). No store module imports the retention code:
+appending can never depend on it, and the pruner is the only mutator.
 
 A pass takes the store's own exclusive `flock`, keeps the file inode (truncate and
 write rather than a rename, so a concurrent appender cannot lose a record), copies
@@ -290,14 +290,19 @@ tuning cycle reads.
 | `TRADING_JSONL_RETENTION_NEWS_RECORDS` | `8192` | Newest news records always kept; must stay above the store dedupe window (4096) |
 | `TRADING_JSONL_RETENTION_VERDICT_DAYS` | `730` | Verdict history age horizon on `timestamp_utc`. `0` disables the age limit |
 | `TRADING_JSONL_RETENTION_VERDICT_RECORDS` | `512` | Newest verdict records always kept; must stay above the reader window (256) |
+| `TRADING_JSONL_RETENTION_FILL_DAYS` | `90` | Pass-history age horizon on `timestamp_utc`. `0` disables the age limit |
+| `TRADING_JSONL_RETENTION_FILL_RECORDS` | `1024` | Newest pass records always kept; must stay above the reader window (1000) |
 
 The store paths are not duplicated here: the pruner resolves them through
-`RESEARCH_NEWS_STORE_PATH` and `SCORECARD_VERDICT_HISTORY_FILE`, and
-`--news-store`/`--verdict-store` override them for one run. A malformed or
-negative number falls back to the default rather than disabling a limit.
+`RESEARCH_NEWS_STORE_PATH`, `SCORECARD_VERDICT_HISTORY_FILE` and
+`TRADING_FILL_RECONCILIATION_HISTORY_FILE`, and `--news-store`/`--verdict-store`/
+`--fill-store` override them for one run. A malformed or negative number falls
+back to the default rather than disabling a limit. Switching a store's path off
+(`off`/`none`/`false`/`no`/`disabled`) skips that store in the same way the
+writer skips appending to it.
 
 ```bash
-# what would a pass remove, without touching either store
+# what would a pass remove, without touching any store
 .venv/bin/python -m scripts.prune_jsonl_stores --dry-run
 # prune now
 .venv/bin/python -m scripts.prune_jsonl_stores
@@ -333,6 +338,7 @@ command refuses unless `--allow-dry-run` is passed deliberately.
 | `TRADING_FILL_RECONCILIATION_PAGE_LIMIT` | `100` | Orders requested per exchange history page (Kraken's own page size) |
 | `TRADING_FILL_RECONCILIATION_SYMBOLS` | derived from the journal | Explicit unified-symbol scope, comma-separated; caps the number of private history calls |
 | `TRADING_FILL_RECONCILIATION_REPORT` | unset | `KEY=value` marker path; a `.json` report is written next to it |
+| `TRADING_FILL_RECONCILIATION_HISTORY_FILE` | `results/fill_reconciliation/pass_history.jsonl` | Append-only JSONL pass history. `off`/`none`/`false`/`no`/`disabled` keeps the marker the only record of a pass |
 | `TRADING_JOURNAL_FILE` | `$PERFORMANCE_LOG_FILE` | Journal to read; the reconciliation falls back to the bot's own journal variable |
 | `TRADING_JOURNAL_READ_LIMIT` | `4194304` | Bytes of journal tail read, so a multi-year journal stays cheap |
 
@@ -350,6 +356,33 @@ and the operator decides.
 .venv/bin/python -m scripts.reconcile_fills --lookback-days 7 --json
 .venv/bin/python -m scripts.reconcile_fills --symbol ETH/EUR \
     --report results/fill_reconciliation/latest_status.env
+```
+
+### Pass history
+
+The marker holds exactly one pass, so the next hourly run overwrites the evidence
+that a mismatch started three days ago. Every pass - from the bot startup and from
+`fill-reconciliation.timer` - is therefore also appended to
+`results/fill_reconciliation/pass_history.jsonl` as one immutable record per line:
+the pass timestamp, whether it completed, the per-status counts, the two mismatch
+counters, the exchange call/error counts and the four base totals. The per-order
+findings are deliberately not stored; they stay in the `.json` report of the
+newest pass, and a history of findings would grow without bound.
+
+The record identity is the pass timestamp, so re-running the same pass does not
+inflate the streak the alerts count. Appending takes an exclusive `flock`, repairs
+a torn final line, `fsync`s before releasing the lock, and never raises: a history
+that cannot be written leaves the pass verdict and the marker untouched. Readers
+fail closed - a missing, empty or malformed history answers "unknown", never
+"everything matched". `src.jsonl_retention` prunes the file as the `fill` store
+(90 days and 1024 records by default), and `scripts/export_operational_health.py`
+derives the mismatch streak, the age of the current streak and the age of the
+newest pass from it. See [Monitoring](MONITORING.md) for the alert rules.
+
+```bash
+# one pass, history somewhere else / no history at all
+.venv/bin/python -m scripts.reconcile_fills --history run/passes.jsonl
+.venv/bin/python -m scripts.reconcile_fills --no-history
 ```
 
 ## Operational health exporter
@@ -372,6 +405,7 @@ settings above.
 | `TRADING_HEALTH_METRICS_FILE` | `results/scorecards/textfile/trading_health.prom` | Textfile-collector fragment written atomically |
 | `TRADING_DEPLOYMENT_ENV_FILE` | `/opt/trading_2/.env` | Deployment `.env` whose `DRY_RUN` drives `trading_scorecard_gate_live_enabled`; only the run mode is read |
 | `TRADING_FILL_RECONCILIATION_REPORT` | unset | Reconciliation marker to export as presence/complete/mismatch/age gauges; unset means this host publishes none |
+| `TRADING_FILL_RECONCILIATION_HISTORY_FILE` | `results/fill_reconciliation/pass_history.jsonl` | Pass history to export as `trading_fill_reconciliation_history_*` and the mismatch streak/age gauges; the same variable the writers append to, and the exporter only reads it |
 | `TRADING_JSONL_RETENTION_REPORT` | `results/jsonl_retention/latest_status.env` | Retention marker to export as `trading_jsonl_store_bytes`/`_records`/`_pruned`; the same variable the pruner writes, and the exporter only reads it |
 
 Each staleness probe reads only a bounded tail of its file and reports

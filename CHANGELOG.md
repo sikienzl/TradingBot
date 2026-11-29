@@ -55,6 +55,85 @@ a version heading is assigned when a release is prepared.
   exit codes and JSON shape. Ownership expectations are asserted through
   `expected_owner` so the suite is deterministic under both root and
   unprivileged runners.
+- `src/fill_reconciliation_history.py`, a layer-1 module that keeps a bounded
+  history of fill reconciliation passes. Until now the only artefact a pass left
+  behind was `results/fill_reconciliation/latest_status.env` plus its JSON
+  report, both overwritten every hour, so an operator could see that a journal
+  row did not match the exchange but never when the mismatch first appeared -
+  and `TradingFillReconciliationMismatch` only ever described the current state.
+  The module appends one summary line per pass to
+  `results/fill_reconciliation/pass_history.jsonl`
+  (`TRADING_FILL_RECONCILIATION_HISTORY_FILE`, `off` disables it) with the pass
+  timestamp, completeness, lookback, row/order counts, per-status counts, the
+  quantity and fee mismatch totals and the exchange call/error totals. It never
+  stores the per-order findings, so the history stays small and holds no exchange
+  detail the journal does not already have, and an unusable timestamp makes the
+  record `invalid` rather than a guess.
+- Append semantics copied from the verdict history the repository already
+  trusts: an exclusive `flock` on the store, a trailing-newline repair so a torn
+  last line cannot hide a record, a tail-window duplicate check keyed on
+  `record_id` (`pass:<ISO timestamp>`) so the hourly timer and a manual rerun of
+  the same pass do not double-count, and `fsync` before the lock is released so a
+  power cut on a Pi cannot leave a record that the reader will not see. Appending
+  never raises for an `OSError`: a broken history must not stop reconciliation.
+- Fail-closed readers for the alerting path: `read_pass_history` (oldest first,
+  bounded tail read, junk lines skipped), `latest_pass_record`,
+  `is_mismatch_record` (an incomplete pass is a different failure mode and is
+  never counted as a mismatch), `mismatch_streak`, `first_mismatch_record`,
+  `read_mismatch_records`, `history_stats` and `history_age_seconds`. A missing,
+  empty, disabled or corrupt history is reported as "no usable record", which the
+  exporter keeps distinguishable from a clean pass.
+- The history is the third store of the existing retention policy, so the audit
+  question "decide the retention policy for the reconciliation reports" is
+  answered: `src/jsonl_retention.py` manages a `fill` store with
+  `TRADING_JSONL_RETENTION_FILL_DAYS` (90) and
+  `TRADING_JSONL_RETENTION_FILL_RECORDS` (1024, deliberately above the
+  1000-record read window the streak is counted from), reuses the same prune
+  sequence (inode-preserving rewrite under the writer's lock, rotating
+  `<store>.bak-<UTC stamp>`), and `scripts/prune_jsonl_stores.py` gained
+  `--fill-store` / `--fill-days` / `--fill-records` plus a third summary row. The
+  retention marker gained the twelve `fill_*` keys and the exporter lists the
+  store beside the other two.
+- Both writers record every pass through one shared call, so the reconciliation
+  engine itself is untouched: `src.bot_runtime.run_fill_reconciliation` appends
+  after the exchange pass (including an incomplete pass, which is exactly what
+  the freshness alert needs) and `scripts/reconcile_fills.py` appends by default,
+  with `--history <path>` to redirect and `--no-history` to opt out, and prints
+  the outcome as `appended` / `duplicate` / `disabled` / `invalid` / `error`.
+  A history failure never changes the CLI exit code or the bot's decision.
+- Read-only Prometheus gauges in `scripts/export_operational_health.py`:
+  `trading_fill_reconciliation_history_present`,
+  `trading_fill_reconciliation_history_never_reconciled`,
+  `trading_fill_reconciliation_history_records`,
+  `trading_fill_reconciliation_mismatch_streak`,
+  `trading_fill_reconciliation_mismatch_age_seconds` and
+  `trading_fill_reconciliation_history_age_seconds`. The exporter tails the
+  history, so it never takes the store lock, never rewrites it and stays
+  compatible with its `ProtectSystem=strict`; without a configured store only
+  `history_present 0` and `history_never_reconciled 1` are published.
+- Four alert rules in `deploy/trading-alerts.yml` (35 to 39):
+  `TradingFillReconciliationMismatchStreak` (critical, 10m) when more than six
+  consecutive complete passes found a mismatch, and
+  `TradingFillReconciliationMismatchPersisting` (critical, 30m) when the current
+  streak has been reported for more than a day - neither is expressible from the
+  single-slot marker, which only ever shows the newest pass;
+  `TradingFillReconciliationHistoryMissing` (warning, 2h) when a live deployment
+  has no usable pass record at all, and
+  `TradingFillReconciliationHistoryStale` (warning, 2h) when the newest record is
+  older than three hours while reconciliation is expected - the marker can still
+  look fresh while every append fails.
+- `deploy/fill-reconciliation.service` and `deploy/trading-operational-health.service`
+  now set `TRADING_FILL_RECONCILIATION_HISTORY_FILE` to the same path, and
+  `deploy/jsonl-retention.service` gained the store directory in its
+  `ReadWritePaths`, so the writer, the exporter and the pruner agree on one file
+  under the existing hardening.
+- `tests/test_fill_reconciliation_history.py` covers timestamp parsing and
+  normalisation, the exact record shape for both the report object and its
+  serialized dict (including NaN and boolean coercion and base-total rounding),
+  append/duplicate/disabled/invalid/error outcomes, torn-line repair, the dedupe
+  window, concurrent appends under `flock` from six threads, oldest-first reads
+  with junk skipping, the bounded tail window, streaks (an incomplete pass breaks
+  a streak), first-mismatch dating, age and stats, and path resolution.
 
 ### Changed
 
@@ -70,6 +149,27 @@ a version heading is assigned when a release is prepared.
   the repository. The cluster archive already includes every `src/` module and
   `scripts/` file, so no cluster-side packaging change was needed and cluster
   behaviour is unchanged.
+- JSONL retention now covers three stores instead of two, so the prose in
+  `docs/CONFIGURATION.md`, `docs/MONITORING.md` and
+  `docs/ARCHITECTURE_AUDIT.md` names the fill pass history beside the news store
+  and the verdict history, and `deploy/jsonl-retention.service` describes itself
+  as pruning local files rather than "two local files". The policy itself is
+  unchanged: age horizon plus record floor, `0` disables either, and
+  `TRADING_JSONL_RETENTION_ENABLED=0` is still the rollback for all three.
+- `tests/conftest.py` points `TRADING_FILL_RECONCILIATION_HISTORY_FILE` at a
+  per-test file, so no test can append to a real `results/` store and the CLI,
+  runtime and alerting tests can assert on the history without touching the
+  repository working tree.
+- `docs/ARCHITECTURE_AUDIT.md` section 5 replaces "decide the retention policy
+  for the reconciliation reports" with the implemented policy, and section 5,
+  section 6 and the monitoring summary row state that the marker and the pass
+  history stay host-local; `docs/CLUSTER_ARCHITECTURE.md` names the third store
+  in its retention paragraph and records that the history file and its `flock`
+  belong to the execution-owner node like the marker does. `docs/MONITORING.md`
+  documents the six new gauges, the four new rules and the fill store floors, and
+  `docs/CONFIGURATION.md` gained a *Pass history* subsection plus the retention
+  and exporter rows. No live host was touched: the running data-collecting
+  container keeps its single-slot marker until it is updated.
 
 ## v1.0.34 - 2026-11-28
 

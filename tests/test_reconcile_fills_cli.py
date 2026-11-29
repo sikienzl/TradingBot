@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,11 @@ from scripts.reconcile_fills import (
     main,
 )
 from src.fill_reconciliation import marker_int, read_report_marker
+from src.fill_reconciliation_history import (
+    HISTORY_PATH_ENV,
+    read_pass_history,
+    to_pass_record,
+)
 from src.trade_journal import TRADE_JOURNAL_FIELDS
 
 STAMP = datetime.now(UTC)
@@ -241,3 +247,116 @@ def test_cli_journal_path_falls_back_to_bot_variable(tmp_path: Path, monkeypatch
     config = config_from_args(build_parser().parse_args([]))
 
     assert config.journal_file == str(tmp_path / "bot_journal.csv")
+
+
+# ---------------------------------------------------------------------------
+# pass history: the marker is one slot, the history is what keeps the timeline
+# ---------------------------------------------------------------------------
+
+
+def _history_path() -> Path:
+    """The history path the autouse conftest fixture configures for this test."""
+    return Path(os.environ[HISTORY_PATH_ENV])
+
+
+def test_cli_appends_the_pass_to_the_history(live_env, monkeypatch, capsys) -> None:
+    """A manual pass must be recorded, not only written to the overwritten marker."""
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1", filled=0.2)]))
+
+    assert main([]) == EXIT_MISMATCH
+    out = capsys.readouterr().out
+    assert "pass history:        appended" in out
+
+    records = read_pass_history(str(_history_path()))
+    assert len(records) == 1
+    record = records[0]
+    assert record["complete"] is True
+    assert record["reason"] == "reconciled"
+    assert record["partial_fills"] == 1
+    assert record["mismatches"] == 1
+    assert record["record_id"].startswith("pass:")
+
+
+def test_cli_history_records_the_same_pass_twice_as_duplicate(live_env, monkeypatch) -> None:
+    """Re-running the same pass must not inflate the streak the alerts count."""
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1", filled=0.2)]))
+
+    assert main([]) == EXIT_MISMATCH
+    assert main([]) == EXIT_MISMATCH
+    assert len(read_pass_history(str(_history_path()))) == 1
+
+
+def test_cli_history_flag_writes_the_history_elsewhere(live_env, monkeypatch, tmp_path) -> None:
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1")]))
+    other = tmp_path / "runs" / "passes.jsonl"
+
+    assert main(["--history", str(other)]) == EXIT_CLEAN
+    assert read_pass_history(str(other))
+    assert not _history_path().exists()
+
+
+def test_cli_no_history_keeps_the_marker_the_only_record(live_env, monkeypatch, capsys) -> None:
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1")]))
+
+    assert main(["--no-history"]) == EXIT_CLEAN
+    assert "pass history:        disabled" in capsys.readouterr().out
+    assert not _history_path().exists()
+
+
+def test_cli_disabled_history_environment_does_not_create_a_file(
+    live_env, monkeypatch, capsys
+) -> None:
+    """An operator can switch the history off without touching the code."""
+    monkeypatch.setenv(HISTORY_PATH_ENV, "off")
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1")]))
+
+    assert main([]) == EXIT_CLEAN
+    assert "pass history:        disabled" in capsys.readouterr().out
+    assert not (live_env / "off").exists()
+
+
+def test_cli_history_failure_does_not_change_the_exit_code(live_env, monkeypatch) -> None:
+    """The pass verdict is authoritative even when the history cannot be written."""
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1", filled=0.2)]))
+    blocked = live_env / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    assert main(["--history", str(blocked / "passes.jsonl")]) == EXIT_MISMATCH
+
+
+def test_cli_appends_even_an_incomplete_pass(live_env, monkeypatch) -> None:
+    """An unverified pass belongs in the history too - it is evidence as well."""
+    _journal(live_env, [_row()])
+    monkeypatch.setattr(
+        "src.fill_reconciliation.build_exchange", lambda name, key, secret: None
+    )
+
+    assert main([]) == EXIT_INCOMPLETE
+    records = read_pass_history(str(_history_path()))
+    assert len(records) == 1
+    assert records[0]["complete"] is False
+    assert records[0]["mismatches"] == 0
+
+
+def test_cli_history_matches_the_library_writer(live_env, monkeypatch) -> None:
+    """The CLI must not invent a record shape the reader cannot interpret."""
+    _journal(live_env, [_row()])
+    _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1", filled=0.2)]))
+    other = live_env / "library.jsonl"
+    marker = live_env / "report.env"
+
+    assert main(["--history", str(other), "--report", str(marker)]) == EXIT_MISMATCH
+    stored = read_pass_history(str(other))
+    assert len(stored) == 1
+    payload = json.loads(
+        (live_env / "report.env.json").read_text(encoding="utf-8")
+    )
+    # The same pass normalised from the JSON report must produce the identical
+    # record, so the history stays readable for anything that knows the report.
+    assert to_pass_record(payload) == stored[0]

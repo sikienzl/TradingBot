@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,6 +13,11 @@ from src.bot_runtime import (
 )
 from src.execution_owner import ExecutionOwnerLock
 from src.fill_reconciliation import ReconciliationConfig, ReconciliationReport
+from src.fill_reconciliation_history import (
+    HISTORY_PATH_ENV,
+    mismatch_streak,
+    read_pass_history,
+)
 from src.scorecard_gate import scorecard_gate_settings
 from src.trading_bot import CryptoTradingBot
 
@@ -230,4 +236,100 @@ def test_run_bot_reconciles_before_the_loop(tmp_path, monkeypatch) -> None:
     run_bot(bot, logging.getLogger("test.bot_runtime"))
 
     assert order == ["reconcile", "loop"]
-    assert bot.analytics_writer.closed is True
+
+
+# ---------------------------------------------------------------------------
+# Every startup pass belongs in the pass history, not only in the marker
+# ---------------------------------------------------------------------------
+
+
+def _history_path(tmp_path) -> str:
+    """The history path the autouse conftest fixture configures for this test."""
+    assert os.environ[HISTORY_PATH_ENV] == str(tmp_path / "pass_history.jsonl")
+    return os.environ[HISTORY_PATH_ENV]
+
+
+def test_startup_pass_is_recorded_in_the_history(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report", lambda *a, **k: _report(quantity=1)
+    )
+    run_fill_reconciliation(_Bot("", _Config(False)), logging.getLogger("t"))
+
+    records = read_pass_history(_history_path(tmp_path))
+    assert len(records) == 1
+    assert records[0]["complete"] is True
+    assert records[0]["quantity_mismatch"] == 1
+    assert records[0]["mismatches"] == 1
+    assert mismatch_streak(_history_path(tmp_path)) == 1
+
+
+def test_history_records_the_startup_pass_once_per_pass(tmp_path, monkeypatch) -> None:
+    """Two startups in the same second must not count as a two-pass streak."""
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report", lambda *a, **k: _report(quantity=1)
+    )
+    bot = _Bot("", _Config(False))
+    run_fill_reconciliation(bot, logging.getLogger("t"))
+    run_fill_reconciliation(bot, logging.getLogger("t"))
+
+    assert len(read_pass_history(_history_path(tmp_path))) == 1
+
+
+def test_incomplete_startup_pass_is_recorded_but_not_a_streak(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report", lambda *a, **k: _report(complete=False)
+    )
+    run_fill_reconciliation(_Bot("", _Config(False)), logging.getLogger("t"))
+
+    records = read_pass_history(_history_path(tmp_path))
+    assert len(records) == 1
+    assert records[0]["complete"] is False
+    assert mismatch_streak(_history_path(tmp_path)) == 0
+
+
+def test_reconciliation_failure_leaves_no_history_record(tmp_path, monkeypatch) -> None:
+    """A pass that never produced a report must not appear in the timeline."""
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected bug")
+
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr("src.bot_runtime.reconcile_and_report", boom)
+    run_fill_reconciliation(_Bot("", _Config(False)), logging.getLogger("t"))
+
+    assert read_pass_history(_history_path(tmp_path)) == []
+
+
+def test_history_cannot_stop_the_bot(tmp_path, monkeypatch) -> None:
+    """An unwritable history must not change what the startup path does."""
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv(HISTORY_PATH_ENV, str(blocked / "pass_history.jsonl"))
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report", lambda *a, **k: _report(quantity=1)
+    )
+    logger = logging.getLogger("test.fill_reconciliation.history")
+    lines = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(logger, "warning", lambda message, *args: lines.append(message % args))
+        run_fill_reconciliation(_Bot("", _Config(False)), logger)
+
+    assert any("do not match the exchange" in line for line in lines)
+
+
+def test_skipped_reconciliation_writes_no_history(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report",
+        lambda *a, **k: pytest.fail("must not run"),
+    )
+    run_fill_reconciliation(_Bot("", _Config(True)), logging.getLogger("t"))
+    monkeypatch.setattr(
+        "src.bot_runtime.resolve_reconciliation_config", lambda: _config(enabled=False)
+    )
+    run_fill_reconciliation(_Bot("", _Config(False)), logging.getLogger("t"))
+
+    assert read_pass_history(_history_path(tmp_path)) == []

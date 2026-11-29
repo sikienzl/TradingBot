@@ -40,6 +40,21 @@ def isolated_inference_stats_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_fill_reconciliation_history(tmp_path, monkeypatch):
+    """Keep the fill reconciliation pass history inside the test's own tmp dir.
+
+    ``src.fill_reconciliation_history`` defaults to a repository-relative path
+    and both ``src.bot_runtime.run_fill_reconciliation`` and
+    ``scripts/reconcile_fills.py`` append a record for every pass, so without
+    this redirect unrelated tests would accumulate pass records in the working
+    tree and a history test could read another test's passes.
+    """
+    monkeypatch.setenv(
+        "TRADING_FILL_RECONCILIATION_HISTORY_FILE",
+        str(tmp_path / "pass_history.jsonl"))
+
+
+@pytest.fixture(autouse=True)
 def isolated_model_release_root(monkeypatch):
     """Start every test with no paired model release root configured.
 

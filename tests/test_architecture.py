@@ -67,6 +67,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "export_pnl_metrics",
         "exporter_paths",
         "fill_reconciliation",
+        "fill_reconciliation_history",
         "fill_reconciliation_report",
         "get_account_balance",
         "get_data",
