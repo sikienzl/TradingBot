@@ -13,6 +13,7 @@ import sys
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from daily_dryrun_review import _parse_ts
@@ -48,7 +49,7 @@ def read_config(path: str | None) -> dict[str, str]:
 
 def number(value: object) -> float | None:
     try:
-        result = float(value)
+        result = float(cast(Any, value))
         return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
@@ -56,7 +57,9 @@ def number(value: object) -> float | None:
 
 def sum_field(rows: list[dict], field: str, available: bool) -> float | None:
     values = [number(row.get(field)) for row in rows]
-    return round(sum(values), 8) if available and all(v is not None for v in values) else None
+    if not available or any(value is None for value in values):
+        return None
+    return round(sum(value for value in values if value is not None), 8)
 
 
 def journal_report(path: str, start: datetime, end: datetime) -> dict:
@@ -193,8 +196,8 @@ def staleness(journal: dict, log: dict | None, now: datetime, max_age_hours: flo
                                       _parse_ts((log or {}).get("last_line_timestamp") or ""))
                   if value is not None]
     latest = max(candidates, default=None)
-    age_hours = round((now - latest).total_seconds() / 3600.0, 3) if latest else None
-    if latest is None:
+    age_hours = None if latest is None else round((now - latest).total_seconds() / 3600.0, 3)
+    if latest is None or age_hours is None:
         status = "unknown"
     elif max_age_hours is None:
         status = "unchecked"

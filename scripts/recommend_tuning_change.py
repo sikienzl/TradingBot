@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # The script runs from the repository root (systemd sets PYTHONPATH and the Pi
 # package ships src/ next to scripts/), but make the import work when the
@@ -202,7 +202,8 @@ def _compare_acceptance(
     prev_dd = _to_float(prev_metrics.get("max_drawdown_pct"))
     curr_dd = _to_float(curr_metrics.get("max_drawdown_pct"))
 
-    if None in (prev_pf, curr_pf, prev_avg, curr_avg, prev_dd, curr_dd):
+    if prev_pf is None or curr_pf is None or prev_avg is None or curr_avg is None \
+            or prev_dd is None or curr_dd is None:
         return None, ["Insufficient metrics for acceptance comparison."]
 
     pf_rule = acceptance.get("profit_factor_vs_previous", {})
@@ -264,9 +265,9 @@ def _make_change(
     current_value: float,
     mode: str,
 ) -> float | None:
-    step = float(param_cfg.get("step", 0.0))
-    pmin = float(param_cfg.get("min"))
-    pmax = float(param_cfg.get("max"))
+    step = float(cast(Any, param_cfg.get("step", 0.0)))
+    pmin = float(cast(Any, param_cfg.get("min")))
+    pmax = float(cast(Any, param_cfg.get("max")))
     name = str(param_cfg.get("name", ""))
 
     if step <= 0:
@@ -473,7 +474,7 @@ def recommend(
     avg = _to_float(metrics.get("avg_pnl"))
     win = _to_float(metrics.get("win_rate"))
 
-    if None in (pf, avg, win):
+    if pf is None or avg is None or win is None:
         reason = "No tuning: required metrics (profit_factor/avg_pnl/win_rate) missing."
         return Recommendation(action="no_change", reason=reason, phase=phase), state_updates
 

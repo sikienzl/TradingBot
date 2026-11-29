@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from dataclasses import replace
+from typing import Any
 
 from src.fill_reconciliation import (
     STATUS_MATCHED,
@@ -122,7 +123,7 @@ def config_from_args(args: argparse.Namespace) -> ReconciliationConfig:
     asking for a pass, and the deployment flag only governs the automatic run.
     """
     config = resolve_reconciliation_config()
-    overrides: dict[str, object] = {"enabled": True}
+    overrides: dict[str, Any] = {"enabled": True}
     if args.journal:
         overrides["journal_file"] = str(args.journal)
     if args.lookback_days:

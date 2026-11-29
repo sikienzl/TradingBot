@@ -36,6 +36,23 @@ pysonar \
 Set `SONAR_TOKEN` securely in your shell before running the scanner. The XML
 report is generated locally and is not committed.
 
+### Quality Gates
+
+CI blocks on the following, so check them before opening a pull request:
+
+```sh
+.venv/bin/ruff check .          # lint, including cyclomatic complexity
+.venv/bin/mypy                  # src and scripts, see [tool.mypy] in pyproject.toml
+.venv/bin/python -m pytest tests/ --cov=src --cov=scripts --cov-branch \
+  --cov-report=term             # coverage total must stay at or above the floor
+```
+
+The coverage floor is `[tool.coverage.report] fail_under` in `pyproject.toml`
+and the same value is passed to CI as `--cov-fail-under`; `tests/test_ci_quality_gates.py`
+fails if the two drift apart. Raise the floor when coverage grows and never
+lower it to absorb a regression. `tests/test_complexity.py` and
+`tests/test_architecture.py` work the same way for complexity and layering.
+
 ## Coding Guidelines
 
 - Keep changes focused and minimal.

@@ -6,6 +6,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -118,7 +119,7 @@ def evaluate(model_dir: Path, features: np.ndarray, labels: np.ndarray) -> dict:
     predictions = []
     for start in range(0, len(features), 1024):
         inputs = ((features[start:start + 1024] - means) / scales).astype(np.float32)
-        logits = np.asarray(evaluator.run(None, {"features": inputs})[0])
+        logits = np.asarray(cast(Any, evaluator.run(None, {"features": inputs}))[0])
         if logits.shape != (len(inputs), len(HAILO_LABEL_MAP)) or not np.isfinite(logits).all():
             raise ValueError("Model produced invalid holdout logits")
         predictions.extend(logits.argmax(axis=1).tolist())
