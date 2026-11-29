@@ -1,9 +1,10 @@
 """Retention (pruning) for the append-only JSONL stores.
 
-``src.news_item_store`` and ``src.scorecard_verdict_history`` only ever append,
-which is what makes a point-in-time replay trustworthy - but it also means the
-two files grow forever. On a single-node Raspberry Pi that is a capacity
-problem, and the audit called the missing policy an open gap on both profiles.
+``src.news_item_store``, ``src.scorecard_verdict_history`` and
+``src.fill_reconciliation_history`` only ever append, which is what makes a
+point-in-time replay trustworthy - but it also means those files grow forever. On
+a single-node Raspberry Pi that is a capacity problem, and the audit called the
+missing policy an open gap on both profiles.
 
 This module is the policy. It rewrites a store in place so that it keeps
 
@@ -42,6 +43,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .fill_reconciliation_history import parse_pass_timestamp
 from .news_item_store import parse_store_timestamp
 from .scorecard_verdict_history import parse_history_timestamp
 from .task_status import read_task_status
@@ -58,6 +60,8 @@ NEWS_DAYS_ENV = "TRADING_JSONL_RETENTION_NEWS_DAYS"
 NEWS_RECORDS_ENV = "TRADING_JSONL_RETENTION_NEWS_RECORDS"
 VERDICT_DAYS_ENV = "TRADING_JSONL_RETENTION_VERDICT_DAYS"
 VERDICT_RECORDS_ENV = "TRADING_JSONL_RETENTION_VERDICT_RECORDS"
+FILL_DAYS_ENV = "TRADING_JSONL_RETENTION_FILL_DAYS"
+FILL_RECORDS_ENV = "TRADING_JSONL_RETENTION_FILL_RECORDS"
 
 # The news store is the point-in-time replay source, so the horizon is also the
 # longest replay window the deployment supports. 180 days is far past any
@@ -71,9 +75,17 @@ DEFAULT_NEWS_RECORDS = 8192
 # limit (200), and far above the nine-day tuning evidence window.
 DEFAULT_VERDICT_DAYS = 730
 DEFAULT_VERDICT_RECORDS = 512
+# The reconciliation timer runs hourly and the bot reconciles at every start, so
+# the pass history grows faster than the verdict history while each record is
+# tiny. 90 days is a full quarter of passes, which is also the window an operator
+# asks about when a mismatch resurfaces. The floor stays above the history dedupe
+# window (512) so a re-appended pass is still recognised as a duplicate.
+DEFAULT_FILL_DAYS = 90
+DEFAULT_FILL_RECORDS = 1024
 
 NEWS_STORE = "news"
 VERDICT_STORE = "verdict"
+FILL_STORE = "fill"
 
 # A prune reads the store into memory, so an absurdly large file is refused
 # rather than allowed to exhaust a Raspberry Pi. The operator has to shrink such
@@ -117,6 +129,18 @@ MARKER_KEYS = (
     "verdict_records",
     "verdict_bytes",
     "verdict_error",
+    "fill_enabled",
+    "fill_path",
+    "fill_days",
+    "fill_min_records",
+    "fill_scanned",
+    "fill_pruned",
+    "fill_kept",
+    "fill_undated",
+    "fill_malformed",
+    "fill_records",
+    "fill_bytes",
+    "fill_error",
 )
 
 _TIMESTAMP_KEYS: dict[str, tuple[str, ...]] = {
@@ -124,11 +148,13 @@ _TIMESTAMP_KEYS: dict[str, tuple[str, ...]] = {
     # choice: a record is only dropped once the bot could no longer have seen it.
     NEWS_STORE: ("fetched_at", "stored_at"),
     VERDICT_STORE: ("timestamp_utc",),
+    FILL_STORE: ("timestamp_utc",),
 }
 
 _PARSERS: dict[str, Callable[[Any], datetime | None]] = {
     NEWS_STORE: parse_store_timestamp,
     VERDICT_STORE: parse_history_timestamp,
+    FILL_STORE: parse_pass_timestamp,
 }
 
 
@@ -221,6 +247,21 @@ def resolve_verdict_retention(environ: Mapping[str, str] | None = None) -> Store
         path=path,
         days=env_non_negative_int(VERDICT_DAYS_ENV, DEFAULT_VERDICT_DAYS, environ),
         min_records=env_non_negative_int(VERDICT_RECORDS_ENV, DEFAULT_VERDICT_RECORDS, environ),
+    )
+
+
+def resolve_fill_retention(environ: Mapping[str, str] | None = None) -> StoreRetention:
+    """Fill pass history path plus its limits, reusing the history's own rule."""
+    env = os.environ if environ is None else environ
+    raw = env.get("TRADING_FILL_RECONCILIATION_HISTORY_FILE")
+    path = "" if raw is not None and raw.strip().lower() in (
+        "", "off", "none", "false", "no", "disabled") else (
+        raw.strip() if raw is not None else "results/fill_reconciliation/pass_history.jsonl")
+    return StoreRetention(
+        store=FILL_STORE,
+        path=path,
+        days=env_non_negative_int(FILL_DAYS_ENV, DEFAULT_FILL_DAYS, environ),
+        min_records=env_non_negative_int(FILL_RECORDS_ENV, DEFAULT_FILL_RECORDS, environ),
     )
 
 

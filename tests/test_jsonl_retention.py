@@ -1,9 +1,10 @@
 """Tests for the append-only JSONL store retention policy.
 
-The news item store and the scorecard verdict history are append-only and had
-no pruning step, so both grew forever. ``src/jsonl_retention.py`` supplies the
-policy and ``scripts/prune_jsonl_stores.py`` is the only thing that rewrites a
-store. These tests pin the contract that makes that safe:
+The news item store, the scorecard verdict history and the fill reconciliation
+pass history are append-only and had no pruning step, so all three grew forever.
+``src/jsonl_retention.py`` supplies the policy and ``scripts/prune_jsonl_stores.py``
+is the only thing that rewrites a store. These tests pin the contract that makes
+that safe:
 
 * a record inside the age horizon, inside the record floor, or without a
   usable timestamp is always kept (fail closed);
@@ -26,8 +27,19 @@ from pathlib import Path
 
 import pytest
 
+from src.fill_reconciliation_history import (
+    DEFAULT_DEDUPE_WINDOW as FILL_DEDUPE_WINDOW,
+)
+from src.fill_reconciliation_history import (
+    append_pass_record,
+    first_mismatch_record,
+    mismatch_streak,
+    read_pass_history,
+)
 from src.jsonl_retention import (
     DEFAULT_BACKUPS,
+    DEFAULT_FILL_DAYS,
+    DEFAULT_FILL_RECORDS,
     DEFAULT_NEWS_DAYS,
     DEFAULT_NEWS_RECORDS,
     DEFAULT_VERDICT_DAYS,
@@ -42,6 +54,7 @@ from src.jsonl_retention import (
     report_int,
     report_marker_lines,
     resolve_backups,
+    resolve_fill_retention,
     resolve_news_retention,
     resolve_report_path,
     resolve_verdict_retention,
@@ -145,6 +158,47 @@ def verdict_rule(
     )
 
 
+def fill_rule(
+    path: Path, *, days: int = 90, min_records: int = 4
+) -> StoreRetention:
+    return StoreRetention(
+        store="fill", path=str(path), days=days, min_records=min_records
+    )
+
+
+def append_pass(
+    path: Path,
+    *,
+    age_days: float = 1.0,
+    complete: bool = True,
+    quantity_mismatch: int = 0,
+) -> str:
+    """Append one pass through the real writer and return its record id."""
+    moment = NOW - timedelta(days=age_days)
+    outcome = append_pass_record(
+        str(path),
+        {
+            "complete": complete,
+            "reason": "reconciled",
+            "checked_at": moment,
+            "lookback_days": 30,
+            "journal_rows": 4,
+            "orders": 4,
+            "counts": {"matched": 4},
+            "quantity_mismatch": quantity_mismatch,
+            "fee_mismatch": 0,
+            "exchange_calls": 2,
+            "exchange_errors": 0,
+            "journal_quantity_base": 1.0,
+            "exchange_quantity_base": 1.0,
+            "journal_fee_base": 2.0,
+            "exchange_fee_base": 2.0,
+        },
+    )
+    assert outcome == "appended"
+    return f"pass:{moment.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+
+
 # ---------------------------------------------------------------------------
 # defaults must never cut into what the owning store still needs
 # ---------------------------------------------------------------------------
@@ -154,10 +208,14 @@ def test_default_floors_cover_the_store_dedupe_windows():
     """A prune must not remove records a store would still deduplicate against."""
     assert DEFAULT_NEWS_RECORDS >= NEWS_DEDUPE_WINDOW
     assert DEFAULT_VERDICT_RECORDS >= VERDICT_DEDUPE_WINDOW
+    assert DEFAULT_FILL_RECORDS >= FILL_DEDUPE_WINDOW
     # The horizon has to be wider than the replay window the research signal
     # evaluates over, otherwise backtests would lose news they must replay.
     assert DEFAULT_NEWS_DAYS >= 180
     assert DEFAULT_VERDICT_DAYS >= 730
+    # The pass history is written hourly, so a quarter of passes is the window
+    # an operator asks about when an old mismatch resurfaces.
+    assert DEFAULT_FILL_DAYS >= 90
 
 
 def test_rules_resolve_from_the_store_paths(monkeypatch):
@@ -165,11 +223,15 @@ def test_rules_resolve_from_the_store_paths(monkeypatch):
     monkeypatch.delenv("TRADING_JSONL_RETENTION_NEWS_RECORDS", raising=False)
     monkeypatch.delenv("TRADING_JSONL_RETENTION_VERDICT_DAYS", raising=False)
     monkeypatch.delenv("TRADING_JSONL_RETENTION_VERDICT_RECORDS", raising=False)
+    monkeypatch.delenv("TRADING_JSONL_RETENTION_FILL_DAYS", raising=False)
+    monkeypatch.delenv("TRADING_JSONL_RETENTION_FILL_RECORDS", raising=False)
     monkeypatch.delenv("RESEARCH_NEWS_STORE_PATH", raising=False)
     monkeypatch.delenv("SCORECARD_VERDICT_HISTORY_FILE", raising=False)
+    monkeypatch.delenv("TRADING_FILL_RECONCILIATION_HISTORY_FILE", raising=False)
 
     news = resolve_news_retention()
     verdict = resolve_verdict_retention()
+    fill = resolve_fill_retention()
     assert news.enabled is True
     assert news.path == "data/research_news_items.jsonl"
     assert news.days == DEFAULT_NEWS_DAYS
@@ -179,22 +241,42 @@ def test_rules_resolve_from_the_store_paths(monkeypatch):
     assert verdict.days == DEFAULT_VERDICT_DAYS
     assert verdict.min_records == DEFAULT_VERDICT_RECORDS
     assert verdict.timestamp_keys == ("timestamp_utc",)
+    assert fill.enabled is True
+    assert fill.path == "results/fill_reconciliation/pass_history.jsonl"
+    assert fill.days == DEFAULT_FILL_DAYS
+    assert fill.min_records == DEFAULT_FILL_RECORDS
+    assert fill.timestamp_keys == ("timestamp_utc",)
 
 
 def test_store_paths_follow_the_store_environment(monkeypatch):
     monkeypatch.setenv("RESEARCH_NEWS_STORE_PATH", "data/custom_news.jsonl")
     monkeypatch.setenv("SCORECARD_VERDICT_HISTORY_FILE", "run/verdicts.jsonl")
+    monkeypatch.setenv(
+        "TRADING_FILL_RECONCILIATION_HISTORY_FILE", "run/pass_history.jsonl")
     assert resolve_news_retention().path == "data/custom_news.jsonl"
     assert resolve_verdict_retention().path == "run/verdicts.jsonl"
+    assert resolve_fill_retention().path == "run/pass_history.jsonl"
+
+
+def test_disabled_store_path_switches_that_store_off(monkeypatch):
+    """The fill history can be switched off; retention then skips it entirely."""
+    monkeypatch.setenv("TRADING_FILL_RECONCILIATION_HISTORY_FILE", "off")
+    fill = resolve_fill_retention()
+    assert fill.enabled is False
+    assert fill.path == ""
 
 
 def test_malformed_retention_environment_falls_back_to_defaults(monkeypatch):
     monkeypatch.setenv("TRADING_JSONL_RETENTION_NEWS_DAYS", "not-a-number")
     monkeypatch.setenv("TRADING_JSONL_RETENTION_NEWS_RECORDS", "-5")
     monkeypatch.setenv("TRADING_JSONL_RETENTION_VERDICT_DAYS", "")
+    monkeypatch.setenv("TRADING_JSONL_RETENTION_FILL_DAYS", "nonsense")
+    monkeypatch.setenv("TRADING_JSONL_RETENTION_FILL_RECORDS", "-1")
     assert resolve_news_retention().days == DEFAULT_NEWS_DAYS
     assert resolve_news_retention().min_records == DEFAULT_NEWS_RECORDS
     assert resolve_verdict_retention().days == DEFAULT_VERDICT_DAYS
+    assert resolve_fill_retention().days == DEFAULT_FILL_DAYS
+    assert resolve_fill_retention().min_records == DEFAULT_FILL_RECORDS
 
 
 def test_zero_disables_one_dimension_without_touching_the_other(monkeypatch):
@@ -262,6 +344,30 @@ def test_verdict_prunes_only_beyond_the_age_horizon(tmp_path):
     result = prune_jsonl_store(verdict_rule(path, days=365, min_records=0), now=NOW)
     assert (result["scanned"], result["pruned"], result["kept"]) == (3, 2, 1)
     assert len(read_verdict_history(str(path))) == 1
+
+
+def test_fill_prunes_only_beyond_the_age_horizon(tmp_path):
+    """The pass history is pruned with its own timestamp key, not a foreign one."""
+    path = tmp_path / "pass_history.jsonl"
+    append_pass(path, age_days=400)
+    append_pass(path, age_days=200, quantity_mismatch=1)
+    append_pass(path, age_days=2)
+    result = prune_jsonl_store(fill_rule(path, days=90, min_records=0), now=NOW)
+    assert result["reason"] == "pruned"
+    assert (result["scanned"], result["pruned"], result["kept"]) == (3, 2, 1)
+    assert len(read_pass_history(str(path))) == 1
+
+
+def test_fill_pruning_keeps_the_history_readable_for_its_own_reader(tmp_path):
+    """A pruned history must still answer the streak questions the alerts use."""
+    path = tmp_path / "pass_history.jsonl"
+    for age in (500, 400, 30, 10, 1):
+        append_pass(path, age_days=age, quantity_mismatch=1 if age < 100 else 0)
+    prune_jsonl_store(fill_rule(path, days=90, min_records=0), now=NOW)
+    assert mismatch_streak(path) == 3
+    first = first_mismatch_record(path)
+    assert first is not None
+    assert first["timestamp_utc"] == "2026-10-27T12:00:00Z"
 
 
 def test_record_floor_protects_the_newest_records_whatever_their_age(tmp_path):
@@ -688,6 +794,18 @@ def test_marker_round_trips_through_the_task_status_reader(tmp_path):
         "verdict_records": 2,
         "verdict_bytes": 512,
         "verdict_error": "",
+        "fill_enabled": 1,
+        "fill_path": "results/fill_reconciliation/pass_history.jsonl",
+        "fill_days": 90,
+        "fill_min_records": 1024,
+        "fill_scanned": 12,
+        "fill_pruned": 5,
+        "fill_kept": 7,
+        "fill_undated": 0,
+        "fill_malformed": 0,
+        "fill_records": 7,
+        "fill_bytes": 2048,
+        "fill_error": "",
     }
     assert write_report_marker(path, values) is True
     marker = read_report_marker(path)
@@ -695,8 +813,10 @@ def test_marker_round_trips_through_the_task_status_reader(tmp_path):
     assert marker["exit_code"] == "0"
     assert marker["news_pruned"] == "4"
     assert marker["verdict_path"] == "results/scorecards/verdict_history.jsonl"
+    assert marker["fill_path"] == "results/fill_reconciliation/pass_history.jsonl"
     assert read_task_status(path)["status"] == "complete"
     assert report_int(marker, "news_pruned") == 4
+    assert report_int(marker, "fill_pruned") == 5
     # An empty error field is not a number: a reader must not read it as zero.
     assert report_int(marker, "news_error") is None
     assert report_int({}, "missing") is None
@@ -733,6 +853,8 @@ def run_cli(tmp_path: Path, *args: str, env: dict[str, str] | None = None):
         "TRADING_JSONL_RETENTION_NEWS_RECORDS": "0",
         "TRADING_JSONL_RETENTION_VERDICT_DAYS": "365",
         "TRADING_JSONL_RETENTION_VERDICT_RECORDS": "0",
+        "TRADING_JSONL_RETENTION_FILL_DAYS": "90",
+        "TRADING_JSONL_RETENTION_FILL_RECORDS": "0",
         "TRADING_JSONL_RETENTION_REPORT": str(tmp_path / "latest_status.env"),
     }
     environ.update(env or {})
@@ -749,6 +871,7 @@ def run_cli(tmp_path: Path, *args: str, env: dict[str, str] | None = None):
 def test_cli_prunes_both_stores_and_writes_a_marker(tmp_path):
     news = tmp_path / "data" / "research_news_items.jsonl"
     verdict = tmp_path / "results" / "scorecards" / "verdict_history.jsonl"
+    fill = tmp_path / "results" / "fill_reconciliation" / "pass_history.jsonl"
     write_store(
         news,
         [
@@ -760,19 +883,25 @@ def test_cli_prunes_both_stores_and_writes_a_marker(tmp_path):
         verdict,
         [verdict_line(age_days=900), verdict_line(verdict="HOLD", age_days=2)],
     )
+    append_pass(fill, age_days=400)
+    append_pass(fill, age_days=1)
     proc = run_cli(tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert len(read_lines(news)) == 1
     assert len(read_lines(verdict)) == 1
+    assert len(read_lines(fill)) == 1
     marker = read_task_status(tmp_path / "latest_status.env")
     assert marker["exit_code"] == "0"
     assert marker["news_pruned"] == "1"
     assert marker["verdict_pruned"] == "1"
+    assert marker["fill_pruned"] == "1"
     assert marker["news_days"] == "90"
     assert marker["verdict_days"] == "365"
+    assert marker["fill_days"] == str(DEFAULT_FILL_DAYS)
     assert int(marker["finished_unixtime"]) >= int(marker["started_unixtime"])
     assert list(news.parent.glob("research_news_items.jsonl.bak-*"))
     assert list(verdict.parent.glob("verdict_history.jsonl.bak-*"))
+    assert list(fill.parent.glob("pass_history.jsonl.bak-*"))
 
 
 def test_cli_second_run_is_unchanged(tmp_path):
@@ -864,15 +993,34 @@ def test_cli_command_line_overrides_win_over_the_environment(tmp_path):
 def test_cli_custom_store_paths_are_pruned(tmp_path):
     news = tmp_path / "run" / "news.jsonl"
     verdict = tmp_path / "run" / "verdicts.jsonl"
+    fill = tmp_path / "run" / "passes.jsonl"
     write_store(news, [news_line(tmp_path, title="old", age_days=500)])
     write_store(verdict, [verdict_line(age_days=900)])
+    append_pass(fill, age_days=500)
     proc = run_cli(
         tmp_path,
         "--news-store",
         str(news),
         "--verdict-store",
         str(verdict),
+        "--fill-store",
+        str(fill),
     )
     assert proc.returncode == 0, proc.stderr
     assert news.read_text(encoding="utf-8") == ""
     assert verdict.read_text(encoding="utf-8") == ""
+    assert fill.read_text(encoding="utf-8") == ""
+
+
+def test_cli_fill_store_overrides_win_over_the_environment(tmp_path):
+    """The hourly pass history needs its own knobs, like the other two stores."""
+    fill = tmp_path / "results" / "fill_reconciliation" / "pass_history.jsonl"
+    for age in (500, 40, 20):
+        append_pass(fill, age_days=age)
+    proc = run_cli(tmp_path, "--fill-days", "30", "--fill-records", "1")
+    assert proc.returncode == 0, proc.stderr
+    assert len(read_pass_history(str(fill))) == 1
+    marker = read_task_status(tmp_path / "latest_status.env")
+    assert marker["fill_days"] == "30"
+    assert marker["fill_min_records"] == "1"
+    assert "fill " in proc.stdout

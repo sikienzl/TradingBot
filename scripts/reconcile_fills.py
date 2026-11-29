@@ -35,6 +35,10 @@ from src.fill_reconciliation import (
     write_report_json,
     write_report_marker,
 )
+from src.fill_reconciliation_history import (
+    append_pass_record,
+    resolve_fill_history_path,
+)
 
 EXIT_CLEAN = 0
 EXIT_MISMATCH = 1
@@ -78,6 +82,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Also write a KEY=value marker plus a .json report here (default: "
         "$TRADING_FILL_RECONCILIATION_REPORT)",
+    )
+    parser.add_argument(
+        "--history",
+        default=None,
+        help="Append this pass to a different JSONL pass history (default: "
+        "$TRADING_FILL_RECONCILIATION_HISTORY_FILE)",
+    )
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="Do not append the pass to the history; the marker stays the only "
+        "record of it",
     )
     parser.add_argument(
         "--json",
@@ -127,7 +143,11 @@ def dry_run_requested() -> bool:
     return raw in ("1", "true", "yes", "y", "on")
 
 
-def print_summary(report: ReconciliationReport, statuses: tuple[str, ...]) -> None:
+def print_summary(
+    report: ReconciliationReport,
+    statuses: tuple[str, ...],
+    history: tuple[str, str] | None = None,
+) -> None:
     counts = report.counts
     print(
         f"Fill reconciliation {'complete' if report.complete else 'INCOMPLETE'}"
@@ -159,6 +179,9 @@ def print_summary(report: ReconciliationReport, statuses: tuple[str, ...]) -> No
                 f"    {finding.timestamp} {finding.action} {finding.coin} "
                 f"[{finding.status}] id={finding.client_order_id}: {finding.reason}"
             )
+    if history is not None:
+        outcome, path = history
+        print(f"  pass history:        {outcome} ({path})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
     if config.report_file:
         write_report_marker(config.report_file, report)
         write_report_json(f"{config.report_file}.json", report)
+    # The marker is a single slot, so the history is what keeps "when did this
+    # mismatch appear" answerable after the next hourly pass replaces it.
+    history_path = "" if args.no_history else (
+        args.history if args.history is not None else resolve_fill_history_path())
+    history = (append_pass_record(history_path, report), history_path)
 
     if args.json:
         print(json.dumps(report_to_dict(report), sort_keys=True, indent=2))
@@ -183,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         statuses = tuple(
             item.strip() for item in str(args.findings).split(",") if item.strip()
         )
-        print_summary(report, statuses or DEFAULT_FINDINGS)
+        print_summary(report, statuses or DEFAULT_FINDINGS, history)
 
     if not report.complete:
         return EXIT_INCOMPLETE

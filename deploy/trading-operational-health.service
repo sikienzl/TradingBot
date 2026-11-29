@@ -29,8 +29,12 @@ Environment=TRADING_HEALTH_METRICS_FILE=/opt/trading_2/results/scorecards/textfi
 # fill-reconciliation.timer. Read-only here: the exporter never calls the
 # exchange and never reads a credential.
 Environment=TRADING_FILL_RECONCILIATION_REPORT=/opt/trading_2/results/fill_reconciliation/latest_status.env
+# Append-only pass history written by the same unit. Read-only here: the
+# exporter tails it to publish how long the current mismatch streak has been
+# reported, which the single-slot marker cannot answer.
+Environment=TRADING_FILL_RECONCILIATION_HISTORY_FILE=/opt/trading_2/results/fill_reconciliation/pass_history.jsonl
 # Store retention summary written by jsonl-retention.timer. Read-only here: the
-# exporter only stats the two store files and reads that marker.
+# exporter only stats the store files and reads that marker.
 Environment=TRADING_JSONL_RETENTION_REPORT=/opt/trading_2/results/jsonl_retention/latest_status.env
 # Per-decision tabular inference backend counters written by the bot itself
 # (src.inference_decision_stats.py). Read-only here: the exporter publishes the

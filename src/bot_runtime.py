@@ -23,6 +23,7 @@ from typing import Any
 
 from .bot_bootstrap import LIVE_MODE_ACTION, evaluate_live_scorecard_gate
 from .fill_reconciliation import reconcile_and_report, resolve_reconciliation_config
+from .fill_reconciliation_history import append_pass_from_env
 from .fill_reconciliation_report import STATUS_UNMATCHED
 from .scorecard_gate import scorecard_gate_refusal, scorecard_gate_settings
 
@@ -63,6 +64,11 @@ def run_fill_reconciliation(bot: Any, logger: logging.Logger) -> None:
     every failure into an incomplete report; the extra guard here only covers a
     bug in this call path, because a reconciliation problem must never be the
     reason a bot fails to start.
+
+    Every pass is also appended to :mod:`src.fill_reconciliation_history`, which
+    is what lets an operator answer "when did this mismatch appear" after the
+    single-slot marker has been overwritten. The append never raises, and a
+    history that cannot be written does not change what this function logs.
     """
     config = getattr(bot, "config", None)
     if config is None or getattr(config, "dry_run", True):
@@ -81,6 +87,7 @@ def run_fill_reconciliation(bot: Any, logger: logging.Logger) -> None:
     except Exception as exc:  # noqa: BLE001 - never let a report stop the bot
         logger.warning("Fill reconciliation did not run: %s", exc)
         return
+    append_pass_from_env(report)
     if report.has_mismatches:
         findings = (
             report.quantity_mismatch

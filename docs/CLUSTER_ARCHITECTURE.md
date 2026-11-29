@@ -162,11 +162,12 @@ host-local file: it is written only by the node that runs
 directory read-only is enough for another node to replay the same per-item
 history; there is no cross-node write coordination for the store.
 
-Retention for that store and for the verdict history
-(`results/scorecards/verdict_history.jsonl`) is repository code
+Retention for that store, for the verdict history
+(`results/scorecards/verdict_history.jsonl`) and for the fill reconciliation pass
+history (`results/fill_reconciliation/pass_history.jsonl`) is repository code
 (`src/jsonl_retention.py`, applied by `scripts/prune_jsonl_stores.py`) and is
 installed as `jsonl-retention.timer` on the single-Pi profile. The inspected
-cluster has no such unit, so both files still grow there until an operator
+cluster has no such unit, so all three files still grow there until an operator
 installs it. The pruner rewrites a store in place under the same host-local
 `flock` its writer uses and keeps the file inode, which protects a concurrent
 appender on that host but coordinates nothing across nodes. Therefore exactly one
@@ -188,7 +189,10 @@ Fill reconciliation (`src.fill_reconciliation`) is likewise host-local and belon
 to the node that owns the account: the bot pass reads that host's journal and the
 `fill-reconciliation.timer` unit writes its marker under the deployment root
 (`results/fill_reconciliation/`), which the operational-health exporter on the same
-host publishes. There is no cross-node coordination and no shared report store, so
+host publishes. The pass history that dates a mismatch
+(`results/fill_reconciliation/pass_history.jsonl`, `src.fill_reconciliation_history`)
+is written and read in the same host-local way and its `flock` is a host lock.
+There is no cross-node coordination and no shared report store, so
 only the execution owner should run the timer - a second node reconciling the same
 account duplicates private Kraken calls without adding coverage. A `DRY_RUN=true`
 workload such as the observed `.74` shadow container is skipped by design because a

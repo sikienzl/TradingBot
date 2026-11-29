@@ -12,6 +12,9 @@ EnvironmentFile=/opt/trading_2/.env
 Environment=PYTHONPATH=/opt/trading_2
 Environment=TRADING_JOURNAL_FILE=/opt/trading_2/trade_journal.csv
 Environment=TRADING_FILL_RECONCILIATION_REPORT=/opt/trading_2/results/fill_reconciliation/latest_status.env
+# Append-only history of every pass, pruned by jsonl-retention.timer. Explicit
+# here so the unit, the exporter and the retention pass agree on one path.
+Environment=TRADING_FILL_RECONCILIATION_HISTORY_FILE=/opt/trading_2/results/fill_reconciliation/pass_history.jsonl
 ExecStart=/opt/trading_2/.venv/bin/python -m scripts.reconcile_fills
 # 1 means "a mismatch needs an operator" and 2 means "the pass is incomplete";
 # both are findings, not unit failures. The alerts read the marker, so keeping

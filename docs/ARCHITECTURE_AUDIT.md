@@ -15,10 +15,10 @@ stays **[⚠️ Partial]**.
 | 2 | Decision pyramid and hardware fallback | **[✅ Implemented]** Volume, spread, and ATR gates run before any model or paid call, and the paid news veto runs after the pre-trade cost budget; the order is asserted end to end. Backend selection sits behind `src.inference_backend` with injected backends, and a dedicated CI job runs the Hailo→CPU→rules-only matrix with no Hailo package, device or model files installed. The backend that served each decision is counted on disk and exported as Prometheus gauges. | **[⚠️ Partial]** Same cascade, gates and per-decision backend counters; target-cluster service/device availability is not continuously exercised by CI, so a cluster fallback is detected from the exported backend mix rather than a readiness probe. |
 | 3 | News integration | **[✅ Implemented]** RSS items retain `published_at`/`fetched_at`, are deduplicated, and are additionally appended to an immutable per-item JSONL store (`src/news_item_store.py`) with a point-in-time replay helper; the opt-in structured final veto reads that store and fails closed when it has no fresh item. The store is bounded by the shared retention policy (`src/jsonl_retention.py`, `deploy/jsonl-retention.timer`). | **[⚠️ Partial]** Same code is available, but the inspected cluster has no configured paid provider/credentials and no retention unit installed; Hailo features do not consume news. |
 | 4 | Hard risk and kill switch | **[✅ Implemented]** The daily anchor, loss-streak pause, hourly BUY budget and re-entry cooldowns are persisted in `TRADING_RISK_STATE_FILE` and restored at startup; unreadable or unwritable risk state blocks new entries and latches the persistent kill switch in live mode. | **[⚠️ Partial]** Same persisted state per node, but the file and the stop marker are host-local; no cluster-wide shared switch or distributed state store is implemented. |
-| 5 | Execution and costs | **[✅ Implemented]** Exchange fill/fee records, a pre-trade taker-fee + spread + slippage cost budget (`MAX_ENTRY_COST_BPS`), and a Kraken `cl_ord_id` per submission are in place; a submission timeout is reconciled instead of resubmitted and an unknown outcome latches the stop marker. Partial fills keep their requested amount in the journal, and `src.fill_reconciliation` now compares every journalled live order against the Kraken order history automatically (bot startup plus an hourly timer) and reports unmatched orders and quantity/fee differences. | **[⚠️ Partial]** Same controls and the same reconciliation code, but live exchange use remains unvalidated on the cluster. |
-| 6 | Single-Pi vs cluster operations | **[⚠️ Partial]** Local process lock, persisted live snapshot, startup balance comparison, open-order refusal, uncertain-order latch, and automatic journal-to-exchange fill reconciliation with alerting exist; deriving a trusted position snapshot from Kraken fills still needs operator review. | **[⚠️ Partial]** Optional account-scoped PostgreSQL advisory lease supplements local locks; shared PostgreSQL config and cluster deployment are operator prerequisites, the reconciliation marker is host-local, and fill-to-position reconstruction remains manual. |
+| 5 | Execution and costs | **[✅ Implemented]** Exchange fill/fee records, a pre-trade taker-fee + spread + slippage cost budget (`MAX_ENTRY_COST_BPS`), and a Kraken `cl_ord_id` per submission are in place; a submission timeout is reconciled instead of resubmitted and an unknown outcome latches the stop marker. Partial fills keep their requested amount in the journal, and `src.fill_reconciliation` now compares every journalled live order against the Kraken order history automatically (bot startup plus an hourly timer) and reports unmatched orders and quantity/fee differences, recording every pass in a bounded retained history so a mismatch can be dated. | **[⚠️ Partial]** Same controls and the same reconciliation code, but live exchange use remains unvalidated on the cluster. |
+| 6 | Single-Pi vs cluster operations | **[⚠️ Partial]** Local process lock, persisted live snapshot, startup balance comparison, open-order refusal, uncertain-order latch, and automatic journal-to-exchange fill reconciliation with alerting exist; deriving a trusted position snapshot from Kraken fills still needs operator review. | **[⚠️ Partial]** Optional account-scoped PostgreSQL advisory lease supplements local locks; shared PostgreSQL config and cluster deployment are operator prerequisites, the reconciliation marker and pass history are host-local, and fill-to-position reconstruction remains manual. |
 | 7 | Evaluation and scorecard | **[✅ Implemented]** GO/HOLD/NO-GO and HOLD for insufficient data are implemented, with Pi systemd automation. A fresh `GO` verdict is a prerequisite for `DRY_RUN=false` and for `scripts/manage_model_release.py promote`, and every run is additionally appended to an immutable per-run verdict history (`src.scorecard_verdict_history.py`) that the weekly tuning cycle reads as its evidence chain. | **[⚠️ Partial]** Same gate code and monitoring rules; the inspected cluster deployment still does not show scorecard automation as part of its active bot topology, so the gate reads the marker produced by the Pi/cluster `scorecard-status` timer. |
-| 8 | Monitoring and alerting | **[⚠️ Partial]** Pi installer configures Alertmanager, a private HTTPS webhook relay, and kill-switch/Hailo/research health alerts plus bounded journal/bot-log/market-data staleness probes, scheduled-task exit-status markers for the daily review, weekly scorecard and weekly tuning units, disk-capacity gauges, fill-reconciliation presence/completeness/mismatch/staleness gauges, per-decision tabular inference backend mix gauges with fallback and rules-only alerts, opt-in active-model-release presence/verification gauges with missing-release and artifact-mismatch alerts, and an optional analytics-database probe; operator webhook configuration and staging delivery validation remain required. | **[⚠️ Partial]** Alert rules and relay are available in the repository, but cluster-specific installation/configuration and live receiver validation remain outstanding. |
+| 8 | Monitoring and alerting | **[⚠️ Partial]** Pi installer configures Alertmanager, a private HTTPS webhook relay, and kill-switch/Hailo/research health alerts plus bounded journal/bot-log/market-data staleness probes, scheduled-task exit-status markers for the daily review, weekly scorecard and weekly tuning units, disk-capacity gauges, fill-reconciliation presence/completeness/mismatch/staleness gauges plus pass-history streak, first-mismatch-age and history-freshness gauges, per-decision tabular inference backend mix gauges with fallback and rules-only alerts, opt-in active-model-release presence/verification gauges with missing-release and artifact-mismatch alerts, and an optional analytics-database probe; operator webhook configuration and staging delivery validation remain required. | **[⚠️ Partial]** Alert rules and relay are available in the repository, but cluster-specific installation/configuration and live receiver validation remain outstanding. |
 
 ## Findings and evidence
 
@@ -219,9 +219,26 @@ guardrails; a missing credential, unreadable journal, or failing exchange call
 makes the pass `incomplete` ("nothing verified") rather than clean, and a
 finding is logged and alerted instead of vetoing a trade.
 
+Every pass is also recorded in a bounded history. `src.fill_reconciliation_history`
+appends one line per pass to `results/fill_reconciliation/pass_history.jsonl`
+(`TRADING_FILL_RECONCILIATION_HISTORY_FILE`) from both writers - bot startup and
+the timer command - keyed by the pass timestamp so a retried pass is a duplicate,
+under the same exclusive `flock` the JSONL stores use and fsynced before the lock
+is released. The single-slot marker still answers "is it broken now"; the history
+answers "since when", which the marker cannot: the health exporter publishes
+`trading_fill_reconciliation_mismatch_streak` and
+`trading_fill_reconciliation_mismatch_age_seconds` from it, so a mismatch that
+survives repeated passes and one that has persisted for a day escalate instead of
+re-firing the same warning, and `history_never_reconciled`/`history_age_seconds`
+show that no pass was recorded at all. Retention is decided: the history is the
+third store of `src.jsonl_retention` (`jsonl-retention.timer`, 90 days and a
+1024-record floor, which stays above the 1000-record read window the streak is
+counted from), so the file cannot grow without bound on a Pi.
+
 **Next:** Validate the cost budget, idempotency path, and reconciliation against
 the live exchange on a staging account before enabling live trading on either
-profile, and decide the retention policy for the reconciliation reports.
+profile. Reconstructing a trusted position snapshot from the reconciled fills is
+still an operator step.
 
 ### 6. Runtime modes, locking, and reconciliation
 
@@ -245,9 +262,9 @@ addresses.
 **Next:** Configure and exercise the shared PostgreSQL lease on the actual
 cluster before enabling multiple execution candidates. Startup balance/open-
 order checks are implemented and journal fills are reconciled against the
-exchange automatically, but the reconciliation marker is written and read on one
-host only: it is not shared between nodes, and exact fill-to-position
-reconstruction remains an operator step.
+exchange automatically, but the reconciliation marker and the pass history are
+written and read on one host only: they are not shared between nodes, and exact
+fill-to-position reconstruction remains an operator step.
 
 ### 7. Evaluation and scorecard
 
@@ -367,16 +384,18 @@ deliberate - the task marker and the tuning cycle summary distinguish the cause.
 contents, including the missing-interpreter case that previously exited `127`
 with no marker at all.
 
-Both append-only JSONL stores (`data/research_news_items.jsonl` and
-`results/scorecards/verdict_history.jsonl`) grow on every run and had no bound, so
-`src/jsonl_retention.py` now owns the policy and `scripts/prune_jsonl_stores.py`
+The append-only JSONL stores (`data/research_news_items.jsonl`,
+`results/scorecards/verdict_history.jsonl` and, since the fill reconciliation
+pass history, `results/fill_reconciliation/pass_history.jsonl`) grow on every run
+and had no bound, so `src/jsonl_retention.py` now owns the policy and
+`scripts/prune_jsonl_stores.py`
 applies it: each store is rewritten in place under its own exclusive `flock`,
 reusing the file inode so a concurrent appender cannot lose a record, keeping a
 rotating `<store>.bak-<UTC stamp>` first, and keeping every record that has no
 usable timestamp. The age horizon and the record floor are independent, `0` turns
-either off, and the default floors stay above each store's dedupe window so a
-pruned store still rejects a re-fetched headline and the tuning cycle still reads
-its evidence chain. The command publishes a `src.task_status` marker at
+either off, and the default floors stay above each store's dedupe/read window so a
+pruned store still rejects a re-fetched headline, the tuning cycle still reads
+its evidence chain, and the alerts still see the whole mismatch streak. The command publishes a `src.task_status` marker at
 `results/jsonl_retention/latest_status.env`, which the Pi health unit lists as the
 `jsonl_retention` task, and the exporter publishes
 `trading_jsonl_store_bytes`/`_records`/`_pruned` from that marker; the matching

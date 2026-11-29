@@ -1,6 +1,6 @@
 [Unit]
 Description=Trading Bot – Prune the append-only JSONL stores to the retention policy
-# No network and no exchange access: this unit only rewrites two local files.
+# No network and no exchange access: this unit only rewrites local files.
 # It must not start before the directories the installer created exist.
 After=local-fs.target
 
@@ -23,4 +23,4 @@ SuccessExitStatus=0 1 2
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/trading_2/data /opt/trading_2/results/scorecards /opt/trading_2/results/jsonl_retention
+ReadWritePaths=/opt/trading_2/data /opt/trading_2/results/scorecards /opt/trading_2/results/fill_reconciliation /opt/trading_2/results/jsonl_retention

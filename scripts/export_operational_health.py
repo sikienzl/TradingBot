@@ -26,6 +26,14 @@ from urllib.request import urlopen
 from src.data_staleness import measure_staleness, resolve_log_timezone
 from src.env_file import env_bool, read_env_value
 from src.exporter_paths import ENV_PATH
+from src.fill_reconciliation_history import (
+    first_mismatch_of,
+    history_age_seconds,
+    mismatch_streak_of,
+    parse_pass_timestamp,
+    read_pass_history,
+    resolve_fill_history_path,
+)
 from src.fill_reconciliation_report import (
     marker_age_seconds,
     marker_int,
@@ -40,11 +48,14 @@ from src.inference_decision_stats import (
     resolve_stats_path as resolve_inference_stats_path,
 )
 from src.jsonl_retention import (
-    read_report_marker as read_retention_marker,
-)
-from src.jsonl_retention import (
+    FILL_STORE,
+    NEWS_STORE,
+    VERDICT_STORE,
     report_int,
     resolve_report_path,
+)
+from src.jsonl_retention import (
+    read_report_marker as read_retention_marker,
 )
 from src.model_release import read_active_release, resolve_release_root
 from src.pnl_prometheus_format import escape_label_value
@@ -224,21 +235,86 @@ def _fill_reconciliation_lines(
     return lines
 
 
+def _fill_reconciliation_history_lines(history_file: Path | None, now: datetime) -> list[str]:
+    """Gauges for the append-only pass history of :mod:`src.fill_reconciliation_history`.
+
+    The single-slot marker answers "is the newest pass clean" and nothing else,
+    so these gauges carry what only a history can answer: how many passes in a
+    row have seen the same mismatch, and when the streak started. The streak is
+    derived here from the tail of the file - the exporter stays read-only and
+    never counts a whole file, and the alerts can then distinguish a one-off
+    pass from an accounting error that has been unfixed for a day.
+    """
+    if history_file is None or not str(history_file).strip():
+        return []
+    path = str(history_file)
+    records = read_pass_history(path)
+    lines = [
+        ("# HELP trading_fill_reconciliation_history_present Whether the fill "
+         "reconciliation pass history has at least one usable record."),
+        "# TYPE trading_fill_reconciliation_history_present gauge",
+        f"trading_fill_reconciliation_history_present {int(bool(records))}",
+        ("# HELP trading_fill_reconciliation_history_never_reconciled Whether the "
+         "pass history holds no usable record yet, i.e. no pass has been "
+         "recorded or every line is unreadable."),
+        "# TYPE trading_fill_reconciliation_history_never_reconciled gauge",
+        f"trading_fill_reconciliation_history_never_reconciled {int(not records)}",
+    ]
+    if not records:
+        return lines
+    lines.extend([
+        ("# HELP trading_fill_reconciliation_history_records Pass records in the "
+         "tail window of the pass history."),
+        "# TYPE trading_fill_reconciliation_history_records gauge",
+        f"trading_fill_reconciliation_history_records {len(records)}",
+    ])
+    streak = mismatch_streak_of(records)
+    lines.extend([
+        ("# HELP trading_fill_reconciliation_mismatch_streak Complete passes at "
+         "the end of the history that found a mismatch, i.e. how long the "
+         "current accounting error has been reported."),
+        "# TYPE trading_fill_reconciliation_mismatch_streak gauge",
+        f"trading_fill_reconciliation_mismatch_streak {streak}",
+    ])
+    first = first_mismatch_of(records)
+    if first is not None:
+        started = parse_pass_timestamp(first.get("timestamp_utc"))
+        if started is not None:
+            age = max(0.0, (now - started).total_seconds())
+            lines.extend([
+                ("# HELP trading_fill_reconciliation_mismatch_age_seconds Age of "
+                 "the first pass of the current mismatch streak, i.e. when the "
+                 "accounting error first appeared."),
+                "# TYPE trading_fill_reconciliation_mismatch_age_seconds gauge",
+                f"trading_fill_reconciliation_mismatch_age_seconds {age:.3f}",
+            ])
+    newest_age = history_age_seconds(path, now)
+    if newest_age is not None:
+        lines.extend([
+            ("# HELP trading_fill_reconciliation_history_age_seconds Age of the "
+             "newest pass record in the history."),
+            "# TYPE trading_fill_reconciliation_history_age_seconds gauge",
+            f"trading_fill_reconciliation_history_age_seconds {newest_age:.3f}",
+        ])
+    return lines
+
+
 def _jsonl_retention_lines(report_file: Path | None) -> list[str]:
     """Size gauges for the append-only JSONL stores, from the retention marker.
 
-    The news store and the verdict history grow with every fetch and every
-    scorecard run, and ``src.jsonl_retention.py`` refuses a store above
-    ``MAX_STORE_BYTES`` rather than holding it in RAM. The byte gauge is the one
-    that shows the failure mode: a store that keeps growing past the guard is
-    no longer pruned at all. The marker is the single source of truth, so the
-    exporter stays read-only and never counts a multi-megabyte file itself.
+    The news store, the verdict history and the fill pass history grow with
+    every fetch, scorecard run and reconciliation, and ``src.jsonl_retention.py``
+    refuses a store above ``MAX_STORE_BYTES`` rather than holding it in RAM. The
+    byte gauge is the one that shows the failure mode: a store that keeps growing
+    past the guard is no longer pruned at all. The marker is the single source of
+    truth, so the exporter stays read-only and never counts a multi-megabyte
+    file itself.
     """
     values = read_retention_marker(str(report_file)) if report_file else None
     if values is None:
         return []
     lines: list[str] = []
-    for store in ("news", "verdict"):
+    for store in (NEWS_STORE, VERDICT_STORE, FILL_STORE):
         path = str(values.get(f"{store}_path", "")).strip()
         if not path:
             continue
@@ -498,6 +574,7 @@ def render_metrics(
     scorecard_gate: ScorecardGateSettings | None = None,
     deployment_env_file: Path | None = None,
     fill_report_file: Path | None = None,
+    fill_history_file: Path | None = None,
     retention_report_file: Path | None = None,
     inference_stats_file: Path | None = None,
     model_release_root: str = "",
@@ -580,6 +657,7 @@ def render_metrics(
         lines.extend(
             _fill_reconciliation_lines(fill_report_file, env_file, live_enabled, now)
         )
+        lines.extend(_fill_reconciliation_history_lines(fill_history_file, now))
     lines.extend(_jsonl_retention_lines(retention_report_file))
     lines.extend(_inference_backend_lines(
         inference_stats_file,
@@ -622,6 +700,9 @@ def main() -> int:
     # Same resolution the retention unit writes with, including the default
     # path, so the exporter needs no extra configuration on a standard host.
     retention_report = resolve_report_path()
+    # The reconciliation writers resolve the pass-history path themselves, so the
+    # exporter uses the same helper instead of a second copy of the default.
+    fill_history = resolve_fill_history_path()
     # The bot writes the inference backend counters and the exporter only reads
     # them, so both sides use the same default path resolution.
     inference_stats = resolve_inference_stats_path()
@@ -646,6 +727,7 @@ def main() -> int:
         deployment_env_file=Path(
             os.getenv("TRADING_DEPLOYMENT_ENV_FILE", ENV_PATH)),
         fill_report_file=Path(fill_report) if fill_report else None,
+        fill_history_file=Path(fill_history) if fill_history else None,
         retention_report_file=Path(retention_report) if retention_report else None,
         inference_stats_file=(
             Path(inference_stats) if inference_stats else None),

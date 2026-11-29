@@ -1,10 +1,11 @@
 """Prune the append-only JSONL stores to the configured retention policy.
 
-The research news store and the scorecard verdict history are append-only by
-design, so nothing else ever removes a record and both files grow with every
-hourly fetch and every weekly scorecard run. This command is the retention
-policy: it rewrites each store under the same append lock the writers use,
-keeps a backup copy, and records what it did in a status marker.
+The research news store, the scorecard verdict history and the fill
+reconciliation pass history are append-only by design, so nothing else ever
+removes a record and each file grows with every hourly fetch, weekly scorecard
+run and hourly reconciliation. This command is the retention policy: it rewrites
+each store under the same append lock the writers use, keeps a backup copy, and
+records what it did in a status marker.
 
 It never touches the trade journal, the portfolio state, or the exchange, and it
 never places an order.
@@ -30,6 +31,7 @@ from src.jsonl_retention import (
     env_flag,
     prune_jsonl_store,
     resolve_backups,
+    resolve_fill_retention,
     resolve_news_retention,
     resolve_report_path,
     resolve_verdict_retention,
@@ -41,7 +43,11 @@ EXIT_STORE_FAILED = 1
 EXIT_DISABLED = 2
 
 # Prefixes are the store names as they appear in the marker keys.
-STORES = (("news", resolve_news_retention), ("verdict", resolve_verdict_retention))
+STORES = (
+    ("news", resolve_news_retention),
+    ("verdict", resolve_verdict_retention),
+    ("fill", resolve_fill_retention),
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +97,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Minimum verdict records to keep (default: "
         "$TRADING_JSONL_RETENTION_VERDICT_RECORDS, 0 disables the floor)",
+    )
+    parser.add_argument(
+        "--fill-store",
+        default=None,
+        help="Override the fill reconciliation pass history path (default: "
+        "$TRADING_FILL_RECONCILIATION_HISTORY_FILE)",
+    )
+    parser.add_argument(
+        "--fill-days",
+        type=int,
+        default=None,
+        help="Fill pass horizon in days (default: "
+        "$TRADING_JSONL_RETENTION_FILL_DAYS, 0 disables the age limit)",
+    )
+    parser.add_argument(
+        "--fill-records",
+        type=int,
+        default=None,
+        help="Minimum fill pass records to keep (default: "
+        "$TRADING_JSONL_RETENTION_FILL_RECORDS, 0 disables the floor)",
     )
     parser.add_argument(
         "--backups",
@@ -165,7 +191,7 @@ def _marker_values(
 
 def print_summary(results: dict[str, dict[str, Any]], *, dry_run: bool) -> None:
     verb = "would prune" if dry_run else "pruned"
-    for prefix in ("news", "verdict"):
+    for prefix, _resolver in STORES:
         result = results[prefix]
         print(
             f"  {prefix:<8} {result['reason']:<10} "
@@ -191,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {
         "news": (args.news_store, args.news_days, args.news_records),
         "verdict": (args.verdict_store, args.verdict_days, args.verdict_records),
+        "fill": (args.fill_store, args.fill_days, args.fill_records),
     }
     rules: dict[str, StoreRetention] = {}
     results: dict[str, dict[str, Any]] = {}

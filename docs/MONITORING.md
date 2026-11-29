@@ -318,8 +318,26 @@ Scheduled-task, capacity, and analytics gauges come from the same timer:
   and never calls the exchange. `TRADING_FILL_RECONCILIATION_REPORT` selects the
   marker; a host that does not run reconciliation publishes only `enabled 0` and
   `present 0`.
+- Fill reconciliation pass history (`src.fill_reconciliation_history`) exports
+  `trading_fill_reconciliation_history_present` (1 when the history file exists),
+  `trading_fill_reconciliation_history_never_reconciled` (1 when a live
+  deployment has no usable record at all - absent, empty or corrupt - so
+  "when did this appear" is unanswerable), and only when records exist
+  `trading_fill_reconciliation_history_records`,
+  `trading_fill_reconciliation_mismatch_streak` (complete passes at the end of
+  the history that each found a mismatch; an incomplete pass breaks the streak
+  because it is a different failure mode with its own alert),
+  `trading_fill_reconciliation_mismatch_age_seconds` (age of the first pass of
+  the current streak, published only while a streak exists) and
+  `trading_fill_reconciliation_history_age_seconds` (age of the newest record).
+  The exporter tails the JSONL history the writers append to - it never takes the
+  store lock, never rewrites it and never reads the per-order findings - and
+  `TRADING_FILL_RECONCILIATION_HISTORY_FILE` selects the file for the writers and
+  the exporter alike. Without a configured history only `history_present 0` and
+  `history_never_reconciled 1` are published, so "not collected" stays
+  distinguishable from "clean".
 - JSONL store retention (`src.jsonl_retention`) exports
-  `trading_jsonl_store_bytes{store="news"|"verdict"}` from the size of each
+  `trading_jsonl_store_bytes{store="news"|"verdict"|"fill"}` from the size of each
   append-only store on disk, plus `trading_jsonl_store_records` and
   `trading_jsonl_store_pruned` for the last prune pass. The values come from the
   `results/jsonl_retention/latest_status.env` marker that
@@ -387,7 +405,15 @@ match the exchange (`TradingFillReconciliationMismatch`, critical), a
 reconciliation pass that verified nothing
 (`TradingFillReconciliationIncomplete`), an overdue reconciliation marker
 (`TradingFillReconciliationStale`) and a reconciliation marker that never
-appeared (`TradingFillReconciliationMarkerMissing`), an append-only JSONL store
+appeared (`TradingFillReconciliationMarkerMissing`), a fill mismatch that
+survived more than six consecutive passes (`TradingFillReconciliationMismatchStreak`,
+critical) and one that has been reported for more than a day
+(`TradingFillReconciliationMismatchPersisting`, critical - the marker cannot show
+either, only the pass history can date a streak), a live deployment whose pass
+history holds no usable record (`TradingFillReconciliationHistoryMissing`,
+warning) and one whose newest record is older than three hours
+(`TradingFillReconciliationHistoryStale`, warning - the single-slot marker can
+still look fresh while appends fail), an append-only JSONL store
 that keeps growing past 16 MiB for a day
 (`TradingJsonlStoreGrowing`, warning) and one that passed the 256 MiB retention
 size guard (`TradingJsonlStoreOverRetentionGuard`, critical - the pruner refuses
@@ -476,8 +502,9 @@ monitoring is installed rather than at the first real incident.
 
 ## JSONL store retention
 
-Both append-only JSONL stores grow on every run and are never rewritten by their
-writers, so `src/jsonl_retention.py` owns the policy and
+All three append-only JSONL stores - the news store, the verdict history and the
+fill reconciliation pass history - grow on every run and are never rewritten by
+their writers, so `src/jsonl_retention.py` owns the policy and
 `scripts/prune_jsonl_stores.py` applies it once a day from
 `jsonl-retention.timer` (`03:30`, `Persistent=true` so a missed pass runs at the
 next boot). The Pi installer enables that timer; the cluster profile has no
@@ -492,11 +519,12 @@ beyond the record floor. The two limits are independent and `0` turns one off.
 A record with no usable timestamp is always kept, malformed lines are dropped, a
 missing store is reported and not created, and a store larger than 256 MiB is
 refused rather than rewritten. The default floors (news 8192 records, verdict 512
-records) stay above the dedupe/read window of each store, so pruning never lets a
-re-fetched headline through and never removes the evidence the tuning cycle reads.
+records, fill 1024 records) stay above the dedupe/read window of each store, so
+pruning never lets a re-fetched headline through, never removes the evidence the
+tuning cycle reads, and never truncates the mismatch streak the alerts count.
 
 ```sh
-# inspect what a pass would do, without touching either store
+# inspect what a pass would do, without touching any store
 python -m scripts.prune_jsonl_stores --dry-run
 # prune now and print the counts
 python -m scripts.prune_jsonl_stores
@@ -509,8 +537,8 @@ retention is disabled. The unit accepts all three as a clean unit exit; the
 marker and the alerts carry the distinction. Read the last pass with
 `cat /opt/trading_2/results/jsonl_retention/latest_status.env` - it holds the
 `exit_code`/`started_unixtime`/`finished_unixtime` scheduled-task contract plus
-the per-store `news_*`/`verdict_*` counts, and the health exporter lists it as the
-`jsonl_retention` task.
+the per-store `news_*`/`verdict_*`/`fill_*` counts, and the health exporter lists
+it as the `jsonl_retention` task.
 
 Rollback is configuration only: `TRADING_JSONL_RETENTION_ENABLED=0` in the
 deployment `.env` stops every rewrite, and the last `<store>.bak-<stamp>` copy

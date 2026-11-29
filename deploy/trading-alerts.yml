@@ -244,6 +244,42 @@ groups:
           summary: "Fill reconciliation never reported"
           description: "No parseable reconciliation marker on a live deployment, so the journal has never been verified since the exporter was configured."
 
+      - alert: TradingFillReconciliationMismatchStreak
+        expr: trading_fill_reconciliation_mismatch_streak > 6
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The same fill mismatch survived more than six reconciliation passes"
+          description: "The pass history ends in a streak of more than six complete passes that each found a mismatch, so this is not a transient exchange/journal race: scripts/reconcile_fills.py reports the per-order detail and the accounting needs an operator."
+
+      - alert: TradingFillReconciliationMismatchPersisting
+        expr: trading_fill_reconciliation_mismatch_age_seconds > 86400
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A fill mismatch has been reported for more than a day"
+          description: "The first pass of the current mismatch streak is older than 24 hours, so journalled live fills have been unverified against the exchange for a day. The marker alone cannot show this; the pass history dates the streak."
+
+      - alert: TradingFillReconciliationHistoryMissing
+        expr: trading_fill_reconciliation_enabled == 1 and trading_fill_reconciliation_history_never_reconciled == 1
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fill reconciliation writes no pass history"
+          description: "A live deployment publishes a reconciliation marker but TRADING_FILL_RECONCILIATION_HISTORY_FILE holds no usable record, so when a mismatch appeared cannot be answered. Check that the results directory is writable for the trading user."
+
+      - alert: TradingFillReconciliationHistoryStale
+        expr: trading_fill_reconciliation_enabled == 1 and trading_fill_reconciliation_history_age_seconds > 10800
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fill reconciliation passes are no longer recorded"
+          description: "The newest pass-history record is over three hours old. The single-slot marker can still look fresh while appends fail, which hides the streak and age gauges above."
+
       - alert: TradingJsonlStoreOverRetentionGuard
         expr: trading_jsonl_store_bytes > 268435456
         for: 1h
