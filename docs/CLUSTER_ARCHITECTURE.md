@@ -263,12 +263,19 @@ The slash also keeps the name out of the version namespace on purpose.
 Useful capability candidates that exist only in that snapshot, for a future
 selective port rather than a merge: the German FIFO tax calculator
 (`src/utils/german_tax_calculator.py`, `src/tax_calculator.py`), the Kraken
-WebSocket v2 client (`src/kraken_websocket_v2.py`), a bloom filter
-(`src/utils/bloom_filter.py`), the trading-safety stores
+WebSocket v2 client (`src/kraken_websocket_v2.py`), the trading-safety stores
 (`src/trading_safety/store.py`, `dry_run_store.py`), `scripts/rules_comparison.py`
 and `src/hybrid/market_data_relay.py`. The snapshot also carries ~9 MB of
 `model/hailo_prefilter/` artifacts and lint-output scratch files that must not
 be ported.
+
+One candidate has since been ported: the bloom filter now lives in the released
+tree as `src/bloom_filter.py`, flattened into the guarded `src/` layout and
+assigned layer 0 in `tests/test_architecture.py` because it imports nothing from
+`src`. The port is capability only — no released profile calls it yet, so it
+ships in the Pi package and the cluster image as an unused helper, and the
+Hailo→Strategist duplicate suppression it served in the snapshot is not restored
+by it.
 
 ## Related runbooks
 

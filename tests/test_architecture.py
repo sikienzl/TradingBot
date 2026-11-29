@@ -28,6 +28,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
     # Stable contracts and pure rule helpers: no src dependencies of their own.
     0: (
         "api_models",
+        "bloom_filter",
         "env_parsing",
         "hailo_contract",
         "strategy_rules",

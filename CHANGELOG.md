@@ -5,6 +5,25 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Added
+
+- Ported the pure-Python bloom filter from the archived Hailo-8/K3s snapshot as
+  `src/bloom_filter.py`, together with its 12 archived tests in
+  `tests/test_bloom_filter.py`. The class body is copied verbatim from
+  `src/utils/bloom_filter.py` at `archive/hailo8-k3s-hybrid-2026-11-08`; only the
+  docstring provenance and the test import path changed, because the module is
+  flattened into the released `src/` layout instead of keeping the snapshot's
+  `src/utils/` subpackage. Flattening matters for the guards:
+  `tests/test_architecture.py` scans `src/*.py` only, so a subpackage would have
+  escaped the layering, import-cycle and leaf checks entirely. The module is
+  assigned layer 0 since it imports nothing from `src`, needs no `LINE_CEILINGS`
+  entry at 116 lines, and its maximum method complexity is 4, so the
+  `test_complexity.py` ratchet is untouched. Nothing calls it yet: it adds no
+  dependency, changes no decision path, and reaches both release profiles only as
+  an available helper (`scripts/create_pi_release.sh` stages every `src/*.py`).
+  This is the first of the capability candidates listed in
+  `docs/CLUSTER_ARCHITECTURE.md`; the others remain unported.
+
 ### Changed
 
 - The stale `feature/hailo8-k3s-hybrid` branch was archived instead of kept
