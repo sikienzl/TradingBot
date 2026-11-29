@@ -34,12 +34,13 @@ REPO = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 PYPROJECT = REPO / "pyproject.toml"
 
-# Lowest floor the repository tolerates. Measured total on main is 76.0%
-# (statements + branch outcomes), so 75 leaves one point of rounding headroom
-# between the py3.12 and py3.13 matrix jobs. Raise this together with
-# [tool.coverage.report] fail_under when coverage grows; never lower it to
+# Lowest floor the repository tolerates. Measured total on main is 76.31% in
+# both matrix jobs (13773 statements + 4306 branch outcomes), so 76 keeps the
+# floor at the last whole point below the observed value while still leaving
+# rounding headroom between the py3.12 and py3.13 jobs. Raise this together
+# with [tool.coverage.report] fail_under when coverage grows; never lower it to
 # absorb a regression.
-MIN_COVERAGE_FLOOR = 75
+MIN_COVERAGE_FLOOR = 76
 
 
 def _pyproject() -> dict:

@@ -127,13 +127,15 @@ ignore_errors = true
 relative_files = true
 
 # Coverage floor for the `--cov=src --cov=scripts --cov-branch` run in CI.
-# Measured total on main is 76.0% (13688 statements + 4304 branches), so the
-# floor sits one point below the observed value: it catches a real coverage
-# regression without failing on rounding noise between the py3.12 and py3.13
-# matrix jobs. Raise it when coverage grows; never lower it to absorb a
-# regression. tests/test_ci_quality_gates.py pins this value against ci.yml.
+# Measured total on main is 76.31% in BOTH matrix jobs (13773 statements +
+# 4306 branch outcomes, 3036 statements + 537 partial branches missed), so the
+# floor sits at the last whole point below the observed value: it catches a
+# real coverage regression without failing on rounding noise between the
+# py3.12 and py3.13 matrix jobs. Raise it when coverage grows; never lower it
+# to absorb a regression. tests/test_ci_quality_gates.py pins this value
+# against ci.yml.
 [tool.coverage.report]
-fail_under = 75
+fail_under = 76
 
 [project.urls]
 Repository = "https://github.com/sikienzl/TradingBot"
