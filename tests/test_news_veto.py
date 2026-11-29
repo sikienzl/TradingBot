@@ -58,10 +58,14 @@ def test_news_veto_fails_closed_without_provider_configuration(tmp_path):
 
 def test_news_veto_fails_closed_when_daily_budget_is_exhausted(tmp_path):
     _signal(tmp_path)
-    from datetime import date
-
+    # ``_reserve_daily_call()`` compares its day key against
+    # ``datetime.now(UTC).date()``, so the fixture must stamp the same clock.
+    # ``date.today()`` is local-time and rolls over early in the CET release
+    # profile, which made this test fail for the first hour after local
+    # midnight while the UTC day key was still the previous one.
+    day = datetime.now(UTC).date().isoformat()
     (tmp_path / "budget.json").write_text(
-        json.dumps({"day": date.today().isoformat(), "day_count": 2}), encoding="utf-8")
+        json.dumps({"day": day, "day_count": 2}), encoding="utf-8")
 
     assert evaluate_news_veto(_config(tmp_path), "BTC", {}) == (
         True, "daily_call_budget_exhausted")

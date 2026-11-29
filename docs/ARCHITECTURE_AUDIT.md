@@ -515,8 +515,18 @@ release trigger. The tag push did execute the archived commit's own `ci.yml`
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
 either profile. Porting any capability from it is a separate, tested change. As
-of this writing one such port exists: `src/bloom_filter.py` is the snapshot's
+of this writing two such ports exist. `src/bloom_filter.py` is the snapshot's
 `src/utils/bloom_filter.py` flattened into the guarded layout and layered 0 in
-`tests/test_architecture.py`, with its archived tests. It is not wired into
-either profile's decision path, so it changes no runtime behaviour; observed
-deployment state for both profiles is otherwise unchanged by the port.
+`tests/test_architecture.py`, with its archived tests. `scripts/rules_comparison.py`
+and `docs/rules_comparison.md` were ported at their original path with their
+archived tests; the script subclasses `CryptoTradingBot`, so keeping it out of
+`src/` also keeps it away from the layering guard, which would otherwise have to
+place a bot subclass beside layer 2. Neither port is staged by either profile:
+the Pi archive and the cluster image each copy an explicit `scripts/` list that
+does not include it, and nothing calls the bloom filter. The one archived test
+that needed a change is the comparison fixture, which now supplies
+`config.simulation_regime` because the released `classify_entry_market_mode()`
+reads it and the snapshot's classifier did not. No deployed profile's behaviour
+or observed deployment state changes because of either port; the snapshot's
+comparison container on cluster Node 1 is recorded in the guide as historical
+and was not inspected.
