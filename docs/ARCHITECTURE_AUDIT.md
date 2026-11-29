@@ -514,4 +514,9 @@ release trigger. The tag push did execute the archived commit's own `ci.yml`
 (which then ran on every push) and its wheel-build step failed to parse the
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
-either profile. Porting any capability from it is a separate, tested change.
+either profile. Porting any capability from it is a separate, tested change. As
+of this writing one such port exists: `src/bloom_filter.py` is the snapshot's
+`src/utils/bloom_filter.py` flattened into the guarded layout and layered 0 in
+`tests/test_architecture.py`, with its archived tests. It is not wired into
+either profile's decision path, so it changes no runtime behaviour; observed
+deployment state for both profiles is otherwise unchanged by the port.
