@@ -7,6 +7,30 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Ported the German FIFO tax calculator from the archived Hailo-8/K3s snapshot as
+  `src/german_tax_calculator.py`, with its two archived test modules
+  (`tests/test_german_tax_calculator.py`, 10 tests, and
+  `tests/test_tax_calculator_integration.py`, 3 tests). The snapshot kept the
+  implementation at `src/utils/german_tax_calculator.py` behind a 16-line
+  re-export shim called `src/tax_calculator.py`; the released tree has no
+  `src/utils/` package and `tests/test_architecture.py` scans `src/*.py` only, so
+  the module is flattened and the shim is dropped rather than keeping two import
+  paths in sync. It is assigned layer 0 because it imports nothing from `src`, and
+  its maximum method complexity is 8, so the `test_complexity.py` ratchet is
+  untouched. Unlike the two earlier ports this one is **not** a byte-identical
+  copy: the snapshot predates the released lint and type gates and reports 27 ruff
+  findings plus 2 mypy errors under the repo configuration. The FIFO cost basis,
+  gain/loss arithmetic, allowance and tax-rate handling and the report text are
+  copied verbatim; only the typing changed - PEP 585/604 annotations, the unused
+  `Decimal`/`ROUND_HALF_UP`/`math`/`typing` imports removed, an explicit
+  `dict[int, list[TaxableEvent]]` annotation for the year grouping, and
+  `get_tax_report(year: int | None = None)`. The snapshot's quirk that
+  `get_tax_report()` ignores its `year` argument and always renders every year is
+  preserved deliberately and documented in the module; the loop variable was
+  renamed so it no longer shadows the parameter. Nothing calls the module yet, it
+  needs no third-party dependency, and no decision, order or risk path changes -
+  `scripts/create_pi_release.sh` stages every `src/*.py`, so it reaches both
+  profiles only as an available helper.
 - Ported the isolated rules-only paper comparison from the archived
   Hailo-8/K3s snapshot: `scripts/rules_comparison.py`, its guide
   `docs/rules_comparison.md` and its seven archived tests in

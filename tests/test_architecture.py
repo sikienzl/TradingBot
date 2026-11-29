@@ -30,6 +30,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "api_models",
         "bloom_filter",
         "env_parsing",
+        "german_tax_calculator",
         "hailo_contract",
         "strategy_rules",
     ),

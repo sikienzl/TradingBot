@@ -261,26 +261,33 @@ released profiles never sees it and version resolution stays at the `v*` tags.
 The slash also keeps the name out of the version namespace on purpose.
 
 Useful capability candidates that exist only in that snapshot, for a future
-selective port rather than a merge: the German FIFO tax calculator
-(`src/utils/german_tax_calculator.py`, `src/tax_calculator.py`), the Kraken
-WebSocket v2 client (`src/kraken_websocket_v2.py`), the trading-safety stores
+selective port rather than a merge: the Kraken WebSocket v2 client
+(`src/kraken_websocket_v2.py`), the trading-safety stores
 (`src/trading_safety/store.py`, `dry_run_store.py`) and
 `src/hybrid/market_data_relay.py`. The snapshot also carries ~9 MB of
 `model/hailo_prefilter/` artifacts and lint-output scratch files that must not
 be ported.
 
-Two candidates have since been ported. The bloom filter now lives in the
+Three candidates have since been ported. The bloom filter now lives in the
 released tree as `src/bloom_filter.py`, flattened into the guarded `src/` layout
 and assigned layer 0 in `tests/test_architecture.py` because it imports nothing
-from `src`. `scripts/rules_comparison.py` and its guide `docs/rules_comparison.md`
-were ported at their original path, because the `src/` layering guard scans
-`src/*.py` only and this script is a subclass of `CryptoTradingBot`, which is
-layer 2. Both ports are capability only: neither release profile stages
-`scripts/rules_comparison.py` (the Pi archive and the cluster image each copy an
-explicit `scripts/` list), and nothing calls `src/bloom_filter.py`, so no
-released runtime behaviour changes. In particular the snapshot's comparison
-container on cluster Node 1 is not restored, and the Hailo→Strategist duplicate
-suppression the bloom filter served there is not restored either.
+from `src`. The German FIFO tax calculator was flattened the same way, from the
+snapshot's `src/utils/german_tax_calculator.py` to `src/german_tax_calculator.py`,
+also layer 0; its 16-line re-export shim `src/tax_calculator.py` was dropped
+because the released tree has no `src/utils/` package to keep two paths in sync.
+That port is the only one that is not a byte-identical copy: the arithmetic, FIFO
+cost basis and report text are unchanged, but the typing was modernised to pass
+the released ruff and mypy configuration, and `get_tax_report()` still ignores its
+`year` argument exactly as the snapshot did. `scripts/rules_comparison.py` and its
+guide `docs/rules_comparison.md` were ported at their original path, because the
+`src/` layering guard scans `src/*.py` only and this script is a subclass of
+`CryptoTradingBot`, which is layer 2. All three ports are capability only: nothing
+calls `src/bloom_filter.py` or `src/german_tax_calculator.py`, and neither release
+profile stages `scripts/rules_comparison.py` (the Pi archive and the cluster image
+each copy an explicit `scripts/` list), so no released runtime behaviour changes.
+In particular the snapshot's comparison container on cluster Node 1 is not
+restored, and the Hailo→Strategist duplicate suppression the bloom filter served
+there is not restored either.
 
 ## Related runbooks
 
