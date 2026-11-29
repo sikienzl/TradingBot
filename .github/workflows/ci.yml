@@ -190,7 +190,12 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx
+          # psycopg is pinned to the version requirements.txt declares. It is not
+          # a Raspberry Pi dependency (requirements-pi.txt omits it), but the two
+          # PostgreSQL safety stores in src/ and their tests import it at module
+          # level, so the test job needs it to keep those tests and their coverage
+          # instead of skipping the files.
+          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx "psycopg[binary]==3.2.9"
 
       - name: Verify module imports
         env:

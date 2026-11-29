@@ -7,6 +7,38 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Ported both PostgreSQL safety stores from the archived Hailo-8/K3s snapshot:
+  `src/trading_safety/store.py` and `src/trading_safety/dry_run_store.py` are now
+  the flattened modules `src/trading_safety_store.py` and
+  `src/dry_run_safety_store.py`, and both are **byte-identical** to the snapshot
+  (verified by md5). The snapshot's package `__init__.py`, which re-exported 13
+  names, is dropped rather than kept as a second import path, for the same reason
+  the tax shim was: the released tree has no nested `src/` package and
+  `tests/test_architecture.py` scans `src/*.py` only. Both modules are assigned
+  layer 1 next to the other persistence services (`state_store`,
+  `news_item_store`, `execution_owner`); their maximum method complexity is 8, so
+  the `test_complexity.py` ratchet is untouched, and neither needs a
+  `LINE_CEILINGS` entry. The snapshot's 22 test functions came over with only
+  their import path updated (38 collected, 35 without a DSN); the 3 Postgres-backed
+  tests keep their `TRADING_SAFETY_TEST_DSN` skip. `dry_run_store.py` shipped with
+  **no tests at all**, so 24 new test functions (37 collected) cover its advisory
+  lock ownership, compare-and-swap versions, parameter binding, rollback/close
+  event sequence and error mapping; the two modules now sit at 92 % and 100 %.
+  `docs/trading_safety_store.md` carries the snapshot's README plus a new section
+  for the dry-run store, which the snapshot never documented. One CI change was
+  required: the test job now installs `psycopg[binary]==3.2.9`, the version
+  `requirements.txt` already pins. Both test files import psycopg at module level,
+  so without it they error during collection; and even setting that aside the two
+  modules would count as 0 % covered, which measured 74.56 % in the no-backend CI
+  simulation harness against the 76 floor - a hard CI failure, versus 76.60 % with
+  the tests running. `requirements-pi.txt` is deliberately unchanged, so the Pi
+  profile still ships no psycopg; the two modules are staged like every other
+  `src/*.py` (the Pi archive copies all of `src/`, `docker/hailo-shadow.Dockerfile`
+  does `COPY src /app/src`) but are inert there because nothing imports them, and
+  importing them on a Pi that followed `requirements-pi.txt` would raise
+  `ModuleNotFoundError`. The other archived README claim that the store "uses the
+  existing psycopg 3 dependency" is true of `requirements.txt` only, and the new
+  guide says so explicitly.
 - Ported the German FIFO tax calculator from the archived Hailo-8/K3s snapshot as
   `src/german_tax_calculator.py`, with its two archived test modules
   (`tests/test_german_tax_calculator.py`, 10 tests, and
