@@ -5,6 +5,8 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+## v1.0.35 - 2026-11-29
+
 ### Added
 
 - `src/alert_relay_preflight.py`, a read-only layer-1 module that answers the

@@ -1,0 +1,266 @@
+v1.0.35 - Verifiable alert delivery, reconciliation history, ratcheted gates
+
+Date: 2026-11-29
+
+Summary
+
+This release is three pull requests (#62 to #64) and it closes exactly the three
+items v1.0.34 listed as still open. First, the alerting path stops being an
+assumption: the relay unit ships, the installer enables it and Alertmanager
+points at it, but the release archive deliberately carries no receiver
+credential, so a broken webhook was discovered only when an alert fired and did
+not arrive. A read-only preflight now answers, from the repository and without
+any secret, whether the relay is actually wired and - on request - whether it
+accepts a delivery. Second, fill reconciliation stops being a single overwritten
+slot: every pass appends a summary record to a bounded JSONL history, so an
+operator can ask when a journal/exchange mismatch first appeared rather than
+only that one exists today, and the history is the third store under the
+retention policy that already governs the news and verdict stores. Third, the
+quality gates become ratchets instead of conventions: the CI test job fails on a
+coverage regression at a pinned floor, and the blocking type check now covers
+scripts/ as well as src/, because those entry points ship in both archives and
+run on the Pi. No signal, entry rule, risk rule, threshold or strategy parameter
+changed, and the decision pyramid keeps its ordering.
+
+Changes
+
+Alert relay preflight (PR #62)
+- New `src/alert_relay_preflight.py` (layer 1, 575 lines, read-only). It reads
+  the root-owned relay env file (`/etc/trading-alert-relay.env`,
+  `TRADING_ALERT_RELAY_ENV_FILE`) and `deploy/alertmanager.yml` and reports only
+  whether a webhook URL is configured plus its scheme and host - the configured
+  secret is never read into a finding, printed, or copied into a probe body.
+- Fail-closed findings for each way the wiring can be wrong: a missing env file,
+  an unexpected owner or mode compared against the deployment account, a
+  placeholder or non-HTTPS URL, a port the relay unit and the Alertmanager
+  receiver disagree on, and a receiver that is not pointed at the loopback relay
+  at all. An unreadable env file is reported as absent rather than partially
+  trusted.
+- An opt-in delivery probe (`--probe` or
+  `TRADING_ALERT_RELAY_PREFLIGHT_PROBE=1`) POSTs one synthetic Alertmanager
+  payload with a distinctive alert name to the loopback relay and requires a
+  2xx. It is opt-in because it is an outbound HTTPS request, and it is the only
+  delivery evidence the repository can produce without a real receiver.
+- `scripts/check_alert_relay_config.py` (190 lines) is the on-demand CLI: exit
+  `0` coherent, `1` configuration findings, `2` coherent but delivery failed.
+  `--expect-owner` / `--expect-mode` let an operator state the intended
+  ownership instead of the tool guessing; `--json`, `--report-file` and
+  `--no-report` control the machine-readable output.
+- `deploy/alert-relay-preflight.service` / `.timer` run the check daily at 04:10
+  under `ProtectSystem=strict` with a single `ReadWritePaths` for its marker.
+  `SuccessExitStatus=0 1 2` is deliberate: a finding is data for the marker, not
+  a failed systemd unit, so the alert comes from the metric rather than from unit
+  state.
+- The check publishes a `src.task_status` marker at
+  `results/alert_relay/latest_status.env` and the Pi health unit lists
+  `alert_relay_preflight` as its fifth task, so the existing
+  `TradingScheduledTaskFailed` / `MarkerMissing` / `Stale` rules already cover a
+  check that fails or never runs. The 35th rule
+  `TradingAlertRelayPreflightFailed`
+  (`trading_task_last_exit_code{task="alert_relay_preflight"} != 0`, `for: 30m`,
+  critical) names the broken wiring itself.
+- `scripts/install_monitoring_pi.sh` creates the marker directory and runs the
+  check once without probing after enabling the relay, so a fresh install reports
+  an unconfigured receiver immediately instead of staying silent until the first
+  real alert.
+
+Fill reconciliation pass history (PR #63)
+- New `src/fill_reconciliation_history.py` (layer 1, 467 lines) appends one
+  summary record per reconciliation pass to
+  `results/fill_reconciliation/pass_history.jsonl`
+  (`TRADING_FILL_RECONCILIATION_HISTORY_FILE`, `off` disables it): pass
+  timestamp, completeness, lookback, row and order counts, per-status counts, the
+  quantity and fee mismatch totals and the exchange call/error totals. It never
+  stores per-order findings, so the history stays small and holds no exchange
+  detail the journal does not already have; an unusable timestamp makes the
+  record `invalid` rather than a guess.
+- Append semantics are copied from the verdict history the repository already
+  trusts: an exclusive `flock`, a trailing-newline repair so a torn last line
+  cannot hide a record, a tail-window duplicate check keyed on
+  `record_id` (`pass:<ISO timestamp>`) so the hourly timer and a manual rerun of
+  the same pass do not double-count, and `fsync` before the lock is released so a
+  power cut cannot leave a record the reader will not see. Appending never raises
+  for an `OSError`: a broken history must not stop reconciliation.
+- Fail-closed readers for the alerting path: `read_pass_history`,
+  `latest_pass_record`, `is_mismatch_record` (an incomplete pass is a different
+  failure mode and is never counted as a mismatch), `mismatch_streak`,
+  `first_mismatch_record`, `read_mismatch_records`, `history_stats` and
+  `history_age_seconds`. A missing, empty, disabled or corrupt history is
+  reported as "no usable record", which stays distinguishable from a clean pass.
+- The history is the third store of the existing retention policy, which answers
+  the audit question "decide the retention policy for the reconciliation
+  reports": `src/jsonl_retention.py` manages a `fill` store with
+  `TRADING_JSONL_RETENTION_FILL_DAYS` (90) and
+  `TRADING_JSONL_RETENTION_FILL_RECORDS` (1024, deliberately above the
+  1000-record read window the streak is counted from), reusing the same
+  inode-preserving prune sequence under the writer's lock.
+  `scripts/prune_jsonl_stores.py` gained `--fill-store` / `--fill-days` /
+  `--fill-records` plus a third summary row, and the retention marker gained the
+  twelve `fill_*` keys.
+- Both writers record every pass through one shared call, so the reconciliation
+  engine itself is untouched: `src.bot_runtime.run_fill_reconciliation` appends
+  after the exchange pass (including an incomplete pass, which is exactly what
+  the freshness alert needs) and `scripts/reconcile_fills.py` appends by default,
+  with `--history <path>` to redirect and `--no-history` to opt out, printing
+  `appended` / `duplicate` / `disabled` / `invalid` / `error`. A history failure
+  never changes the CLI exit code or the bot's decision.
+- Read-only Prometheus gauges in `scripts/export_operational_health.py`:
+  `trading_fill_reconciliation_history_present`,
+  `..._history_never_reconciled`, `..._history_records`,
+  `trading_fill_reconciliation_mismatch_streak`,
+  `..._mismatch_age_seconds` and `..._history_age_seconds`. The exporter tails
+  the history, so it never takes the store lock, never rewrites it and stays
+  compatible with its `ProtectSystem=strict`; without a configured store only
+  `history_present 0` and `history_never_reconciled 1` are published.
+- Four alert rules take `deploy/trading-alerts.yml` from 35 to 39:
+  `TradingFillReconciliationMismatchStreak` (critical, 10m) when more than six
+  consecutive complete passes found a mismatch, and
+  `TradingFillReconciliationMismatchPersisting` (critical, 30m) when the current
+  streak has been reported for more than a day - neither is expressible from the
+  single-slot marker, which only ever shows the newest pass;
+  `TradingFillReconciliationHistoryMissing` (warning, 2h) when a live deployment
+  has no usable pass record at all, and
+  `TradingFillReconciliationHistoryStale` (warning, 2h) when the newest record is
+  older than three hours while reconciliation is expected - the marker can still
+  look fresh while every append fails.
+- `deploy/fill-reconciliation.service` and `deploy/trading-operational-health.service`
+  now set `TRADING_FILL_RECONCILIATION_HISTORY_FILE` to the same path and
+  `deploy/jsonl-retention.service` gained the store directory in its
+  `ReadWritePaths`, so the writer, the exporter and the pruner agree on one file
+  under the existing hardening.
+
+Quality gates as ratchets (PR #64)
+- The CI `tests` job runs `pytest` with `--cov-fail-under=75`, so a coverage
+  regression fails the build instead of only lowering a number in the log. The
+  value matches `[tool.coverage.report] fail_under` in `pyproject.toml`, which
+  keeps a local `--cov` run and CI in agreement. The measured total on `main` is
+  76.0% (13688 statements plus 4304 branch outcomes, identical on the py3.12 and
+  py3.13 matrix jobs), so the floor sits one point below the observed value to
+  absorb rounding noise rather than a real drop. The floor may only ever be
+  raised.
+- `scripts/` joined the blocking mypy target set: `[tool.mypy] files` is now
+  `["src", "scripts"]`. The operational entry points in `scripts/` ship in both
+  release archives and run on the Pi, so a typing regression there is a
+  production regression. `explicit_package_bases = true` is required because
+  `scripts` is a namespace package without `__init__.py` while
+  `scripts/run_hailo_experiment.py` imports `scripts.prepare_hailo_calibration`;
+  without it mypy aborts with "Source file found twice under different module
+  names" before checking anything. Bare `mypy` now reports
+  `Success: no issues found in 101 source files` (was 80).
+- Six `scripts/` modules needed typing fixes to join that set, all of them
+  no-ops at runtime: `float(cast(Any, ...))` around values read out of untyped
+  JSON/dict payloads in `public_paper_daily_report.py`,
+  `recommend_tuning_change.py`, `daily_dryrun_review.py`,
+  `compare_simulation_regimes.py` and `run_hailo_experiment.py` (the last for
+  `onnxruntime`'s `ReferenceEvaluator.run`, which may return a dict or a list);
+  explicit `is None` chains replacing `None in (...)`, whose tuple form never
+  narrowed anything and could pass `None` into arithmetic; and
+  `overrides: dict[str, Any]` in `reconcile_fills.py`.
+- `tests/test_ci_quality_gates.py` (138 lines, standard library only, following
+  the `tests/test_complexity.py` precedent because the CI test job installs
+  neither ruff, mypy, PyYAML nor coverage.py) pins both gates: the CI test step
+  still measures `src` and `scripts` with branch coverage and a floor, the floor
+  equals `fail_under` and is not below the ratcheted minimum, `[tool.mypy] files`
+  still contains `src` and `scripts` with `explicit_package_bases` enabled, and
+  the mypy job keeps invoking `mypy` without file arguments so the checked set
+  cannot be narrowed back to `src`.
+
+Tests
+- `tests/test_check_alert_relay_config.py` (489 lines) covers the env-file
+  reader, every finding code, the owner/mode comparison against the real account
+  database, the Alertmanager receiver scan, the probe transport (204 accepted,
+  4xx/5xx, `URLError`, oversized error bodies), atomic marker round-trips, and
+  the CLI exit codes and JSON shape. Ownership expectations are asserted through
+  `expected_owner`, so the suite is deterministic under both root and
+  unprivileged runners.
+- `tests/test_fill_reconciliation_history.py` (685 lines) covers timestamp
+  parsing and normalisation, the exact record shape for both the report object
+  and its serialized dict (including NaN and boolean coercion and base-total
+  rounding), append/duplicate/disabled/invalid/error outcomes, torn-line repair,
+  the dedupe window, concurrent appends under `flock` from six threads,
+  oldest-first reads with junk skipping, the bounded tail window, streaks (an
+  incomplete pass breaks a streak), first-mismatch dating, age and stats, and
+  path resolution.
+- `tests/conftest.py` points `TRADING_FILL_RECONCILIATION_HISTORY_FILE` at a
+  per-test file, so no test can append to a real `results/` store and the CLI,
+  runtime and alerting tests can assert on the history without touching the
+  working tree.
+- Gate results on this release commit: `pytest tests/` 2302 passed; the slim CI
+  environment simulation 2276 passed and 2 skipped; ruff clean; mypy 0 errors
+  across 101 source files; deployment config check exit 0; release tooling tests
+  30 passed; cluster-starter tests 5 passed; 39 alert rules; every tracked Python
+  file compiles.
+
+Documentation
+- `docs/MONITORING.md` gained an *Alert relay preflight* section, the
+  `alert_relay_preflight` task entry and a pointer replacing the previous advice
+  to "test delivery with a staging receiver", plus the six pass-history gauges,
+  the four new rules and the fill store floors. `SERVER_README.md` describes the
+  same capability and the manual check path.
+- `docs/ARCHITECTURE_AUDIT.md` section 5 replaces "decide the retention policy
+  for the reconciliation reports" with the implemented policy, and the monitoring
+  summary rows state that the marker and the pass history stay host-local;
+  `docs/CLUSTER_ARCHITECTURE.md` names the third store in its retention
+  paragraph and records that the history file and its `flock` belong to the
+  execution-owner node like the marker does. `docs/CONFIGURATION.md` gained a
+  *Pass history* subsection, the retention rows and the exporter rows.
+  Observed deployment state stays separate from intended behaviour.
+- `CONTRIBUTING.md` gained a *Quality Gates* section with the exact ruff, mypy
+  and coverage commands and the rule that the coverage floor is raised, never
+  lowered.
+- The Pi release staging list in `.github/workflows/release.yml` ships the new
+  script, both new modules and the two new units and marks them release-blocking;
+  `.github/scripts/tests/test_pi_package_manifest.py` asserts the two units are
+  staged, so the preflight is present in the published package rather than only
+  in the repository. The cluster archive already includes every `src/` module and
+  `scripts/` file, so no cluster-side packaging change was needed.
+
+Notes
+- Release profiles: both are built. The single-node Raspberry Pi profile gains
+  the relay preflight timer, the pass-history writer, the third retention store
+  and the new rules; it stays autonomous - no Hailo-8, no second node, no K3s,
+  no PostgreSQL, no tunnel - and rules-only operation is unaffected. The CM5
+  cluster profile gains the same modules, gauges and rules; the pass history and
+  its `flock` belong to the single execution-owner node, and the cluster keeps
+  its deliberate choice to install no retention unit.
+- Behaviour change to expect: none in the decision path. Every new reader is
+  read-only and fail-closed, and the only new writes are
+  `results/alert_relay/latest_status.env` and
+  `results/fill_reconciliation/pass_history.jsonl`. On a Pi with the retention
+  timer enabled, the first pass may prune fill records older than 90 days that
+  are also beyond the 1024-record floor, leaving one
+  `pass_history.jsonl.bak-<UTC stamp>` beside the store.
+- Operational changes for an existing install: extract this package, re-run
+  `scripts/install_pi.sh` so `results/alert_relay/` and the fill history
+  directory are created and owned, then re-run `scripts/install_monitoring_pi.sh`
+  to re-copy the alert rules, enable `alert-relay-preflight.timer` and see the
+  advisory preflight output. Finish with `systemctl daemon-reload` and
+  `systemctl list-timers` for both new timers. Nothing in this release requires
+  touching a running container or a cluster service, and the running
+  data-collecting host keeps its single-slot marker until it is updated.
+- New files on disk: `results/alert_relay/latest_status.env`,
+  `results/fill_reconciliation/pass_history.jsonl` and, after the first prune, one
+  rotating backup per store. All are git-ignored runtime state under the
+  deployment directory.
+- Migration and rollback: no migration step exists or is needed.
+  `TRADING_FILL_RECONCILIATION_HISTORY_FILE=off` (or `--no-history`) stops the
+  history, `TRADING_JSONL_RETENTION_ENABLED=0` stops pruning for all three
+  stores, and disabling `alert-relay-preflight.timer` stops the preflight.
+  `--cov-fail-under` and `[tool.coverage.report] fail_under` are the only
+  CI-side switches, and `tests/test_ci_quality_gates.py` rejects lowering them
+  in CI by design. Reverting this release leaves the marker and the history
+  inert; the reconciliation reports simply go back to a single overwritten slot.
+- Verification: `sha256sum -c trading-bot-pi-v1.0.35.tar.gz.sha256`, then confirm
+  the Pi archive contains `src/alert_relay_preflight.py`,
+  `src/fill_reconciliation_history.py`, `scripts/check_alert_relay_config.py`,
+  `deploy/alert-relay-preflight.service` / `.timer`, the 39 alert rules, the
+  `alert_relay_preflight` entry in `TRADING_TASK_STATUS_FILES` and
+  `TRADING_FILL_RECONCILIATION_HISTORY_FILE` in both the reconciliation and the
+  health unit.
+- Still open, deliberately not in this release: a cluster-wide shared kill switch
+  and distributed risk-state store, deriving a trusted position snapshot from
+  Kraken fills, running the weekly scorecard on the cluster profile itself,
+  staging validation of the paid news provider, validating fill reconciliation
+  against the live exchange, and the x86 training/compilation worker. The alert
+  receiver is now verifiable from the repository; the receiver credential itself
+  remains an operator step by design.
