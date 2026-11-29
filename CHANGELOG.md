@@ -91,6 +91,19 @@ a version heading is assigned when a release is prepared.
   a bare `REPLACE` value is rejected as a literal credential, trailing text
   after a placeholder value is accepted, and a vault-shaped file under a
   different name is only credential-scanned, not placeholder-checked.
+- Raised the coverage floor from 75 to 76. The ratchet was set when the
+  measured total was 76.0 %; the `tests` job now reports **76.31 %** in both
+  matrix jobs on `main` (13 773 statements and 4 306 branch outcomes, with
+  3 036 statements and 537 partial branches missed), so the floor moves to the
+  last whole point below the observed value and a regression of more than a
+  third of a point now fails the build instead of passing. The value lives in
+  three places that must not drift: `[tool.coverage.report] fail_under` in
+  `pyproject.toml`, `--cov-fail-under` in the CI `tests` step, and
+  `MIN_COVERAGE_FLOOR` in `tests/test_ci_quality_gates.py`, which asserts the
+  pyproject value equals the CI value and that neither is below the ratcheted
+  minimum. Nothing else changed: the measured total, the covered set
+  (`--cov=src --cov=scripts --cov-branch`) and the test count are untouched,
+  so this tightens the gate without adding tests to inflate the number.
 
 ## v1.0.35 - 2026-11-29
 
