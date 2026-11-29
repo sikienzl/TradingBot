@@ -7,6 +7,25 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Ported the isolated rules-only paper comparison from the archived
+  Hailo-8/K3s snapshot: `scripts/rules_comparison.py`, its guide
+  `docs/rules_comparison.md` and its seven archived tests in
+  `tests/test_rules_comparison.py`, all at their original paths. The script is a
+  `CryptoTradingBot` subclass, so it cannot live in `src/`: the layering guard in
+  `tests/test_architecture.py` would have to place a bot subclass in layer 2 next
+  to `trading_bot.py`, and the snapshot's path is already the released
+  convention for operator entry points. The source is copied verbatim and stays
+  ruff- and mypy-clean as-is (`scripts` is in the mypy file set), and the only
+  change is a comment above the module docstring - the docstring itself is
+  byte-identical because argparse renders it as `--help` text. One archived test
+  needed a fixture update: `bot()` builds a `SimpleNamespace` config, and the
+  released `classify_entry_market_mode()` reads `config.simulation_regime`, an
+  attribute the snapshot's classifier never had. `BotConfig` sets it
+  unconditionally, so the fixture now mirrors that. Neither release profile
+  stages the script - the Pi archive and the cluster image each copy an explicit
+  `scripts/` list - so `docs/rules_comparison.md` was rewritten to mark the
+  snapshot's Node 1 container as historical and to say where the script does and
+  does not ship. No deployed profile changes.
 - Ported the pure-Python bloom filter from the archived Hailo-8/K3s snapshot as
   `src/bloom_filter.py`, together with its 12 archived tests in
   `tests/test_bloom_filter.py`. The class body is copied verbatim from
@@ -21,11 +40,20 @@ a version heading is assigned when a release is prepared.
   `test_complexity.py` ratchet is untouched. Nothing calls it yet: it adds no
   dependency, changes no decision path, and reaches both release profiles only as
   an available helper (`scripts/create_pi_release.sh` stages every `src/*.py`).
-  This is the first of the capability candidates listed in
+  These are the first of the capability candidates listed in
   `docs/CLUSTER_ARCHITECTURE.md`; the others remain unported.
 
 ### Changed
 
+- Fixed a wall-clock flake in `tests/test_news_veto.py`. The exhausted-budget
+  fixture stamped `budget.json` with `date.today()`, while
+  `src/news_veto._reserve_daily_call()` compares its day key against
+  `datetime.now(UTC).date()`. In the CET single-Pi timezone the local date rolls
+  over an hour before the UTC one, so for the first hour after local midnight the
+  fixture described a different day, the budget was not seen as exhausted, and
+  the test failed. The fixture now stamps the UTC day, so it is independent of
+  the host timezone; the same failure reproduces on pristine `main` at that hour
+  and is unrelated to the port above. Production code is untouched.
 - The stale `feature/hailo8-k3s-hybrid` branch was archived instead of kept
   open. It carried a K3s/Kustomize topology and a nested `src/` package layout
   that `main` replaced with `cluster-starter/`/`ansible/` and the flat module
