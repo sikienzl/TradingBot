@@ -5,6 +5,19 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Changed
+
+- The stale `feature/hailo8-k3s-hybrid` branch was archived instead of kept
+  open. It carried a K3s/Kustomize topology and a nested `src/` package layout
+  that `main` replaced with `cluster-starter/`/`ansible/` and the flat module
+  layout enforced by `tests/test_architecture.py`, and it could not be merged:
+  50 files were rewritten on both sides since the `e85cf31` merge base and a
+  trial merge reports 145 conflicted paths.
+  The annotated tag `archive/hailo8-k3s-hybrid-2026-11-08` now points at its
+  last commit `9303ebb`, so the history stays reachable, and the branch ref was
+  removed. `docs/CLUSTER_ARCHITECTURE.md` and `docs/ARCHITECTURE_AUDIT.md`
+  record the supersession and the capability candidates worth a selective port.
+
 ## v1.0.35 - 2026-11-29
 
 ### Added

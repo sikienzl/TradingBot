@@ -497,3 +497,21 @@ cluster services.
    the weekly scorecard on the cluster profile and staging delivery evidence for
    the private webhook remain. Retain a tested standalone Pi
    dashboard/scorecard path.
+
+## Repository history outside the released profiles
+
+Observed in git, not in either deployment: the K3s/Kustomize cluster topology
+and a nested `src/` package layout existed only on the branch
+`feature/hailo8-k3s-hybrid`, which diverged at `e85cf31` (2026-07-06) and last
+committed on 2026-11-08. That topology is not the intended architecture; the
+released cluster profile is `cluster-starter/` plus `ansible/` over Docker, and
+the released module layout is the flat `src/` tree guarded by
+`tests/test_architecture.py`. On 2026-11-29 the branch ref was deleted and
+replaced by the annotated tag `archive/hailo8-k3s-hybrid-2026-11-08` so the
+work stays retrievable without presenting it as a live branch. No file from that
+snapshot is packaged by either profile, and the tag does not match the `v*`
+release trigger. The tag push did execute the archived commit's own `ci.yml`
+(which then ran on every push) and its wheel-build step failed to parse the
+non-version tag name; that run produced no release and no artifact, and because
+the tag is not reachable from `main` it cannot affect version resolution for
+either profile. Porting any capability from it is a separate, tested change.

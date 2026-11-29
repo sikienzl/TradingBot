@@ -231,6 +231,45 @@ optional local backend. Missing hardware or model dependencies must not prevent
 rules-only startup. See [Pi deployment](DEPLOYMENT.md#raspberry-pi-4-without-hailo)
 and the [architecture audit](ARCHITECTURE_AUDIT.md).
 
+## Superseded cluster topology in git history
+
+An earlier cluster design is preserved but no longer developed. The branch
+`feature/hailo8-k3s-hybrid` carried a K3s/Kustomize topology (`k8s/base/` plus
+per-service overlays for the Hailo worker, market-data relay, cloud strategist,
+analytics writer, Postgres and a trading dashboard) and a nested `src/` package
+layout (`src/data/`, `src/models/`, `src/utils/`, `src/hybrid/`, `src/hailo/`,
+`src/cloud/`, `src/dashboard/`, `src/autoresearch/`). It diverged from `main` at
+`e85cf31` (2026-07-06) and stopped at `9303ebb` (2026-11-08, CI green) with 151
+commits that `main` never contained.
+
+`main` deliberately keeps the flat `src/` module layout enforced by
+`tests/test_architecture.py` (layer table plus line ceilings), and replaces the
+K3s manifests with `cluster-starter/` and `ansible/`. The two layouts cannot be
+merged: 50 files were rewritten on both sides since the merge base, and a trial
+merge (`git merge-tree`) reports 145 conflicted paths. The branch ref was
+therefore removed on 2026-11-29 and replaced by the annotated tag
+`archive/hailo8-k3s-hybrid-2026-11-08`, which points at the same commit. Nothing
+in that tree is installed by either release profile, and the tag triggers no
+release: `release.yml` only matches `v*`.
+
+Pushing that tag did run the archived commit's own `ci.yml`, which at the time
+triggered on every push. Its lint and unit-test jobs passed; the wheel-build job
+failed because `hatch-vcs` cannot derive a version from a tag named
+`archive/hailo8-k3s-hybrid-2026-11-08`. That is expected and inert: no release,
+no artifact, and the tag is not reachable from `main`, so `git describe` on the
+released profiles never sees it and version resolution stays at the `v*` tags.
+The slash also keeps the name out of the version namespace on purpose.
+
+Useful capability candidates that exist only in that snapshot, for a future
+selective port rather than a merge: the German FIFO tax calculator
+(`src/utils/german_tax_calculator.py`, `src/tax_calculator.py`), the Kraken
+WebSocket v2 client (`src/kraken_websocket_v2.py`), a bloom filter
+(`src/utils/bloom_filter.py`), the trading-safety stores
+(`src/trading_safety/store.py`, `dry_run_store.py`), `scripts/rules_comparison.py`
+and `src/hybrid/market_data_relay.py`. The snapshot also carries ~9 MB of
+`model/hailo_prefilter/` artifacts and lint-output scratch files that must not
+be ported.
+
 ## Related runbooks
 
 - [Server and current shadow deployment](../SERVER_README.md#current-cluster-shadow-deployment)
