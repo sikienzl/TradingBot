@@ -68,11 +68,17 @@ def allowed_path(name):
     )
 
 
-def check_content(name, data):  # noqa: C901
+def _decode_starter_text(name, data):
+    """Decode a starter entry, rejecting anything that is not UTF-8 text."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Non-text file in starter: {name}") from exc
+    return text
+
+
+def _reject_credential_material(name, text):
+    """Fail on key material, vault headers, tokens or literal credential values."""
     if SECRET_MARKERS.search(text):
         raise ValueError(f"Possible credential material in {name}")
     for line in text.splitlines():
@@ -81,25 +87,45 @@ def check_content(name, data):  # noqa: C901
             value = match.group(1).strip().strip("'\"")
             if value and not value.startswith(("REPLACE_WITH_", "{{")):
                 raise ValueError(f"Possible literal credential in {name}")
+
+
+def _reject_unplaceholdered_vault_keys(text):
+    """Require exactly four vault_* keys, each holding a REPLACE_WITH_ placeholder."""
+    keys = re.findall(r"^(vault_[a-z0-9_]+):\s*(\S+)\s*$", text, re.MULTILINE)
+    if len(keys) != 4 or any(not value.startswith("REPLACE_WITH_") for _, value in keys):
+        raise ValueError("Vault example must contain four placeholder values")
+
+
+def _reject_unplaceholdered_hosts_values(text):
+    """Require the example host names and the single user to be placeholders."""
+    for key in ("ansible_host", "k3s_node_name", "ansible_user"):
+        values = re.findall(rf"^\s*{key}:\s*(\S+)\s*$", text, re.MULTILINE)
+        if len(values) != (1 if key == "ansible_user" else 2) or any(
+            not value.startswith("REPLACE_WITH_") for value in values
+        ):
+            raise ValueError(f"Example inventory {key} must use placeholders")
+
+
+def _reject_unplaceholdered_group_vars(text):
+    """Require every example variable and both Prometheus targets to be placeholders."""
+    for key in EXAMPLE_PLACEHOLDERS:
+        values = re.findall(rf"^{key}:\s*(\S+)\s*$", text, re.MULTILINE)
+        if len(values) != 1 or "REPLACE_WITH_" not in values[0]:
+            raise ValueError(f"Example variable {key} must use a placeholder")
+    targets = re.findall(r"^  - (\S+:9100)\s*$", text, re.MULTILINE)
+    if len(targets) != 2 or any(not value.startswith("REPLACE_WITH_") for value in targets):
+        raise ValueError("Example Prometheus targets must use placeholders")
+
+
+def check_content(name, data):
+    text = _decode_starter_text(name, data)
+    _reject_credential_material(name, text)
     if name == "inventory/vault.example.yml":
-        keys = re.findall(r"^(vault_[a-z0-9_]+):\s*(\S+)\s*$", text, re.MULTILINE)
-        if len(keys) != 4 or any(not value.startswith("REPLACE_WITH_") for _, value in keys):
-            raise ValueError("Vault example must contain four placeholder values")
+        _reject_unplaceholdered_vault_keys(text)
     if name == "inventory/example/hosts.yml":
-        for key in ("ansible_host", "k3s_node_name", "ansible_user"):
-            values = re.findall(rf"^\s*{key}:\s*(\S+)\s*$", text, re.MULTILINE)
-            if len(values) != (1 if key == "ansible_user" else 2) or any(
-                not value.startswith("REPLACE_WITH_") for value in values
-            ):
-                raise ValueError(f"Example inventory {key} must use placeholders")
+        _reject_unplaceholdered_hosts_values(text)
     if name == "inventory/example/group_vars/all.yml":
-        for key in EXAMPLE_PLACEHOLDERS:
-            values = re.findall(rf"^{key}:\s*(\S+)\s*$", text, re.MULTILINE)
-            if len(values) != 1 or "REPLACE_WITH_" not in values[0]:
-                raise ValueError(f"Example variable {key} must use a placeholder")
-        targets = re.findall(r"^  - (\S+:9100)\s*$", text, re.MULTILINE)
-        if len(targets) != 2 or any(not value.startswith("REPLACE_WITH_") for value in targets):
-            raise ValueError("Example Prometheus targets must use placeholders")
+        _reject_unplaceholdered_group_vars(text)
 
 
 def build(version, output_dir):  # noqa: C901

@@ -59,6 +59,38 @@ a version heading is assigned when a release is prepared.
   quirks: an unparseable line timestamp is skipped silently, a non-object daily
   report is ignored without a warning, and `today_buys` counts every action in
   today's rows.
+- Ratcheted the last `C901` hotspot in the cluster-starter release builder.
+  `.github/scripts/cluster_starter_release.py::check_content()` sat at
+  complexity 15 because one body decoded the entry, scanned it for key
+  material, vault headers and literal credential values, and then ran three
+  different placeholder contracts for the three example inventory files. It is
+  now an orchestrator at complexity 4 over `_decode_starter_text()` (2),
+  `_reject_credential_material()` (5), `_reject_unplaceholdered_vault_keys()`
+  (2), `_reject_unplaceholdered_hosts_values()` (3) and
+  `_reject_unplaceholdered_group_vars()` (4). The `def` line loses its
+  `# noqa: C901` and the ratchet entry is deleted, taking the count from 31
+  pinned hotspots to 30; `build()` stays pinned at 12. Signatures, the
+  per-file dispatch and all seven `ValueError` messages are unchanged, and the
+  module needs no `LINE_CEILINGS` entry because
+  `tests/test_architecture.py` only scans `src/`.
+  `mypy` does not cover `.github/scripts/`, so equivalence was proven rather
+  than inferred: re-inlining each helper call reproduces the original
+  statement list exactly (`ast.dump()`, 6 of 6 statements), the raise-site
+  inventory is identical, and the only added string literals are the five
+  helper docstrings. The two modules were loaded side by side and driven over
+  61 020 cases - 34 path names (all `REQUIRED` entries plus `.gitignore`,
+  role/playbook/test paths, near-miss names such as
+  `inventory/vault.example.yml.bak` and `inventory/production/hosts.yml`)
+  crossed with 46 content fixtures (private-key and vault headers, GitHub and
+  AWS token shapes, quoted/blank/template/placeholder assignments, and
+  placeholder-contract variants for each example file), plus 60 000 random
+  byte fuzz inputs - comparing the exception type and message: zero
+  mismatches. All 30 release-builder tests pass against both the original
+  module copy and the split module, and 16 new tests pin each extracted stage
+  directly, including the real quirks: a `REPLACE_WITH_` prefix is required so
+  a bare `REPLACE` value is rejected as a literal credential, trailing text
+  after a placeholder value is accepted, and a vault-shaped file under a
+  different name is only credential-scanned, not placeholder-checked.
 
 ## v1.0.35 - 2026-11-29
 

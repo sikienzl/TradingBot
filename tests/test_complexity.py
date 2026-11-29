@@ -62,7 +62,6 @@ EXCEPTIONS: dict[str, int] = {
     ".github/scripts/cluster_release.py::allowed_path": 11,
     ".github/scripts/cluster_release.py::check_content": 11,
     ".github/scripts/cluster_starter_release.py::build": 12,
-    ".github/scripts/cluster_starter_release.py::check_content": 15,
     "cluster-starter/roles/storage/files/inspect_disk.py::inspect": 11,
     "scripts/fetch_research_signal.py::main": 13,
     "scripts/hailo_compile_onnx.py::main": 11,
