@@ -136,7 +136,12 @@ LINE_CEILINGS: dict[str, int] = {
     # complexity ratchet in test_complexity.py is the tighter bound here.
     "execution_service.py": 894,
     "entry_selection.py": 750,
-    "public_paper_dashboard.py": 695,
+    # Explicit decision: raising this ceiling is the cost of splitting
+    # load_dashboard_data (cc 14 -> 1 + eight stage helpers) and _read_bot_log
+    # (cc 14 -> 5 + three helpers). Both splits add signature/docstring
+    # boilerplate only, no new behaviour, and the cyclomatic complexity ratchet
+    # in test_complexity.py is the tighter bound here.
+    "public_paper_dashboard.py": 767,
     "historical_backtest.py": 637,
     "bot_config.py": 534,
     "ai_copilot_service.py": 584,

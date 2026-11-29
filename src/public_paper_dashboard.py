@@ -131,59 +131,73 @@ def _field_total(rows: list[dict[str, str]], field: str) -> float | None:
     return round(sum(value for value in values if value is not None), 8)
 
 
-def _read_bot_log(  # noqa: C901
+def _empty_log_counts() -> dict[str, int | None]:
+    """Filter counters reported when the paper bot log cannot be read."""
+    return {
+        "atr_guard": None,
+        "tabular_sell_veto": None,
+        "hailo_failures": None,
+    }
+
+
+def _advance_bot_log_cycle(
+    line: str, last_cycle: tuple[datetime, int] | None
+) -> tuple[datetime, int] | None:
+    """Fold one log line into the newest bot iteration marker seen so far."""
+    cycle_match = re.search(
+        r"Iteration\s+(\d+)\s+-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
+        line,
+    )
+    if not cycle_match:
+        return last_cycle
+    try:
+        cycle_time = datetime.strptime(
+            cycle_match.group(2), "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=UTC)
+    except ValueError:
+        pass
+    else:
+        cycle = (cycle_time, int(cycle_match.group(1)))
+        if last_cycle is None or cycle > last_cycle:
+            last_cycle = cycle
+    return last_cycle
+
+
+def _count_log_line(line: str, start: datetime, counts: Counter[str]) -> None:
+    """Add one line's filter hits to ``counts`` when it is inside the window."""
+    timestamp_text = line[:23]
+    try:
+        timestamp = datetime.strptime(
+            timestamp_text, "%Y-%m-%d %H:%M:%S,%f"
+        ).replace(tzinfo=UTC)
+    except ValueError:
+        return
+    if timestamp < start:
+        return
+    if "ATR(14)/price volatility proxy" in line and "Entry withheld" in line:
+        counts["atr_guard"] += 1
+    if "Confident tabular SELL vetoed new entry" in line:
+        counts["tabular_sell_veto"] += 1
+    if "Hailo prediction for" in line and "failed; suppressing" in line:
+        counts["hailo_failures"] += 1
+
+
+def _read_bot_log(
     path: Path, start: datetime
 ) -> tuple[dict[str, int | None], dict[str, Any] | None]:
     counts: Counter[str] = Counter()
     last_cycle: tuple[datetime, int] | None = None
     try:
         if not path.exists():
-            return {
-                "atr_guard": None,
-                "tabular_sell_veto": None,
-                "hailo_failures": None,
-            }, None
+            return _empty_log_counts(), None
         if path.stat().st_size > 100 * 1024 * 1024:
             raise OSError("log file exceeds the dashboard read limit")
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            cycle_match = re.search(
-                r"Iteration\s+(\d+)\s+-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
-                line,
-            )
-            if cycle_match:
-                try:
-                    cycle_time = datetime.strptime(
-                        cycle_match.group(2), "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=UTC)
-                except ValueError:
-                    pass
-                else:
-                    cycle = (cycle_time, int(cycle_match.group(1)))
-                    if last_cycle is None or cycle > last_cycle:
-                        last_cycle = cycle
-
-            timestamp_text = line[:23]
-            try:
-                timestamp = datetime.strptime(
-                    timestamp_text, "%Y-%m-%d %H:%M:%S,%f"
-                ).replace(tzinfo=UTC)
-            except ValueError:
-                continue
-            if timestamp < start:
-                continue
-            if "ATR(14)/price volatility proxy" in line and "Entry withheld" in line:
-                counts["atr_guard"] += 1
-            if "Confident tabular SELL vetoed new entry" in line:
-                counts["tabular_sell_veto"] += 1
-            if "Hailo prediction for" in line and "failed; suppressing" in line:
-                counts["hailo_failures"] += 1
+            last_cycle = _advance_bot_log_cycle(line, last_cycle)
+            _count_log_line(line, start, counts)
     except (OSError, UnicodeError) as exc:
         logger.error("Unable to read paper bot log: %s", exc)
-        return {
-            "atr_guard": None,
-            "tabular_sell_veto": None,
-            "hailo_failures": None,
-        }, None
+        return _empty_log_counts(), None
     log_counts: dict[str, int | None] = {
         "atr_guard": counts["atr_guard"],
         "tabular_sell_veto": counts["tabular_sell_veto"],
@@ -197,35 +211,28 @@ def _read_bot_log(  # noqa: C901
     return log_counts, cycle_data
 
 
-def load_dashboard_data() -> dict[str, Any]:  # noqa: C901
-    data_dir = Path(os.getenv("DASHBOARD_DATA_DIR", "/data"))
-    report_file = Path(os.getenv("DASHBOARD_REPORT_FILE", "/reports/latest.json"))
-    journal_path = data_dir / "trade_journal.csv"
-    state_path = data_dir / ".portfolio_state.json"
-    log_path = Path(os.getenv("DASHBOARD_LOG_FILE", str(data_dir / "trading_bot.log")))
-
-    state = _load_json(state_path, "portfolio state")
-    rows = _load_journal(journal_path)
-    now = datetime.now(UTC)
-    today = now.date()
-    since_7d = now - timedelta(days=7)
+def _parse_journal_rows(
+    rows: list[dict[str, str]],
+) -> list[tuple[datetime, dict[str, str]]]:
+    """Attach a UTC timestamp to every journal row and order it chronologically."""
     parsed_rows: list[tuple[datetime, dict[str, str]]] = []
     for row in rows:
         timestamp = _parse_utc(row.get("timestamp"))
         if timestamp:
             parsed_rows.append((timestamp, row))
     parsed_rows.sort(key=lambda pair: pair[0])
+    return parsed_rows
 
-    today_rows = [row for stamp, row in parsed_rows if stamp.date() == today]
-    week_rows = [row for stamp, row in parsed_rows if stamp >= since_7d]
-    all_sells = [row for row in rows if row.get("action", "").lower() == "sell"]
-    today_sells = [row for row in today_rows if row.get("action", "").lower() == "sell"]
-    week_sells = [row for row in week_rows if row.get("action", "").lower() == "sell"]
+
+def _build_daily_net_pnl_chart(
+    parsed_rows: list[tuple[datetime, dict[str, str]]], now: datetime, today: date
+) -> list[dict[str, Any]]:
+    """Net P&L per day for the trailing 14-day window, gaps included."""
     daily: dict[date, list[dict[str, str]]] = defaultdict(list)
     for stamp, row in parsed_rows:
         if stamp >= now - timedelta(days=13):
             daily[stamp.date()].append(row)
-    chart = [
+    return [
         {
             "date": (today - timedelta(days=13 - offset)).isoformat(),
             "net_pnl": _net_value(daily.get(today - timedelta(days=13 - offset), [])),
@@ -233,6 +240,9 @@ def load_dashboard_data() -> dict[str, Any]:  # noqa: C901
         for offset in range(14)
     ]
 
+
+def _open_positions(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Open paper trades from the portfolio state, skipping malformed entries."""
     open_trades = state.get("open_trades")
     if not isinstance(open_trades, dict):
         open_trades = {}
@@ -249,16 +259,23 @@ def load_dashboard_data() -> dict[str, Any]:  # noqa: C901
                 "timestamp": str(trade.get("timestamp") or ""),
             }
         )
+    return positions
 
+
+def _safe_holdings(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Holdings from the portfolio state, dropping non-numeric amounts."""
     holdings = state.get("holdings")
     if not isinstance(holdings, dict):
         holdings = {}
-    safe_holdings = [
+    return [
         {"coin": str(coin), "amount": amount}
         for coin, value in holdings.items()
         if (amount := _number(value)) is not None
     ]
 
+
+def _read_daily_report(report_file: Path) -> dict[str, Any] | None:
+    """Optional daily report; a missing or broken file is not an error."""
     report: dict[str, Any] | None = None
     try:
         if report_file.exists():
@@ -267,12 +284,13 @@ def load_dashboard_data() -> dict[str, Any]:  # noqa: C901
                 report = candidate
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         logger.warning("Unable to read optional daily report: %s", exc)
+    return report
 
-    last_event = parsed_rows[-1][0].isoformat() if parsed_rows else None
-    log_counts, last_bot_cycle = _read_bot_log(
-        log_path, datetime.combine(today, datetime.min.time(), UTC)
-    )
-    state_timestamp = str(state.get("timestamp") or "")
+
+def _recent_events(
+    parsed_rows: list[tuple[datetime, dict[str, str]]],
+) -> list[dict[str, Any]]:
+    """The newest journal events, newest first, for the activity table."""
     recent = []
     for stamp, row in reversed(parsed_rows[-20:]):
         recent.append(
@@ -289,35 +307,89 @@ def load_dashboard_data() -> dict[str, Any]:  # noqa: C901
                 ),
             }
         )
+    return recent
 
+
+def _portfolio_block(
+    state: dict[str, Any],
+    positions: list[dict[str, Any]],
+    safe_holdings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Portfolio section of the dashboard payload."""
     currency = state.get("base_currency")
     if not isinstance(currency, str) or not currency.strip():
         currency = "—"
+    return {
+        "base_currency": currency,
+        "cash": _number(state.get("cash")),
+        "initial_value": _number(state.get("initial_portfolio_value")),
+        "iteration": state.get("simulation_iteration"),
+        "holdings": safe_holdings,
+        "positions": positions,
+    }
+
+
+def _activity_block(
+    today_rows: list[dict[str, str]],
+    today_sells: list[dict[str, str]],
+    week_rows: list[dict[str, str]],
+    week_sells: list[dict[str, str]],
+    all_sells: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Activity section of the dashboard payload."""
+    return {
+        "today_buys": sum(row.get("action", "").lower() == "buy" for row in today_rows),
+        "today_sell_events": len(today_sells),
+        "today_net_pnl": _net_value(today_rows),
+        "today_fees": _field_total(today_rows, "fee_base"),
+        "today_slippage": _field_total(today_rows, "slippage_base"),
+        "week_sell_events": len(week_sells),
+        "week_net_pnl": _net_value(week_rows),
+        "all_sell_events": len(all_sells),
+    }
+
+
+def load_dashboard_data() -> dict[str, Any]:
+    data_dir = Path(os.getenv("DASHBOARD_DATA_DIR", "/data"))
+    report_file = Path(os.getenv("DASHBOARD_REPORT_FILE", "/reports/latest.json"))
+    journal_path = data_dir / "trade_journal.csv"
+    state_path = data_dir / ".portfolio_state.json"
+    log_path = Path(os.getenv("DASHBOARD_LOG_FILE", str(data_dir / "trading_bot.log")))
+
+    state = _load_json(state_path, "portfolio state")
+    rows = _load_journal(journal_path)
+    now = datetime.now(UTC)
+    today = now.date()
+    since_7d = now - timedelta(days=7)
+    parsed_rows = _parse_journal_rows(rows)
+
+    today_rows = [row for stamp, row in parsed_rows if stamp.date() == today]
+    week_rows = [row for stamp, row in parsed_rows if stamp >= since_7d]
+    all_sells = [row for row in rows if row.get("action", "").lower() == "sell"]
+    today_sells = [row for row in today_rows if row.get("action", "").lower() == "sell"]
+    week_sells = [row for row in week_rows if row.get("action", "").lower() == "sell"]
+    chart = _build_daily_net_pnl_chart(parsed_rows, now, today)
+
+    positions = _open_positions(state)
+    safe_holdings = _safe_holdings(state)
+    report = _read_daily_report(report_file)
+
+    last_event = parsed_rows[-1][0].isoformat() if parsed_rows else None
+    log_counts, last_bot_cycle = _read_bot_log(
+        log_path, datetime.combine(today, datetime.min.time(), UTC)
+    )
+    state_timestamp = str(state.get("timestamp") or "")
+    recent = _recent_events(parsed_rows)
+
     return {
         "generated_at": now.isoformat(),
         "state_timestamp": state_timestamp,
         "last_journal_event": last_event,
         "last_bot_cycle": last_bot_cycle,
-        "portfolio": {
-            "base_currency": currency,
-            "cash": _number(state.get("cash")),
-            "initial_value": _number(state.get("initial_portfolio_value")),
-            "iteration": state.get("simulation_iteration"),
-            "holdings": safe_holdings,
-            "positions": positions,
-        },
-        "activity": {
-            "today_buys": sum(
-                row.get("action", "").lower() == "buy" for row in today_rows
-            ),
-            "today_sell_events": len(today_sells),
-            "today_net_pnl": _net_value(today_rows),
-            "today_fees": _field_total(today_rows, "fee_base"),
-            "today_slippage": _field_total(today_rows, "slippage_base"),
-            "week_sell_events": len(week_sells),
-            "week_net_pnl": _net_value(week_rows),
-            "all_sell_events": len(all_sells),
-        },
+        "portfolio": _portfolio_block(state, positions, safe_holdings),
+        "activity": _activity_block(
+            today_rows, today_sells, week_rows, week_sells, all_sells
+        ),
         "filters": log_counts,
         "daily_net_pnl": chart,
         "recent_events": recent,

@@ -1,6 +1,8 @@
 import csv
 import json
+import logging
 import os
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -362,3 +364,265 @@ def test_private_networks_are_required_for_dashboard(client, monkeypatch, networ
     monkeypatch.setenv("DASHBOARD_ALLOWED_NETWORKS", network)
     with pytest.raises(dashboard.DashboardConfigurationError):
         dashboard._allowed_networks()
+
+
+# ---------------------------------------------------------------------------
+# Stage helpers introduced by the _read_bot_log / load_dashboard_data split.
+# These pin the behaviour of the moved blocks, not their structure.
+# ---------------------------------------------------------------------------
+STAMP = "2026-01-05 12:00:00,000"
+WINDOW_START = datetime(2026, 1, 5, tzinfo=UTC)
+
+
+def test_empty_log_counts_reports_unknown_filters():
+    assert dashboard._empty_log_counts() == {
+        "atr_guard": None,
+        "tabular_sell_veto": None,
+        "hailo_failures": None,
+    }
+
+
+def test_read_bot_log_returns_unknown_counts_for_missing_file(tmp_path):
+    counts, cycle = dashboard._read_bot_log(tmp_path / "absent.log", WINDOW_START)
+    assert counts == dashboard._empty_log_counts()
+    assert cycle is None
+
+
+def test_read_bot_log_logs_and_fails_soft_on_unreadable_file(tmp_path, caplog):
+    path = tmp_path / "unreadable.log"
+    path.write_text("x\n", encoding="utf-8")
+    path.chmod(0o000)
+    try:
+        with caplog.at_level(logging.ERROR, logger="public_paper_dashboard"):
+            counts, cycle = dashboard._read_bot_log(path, WINDOW_START)
+    finally:
+        path.chmod(0o644)
+    assert counts == dashboard._empty_log_counts()
+    assert cycle is None
+    assert "Unable to read paper bot log" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("no marker at all", None),
+        ("🕒 Iteration 9 - not-a-date", None),
+        ("🕒 Iteration 9 - 2026-01-05 11:00:00", (datetime(2026, 1, 5, 11, tzinfo=UTC), 9)),
+    ],
+)
+def test_advance_bot_log_cycle_from_empty(line, expected):
+    result = dashboard._advance_bot_log_cycle(line, None)
+    assert result == expected
+
+
+def test_advance_bot_log_cycle_keeps_the_newest_marker():
+    newest = (datetime(2026, 1, 5, 12, tzinfo=UTC), 40)
+    older = "🕒 Iteration 9 - 2026-01-05 11:59:59"
+    assert dashboard._advance_bot_log_cycle(older, newest) == newest
+    higher_number_earlier = "🕒 Iteration 99 - 2026-01-05 11:00:00"
+    assert dashboard._advance_bot_log_cycle(higher_number_earlier, newest) == newest
+    later = "🕒 Iteration 8 - 2026-01-05 12:00:01"
+    assert dashboard._advance_bot_log_cycle(later, newest) == (
+        datetime(2026, 1, 5, 12, 0, 1, tzinfo=UTC),
+        8,
+    )
+
+
+def test_count_log_line_counts_only_the_documented_markers():
+    cases = {
+        f"{STAMP} - INFO - ⛔ Entry withheld: ATR(14)/price volatility proxy": "atr_guard",
+        f"{STAMP} - INFO - ⛔ Confident tabular SELL vetoed new entry": "tabular_sell_veto",
+        f"{STAMP} - INFO - Hailo prediction for BTC failed; suppressing": "hailo_failures",
+    }
+    for line, key in cases.items():
+        counts: Counter[str] = Counter()
+        assert dashboard._count_log_line(line, WINDOW_START, counts) is None
+        assert dict(counts) == {key: 1}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "plain text without a timestamp",
+        f"{STAMP} - INFO - ATR(14)/price volatility proxy available",
+        f"{STAMP} - INFO - Entry withheld without the ATR phrase",
+        f"{STAMP} - INFO - Hailo prediction for BTC ok",
+    ],
+)
+def test_count_log_line_skips_unmatched_lines(line):
+    counts: Counter[str] = Counter()
+    dashboard._count_log_line(line, WINDOW_START, counts)
+    assert not counts
+
+
+def test_count_log_line_ignores_lines_before_the_window():
+    counts: Counter[str] = Counter()
+    dashboard._count_log_line(
+        "2026-01-04 23:59:59,999 - INFO - ⛔ Confident tabular SELL vetoed new entry",
+        WINDOW_START,
+        counts,
+    )
+    assert not counts
+
+
+def test_parse_journal_rows_orders_and_drops_unparseable():
+    rows = [
+        {"timestamp": "2026-01-05T12:00:00+00:00", "action": "sell"},
+        {"timestamp": "not-a-time", "action": "sell"},
+        {"timestamp": "2026-01-05T09:00:00+00:00", "action": "buy"},
+    ]
+    parsed = dashboard._parse_journal_rows(rows)
+    assert [pair[0] for pair in parsed] == [
+        datetime(2026, 1, 5, 9, tzinfo=UTC),
+        datetime(2026, 1, 5, 12, tzinfo=UTC),
+    ]
+    assert [pair[1]["action"] for pair in parsed] == ["buy", "sell"]
+
+
+def test_build_daily_net_pnl_chart_fills_gaps_and_covers_fourteen_days():
+    now = datetime(2026, 1, 15, 12, tzinfo=UTC)
+    today = now.date()
+    parsed = [
+        (
+            datetime(2026, 1, 14, 10, tzinfo=UTC),
+            {
+                "action": "sell",
+                "net_pnl_base": "-0.5",
+                "execution_cost_mode": "net_costs",
+                "entry_cost_mode": "net_costs",
+            },
+        ),
+        (
+            datetime(2026, 1, 1, 10, tzinfo=UTC),
+            {"action": "sell", "net_pnl_base": "1", "execution_cost_mode": "gross"},
+        ),
+    ]
+    chart = dashboard._build_daily_net_pnl_chart(parsed, now, today)
+    assert [entry["date"] for entry in chart] == [
+        (today - timedelta(days=13 - offset)).isoformat() for offset in range(14)
+    ]
+    by_date = {entry["date"]: entry["net_pnl"] for entry in chart}
+    assert by_date["2026-01-14"] == -0.5
+    # A day without any sell row is reported as 0.0, not None.
+    assert by_date["2026-01-13"] == 0.0
+    # Rows older than the trailing window never reach the chart at all.
+    assert "2026-01-01" not in by_date
+
+
+def test_open_positions_skips_malformed_trade_entries():
+    state = {
+        "open_trades": {
+            "ETH": {"amount_coin": 1.0, "amount_base": 10.0, "buy_price": 10.0},
+            "XRP": "not-a-dict",
+            "ADA": {},
+        }
+    }
+    positions = dashboard._open_positions(state)
+    assert [position["coin"] for position in positions] == ["ETH", "ADA"]
+    assert positions[0]["amount_coin"] == 1.0
+    assert positions[0]["timestamp"] == ""
+    assert positions[1]["amount_base"] is None
+    assert dashboard._open_positions({"open_trades": "not-a-dict"}) == []
+
+
+def test_safe_holdings_drops_non_numeric_amounts():
+    state = {"holdings": {"BTC": "0.5", "DOGE": "abc", "USDT": None}}
+    assert dashboard._safe_holdings(state) == [{"coin": "BTC", "amount": 0.5}]
+    assert dashboard._safe_holdings({"holdings": "not-a-dict"}) == []
+
+
+def test_read_daily_report_is_optional_and_fails_soft(tmp_path, caplog):
+    missing = tmp_path / "absent.json"
+    assert dashboard._read_daily_report(missing) is None
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="public_paper_dashboard"):
+        assert dashboard._read_daily_report(broken) is None
+    assert "Unable to read optional daily report" in caplog.text
+
+    # A valid JSON file that is not an object is ignored without a warning.
+    caplog.clear()
+    array = tmp_path / "array.json"
+    array.write_text("[1, 2]", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="public_paper_dashboard"):
+        assert dashboard._read_daily_report(array) is None
+    assert not caplog.text
+
+    ok = tmp_path / "ok.json"
+    ok.write_text('{"primary": {}}', encoding="utf-8")
+    assert dashboard._read_daily_report(ok) == {"primary": {}}
+
+
+def test_recent_events_are_newest_first_and_hide_legacy_net_pnl():
+    parsed = [
+        (
+            datetime(2026, 1, 5, 9, tzinfo=UTC),
+            {
+                "coin": "BTC",
+                "action": "BUY",
+                "amount_base": "10",
+                "net_pnl_base": "1",
+                "execution_cost_mode": "gross_legacy",
+                "entry_cost_mode": "net_costs",
+            },
+        ),
+        (
+            datetime(2026, 1, 5, 12, tzinfo=UTC),
+            {
+                "coin": "ETH",
+                "action": "sell",
+                "amount_base": "5",
+                "net_pnl_base": "-0.5",
+                "execution_cost_mode": "net_costs",
+                "entry_cost_mode": "net_costs",
+            },
+        ),
+    ]
+    recent = dashboard._recent_events(parsed)
+    assert [event["coin"] for event in recent] == ["ETH", "BTC"]
+    assert recent[0]["net_pnl_base"] == -0.5
+    assert recent[1]["net_pnl_base"] is None
+    assert recent[1]["action"] == "buy"
+    assert len(dashboard._recent_events(parsed * 15)) == 20
+
+
+def test_portfolio_block_requires_a_usable_base_currency():
+    state = {
+        "base_currency": "   ",
+        "cash": "abc",
+        "initial_portfolio_value": 20,
+        "simulation_iteration": 8,
+    }
+    block = dashboard._portfolio_block(state, [], [])
+    assert block["base_currency"] == "—"
+    assert block["cash"] is None
+    assert block["initial_value"] == 20
+    assert block["iteration"] == 8
+    assert block["holdings"] == []
+    assert block["positions"] == []
+
+
+def test_activity_block_counts_buys_over_all_today_rows():
+    today_rows = [
+        {"action": "buy", "amount_base": "10", "fee_base": "0.1", "slippage_base": "0.02"},
+        {
+            "action": "sell",
+            "amount_base": "10",
+            "net_pnl_base": "-0.5",
+            "fee_base": "0.1",
+            "slippage_base": "0.02",
+            "execution_cost_mode": "net_costs",
+            "entry_cost_mode": "net_costs",
+        },
+    ]
+    sells = [row for row in today_rows if row["action"] == "sell"]
+    block = dashboard._activity_block(today_rows, sells, today_rows, sells, sells)
+    assert block["today_buys"] == 1
+    assert block["today_sell_events"] == 1
+    assert block["today_net_pnl"] == -0.5
+    assert block["today_fees"] == 0.2
+    assert block["today_slippage"] == 0.04
+    assert block["week_sell_events"] == 1
+    assert block["week_net_pnl"] == -0.5
+    assert block["all_sell_events"] == 1

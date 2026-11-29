@@ -17,6 +17,48 @@ a version heading is assigned when a release is prepared.
   last commit `9303ebb`, so the history stays reachable, and the branch ref was
   removed. `docs/CLUSTER_ARCHITECTURE.md` and `docs/ARCHITECTURE_AUDIT.md`
   record the supersession and the capability candidates worth a selective port.
+- Continued the cyclomatic-complexity ratchet on the read-only paper dashboard.
+  Both `C901` hotspots in `src/public_paper_dashboard.py` sat at complexity 14:
+  `_read_bot_log()` interleaved the iteration-marker fold, the timestamp window
+  filter and three marker counters inside one oversized `try`, and
+  `load_dashboard_data()` built the journal parse, the 14-day chart, the
+  positions, holdings, report, events, portfolio and activity sections in a
+  single body. `_read_bot_log()` is now an orchestrator at complexity 5 over
+  `_empty_log_counts()` (1), `_advance_bot_log_cycle()` (5) and
+  `_count_log_line()` (6); `load_dashboard_data()` is an orchestrator at
+  complexity 1 over eight stage helpers - `_parse_journal_rows()` (3),
+  `_build_daily_net_pnl_chart()` (2), `_open_positions()` (4),
+  `_safe_holdings()` (4), `_read_daily_report()` (4), `_recent_events()` (2),
+  `_portfolio_block()` (3) and `_activity_block()` (2). The module maximum is
+  now 6, so no replacement exception is needed: the two entries are deleted and
+  both `def` lines lose their `# noqa: C901`, taking the ratchet from 33 pinned
+  hotspots to 31. Signatures, docstrings and every log and error string are
+  unchanged, and the missing-file and error-handler branches now share one
+  `_empty_log_counts()` literal instead of duplicating it.
+  This split needed a second `LINE_CEILINGS` decision: the module grows from 695
+  to 767 lines because the eleven helpers add signature and docstring
+  boilerplate only, and the ceiling for `public_paper_dashboard.py` is raised to
+  767 with the reason recorded in `tests/test_architecture.py`. As before this
+  is deliberate - the cyclomatic bound is the tighter constraint, and the
+  alternative would have been to keep two ~130-line functions.
+  Equivalence was proven four ways rather than asserted. Each helper body is
+  byte-identical to the statement list it replaced (`ast.dump()`, windows found
+  dynamically and shown to tile the original bodies: the `_read_bot_log` loop
+  splits 2+6 of 8 statements, the dashboard body 19 of 38), each orchestrator
+  with its helper calls re-expanded is byte-identical to the original function
+  body and signature, and the string-literal and raise-site inventories match
+  after the one documented `_empty_log_counts()` de-duplication. The two modules
+  were then loaded side by side and driven over 1 154 cases - eleven log variants
+  (missing, empty, oversized/unreadable, unordered and unparseable iteration
+  markers, old rows, partial marker matches, undecodable bytes) crossed with
+  three window starts, plus the full 15 x 8 x 5 x 2 state/journal/report/log
+  grid - comparing the returned payload and the complete log record list: zero
+  mismatches. The 32 dashboard and transaction test cases that existed before
+  the split pass unchanged against both the original module copy and the split
+  module, and 21 new tests pin the moved blocks directly, including the actual
+  quirks: an unparseable line timestamp is skipped silently, a non-object daily
+  report is ignored without a warning, and `today_buys` counts every action in
+  today's rows.
 
 ## v1.0.35 - 2026-11-29
 
