@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -247,11 +247,11 @@ def _read_ai_spend_from_api(env_path: str) -> dict[str, Any]:
         payload = json.loads(resp.read().decode("utf-8", errors="replace"))
 
     info = payload.get("info", {}) if isinstance(payload, dict) else {}
-    result = {}
+    result: dict[str, Any] = {}
     if info.get("spend") is not None:
-        result["monthly_spend_usd"] = float(info.get("spend"))
+        result["monthly_spend_usd"] = float(cast(Any, info.get("spend")))
     if info.get("max_budget") is not None:
-        result["budget_cap_usd"] = float(info.get("max_budget"))
+        result["budget_cap_usd"] = float(cast(Any, info.get("max_budget")))
     if info.get("budget_reset_at") is not None:
         result["budget_reset_at"] = str(info.get("budget_reset_at") or "")
     return result

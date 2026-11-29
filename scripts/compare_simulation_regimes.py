@@ -4,6 +4,7 @@ import logging
 import math
 import os
 from collections import Counter
+from typing import Any, cast
 
 from src.trading_bot import BotConfig, CryptoTradingBot
 from src.trading_bot import logger as bot_logger
@@ -104,7 +105,7 @@ def _summarize_regime(regime: str, seed: int, top_n: int, coins: list[str]) -> d
         and downtrend_filter_results.get(coin, (False, "not_evaluated"))[0]
         and uptrend_filter_results.get(coin, (False, "not_evaluated"))[0]
         and _has_valid_number(data.get("rsi"))
-        and float(data.get("rsi")) <= bot.config.fallback_max_rsi
+        and float(cast(Any, data.get("rsi"))) <= bot.config.fallback_max_rsi
     ]
 
     force_fill_allowed = (

@@ -171,6 +171,45 @@ a version heading is assigned when a release is prepared.
   and exporter rows. No live host was touched: the running data-collecting
   container keeps its single-slot marker until it is updated.
 
+### Tests
+
+- The CI quality gates are now ratchets instead of conventions. The `tests` job
+  runs `pytest` with `--cov-fail-under=75`, so a coverage regression fails the
+  build instead of only lowering a number in the log; the value matches
+  `[tool.coverage.report] fail_under` in `pyproject.toml`, which keeps a local
+  `--cov` run and CI in agreement. The measured total on `main` is 76.0%
+  (13688 statements plus 4304 branch outcomes, identical on the py3.12 and
+  py3.13 matrix jobs), so the floor sits one point below the observed value to
+  absorb rounding noise rather than a real drop.
+- `scripts/` joined the blocking mypy target set: `[tool.mypy] files` is now
+  `["src", "scripts"]`. The operational entry points in `scripts/` ship in both
+  release archives and run on the Pi, so a typing regression there is a
+  production regression, and the job already failed the build rather than only
+  reporting. `explicit_package_bases = true` is required because `scripts` is a
+  namespace package without `__init__.py` while
+  `scripts/run_hailo_experiment.py` imports `scripts.prepare_hailo_calibration`;
+  without it mypy aborts with "Source file found twice under different module
+  names" before checking anything. Bare `mypy` now reports
+  `Success: no issues found in 101 source files` (was 80).
+- Six `scripts/` modules needed typing fixes to join that set, all of them
+  no-ops at runtime: `float(cast(Any, ...))` around values read out of untyped
+  JSON/dict payloads in `public_paper_daily_report.py`,
+  `recommend_tuning_change.py`, `daily_dryrun_review.py`,
+  `compare_simulation_regimes.py` and `run_hailo_experiment.py` (the last one
+  for `onnxruntime`'s `ReferenceEvaluator.run`, which may return a dict or a
+  list), explicit `is None` chains replacing `None in (...)` in
+  `recommend_tuning_change.py` and `public_paper_daily_report.py` - the tuple
+  form never narrowed anything, so the previous code could pass `None` into
+  arithmetic - and `overrides: dict[str, Any]` in `reconcile_fills.py`.
+- `tests/test_ci_quality_gates.py` pins both gates with the standard library
+  only, following the `tests/test_complexity.py` precedent, because the CI test
+  job installs neither ruff, mypy, PyYAML nor coverage.py. It asserts the CI
+  test step still measures `src` and `scripts` with branch coverage and a floor,
+  that the floor equals `fail_under` and is not below the ratcheted minimum, that
+  `[tool.mypy] files` still contains `src` and `scripts` with
+  `explicit_package_bases` enabled, and that the mypy job keeps invoking `mypy`
+  without file arguments so the checked set cannot be narrowed back to `src`.
+
 ## v1.0.34 - 2026-11-28
 
 ### Added

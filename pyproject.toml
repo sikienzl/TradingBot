@@ -100,12 +100,20 @@ extend-select = ["C901"]
 max-complexity = 10
 
 # ---------------------------------------------------------------------------
-# Type checking – informational only (the CI job does not gate the build).
+# Type checking – blocking in CI (the "Type check (mypy)" job fails the build).
 # Third-party stubs are incomplete, so missing imports are ignored.
+#
+# `scripts` is part of the checked set: the operational entry points ship in the
+# release archives and run on the Pi, so a typing regression there is a
+# production regression. `explicit_package_bases` is required because `scripts`
+# is a namespace package without __init__.py and `scripts/run_hailo_experiment.py`
+# imports `scripts.prepare_hailo_calibration`; without it mypy reports the same
+# module twice and aborts before checking anything.
 # ---------------------------------------------------------------------------
 [tool.mypy]
 python_version = "3.12"
-files = ["src"]
+files = ["src", "scripts"]
+explicit_package_bases = true
 ignore_missing_imports = true
 follow_imports = "silent"
 no_implicit_optional = true
@@ -117,6 +125,15 @@ ignore_errors = true
 
 [tool.coverage.run]
 relative_files = true
+
+# Coverage floor for the `--cov=src --cov=scripts --cov-branch` run in CI.
+# Measured total on main is 76.0% (13688 statements + 4304 branches), so the
+# floor sits one point below the observed value: it catches a real coverage
+# regression without failing on rounding noise between the py3.12 and py3.13
+# matrix jobs. Raise it when coverage grows; never lower it to absorb a
+# regression. tests/test_ci_quality_gates.py pins this value against ci.yml.
+[tool.coverage.report]
+fail_under = 75
 
 [project.urls]
 Repository = "https://github.com/sikienzl/TradingBot"

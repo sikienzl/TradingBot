@@ -106,8 +106,10 @@ jobs:
   typecheck:
     name: Type check (mypy)
     runs-on: ubuntu-latest
-    # Blocking since the base reached 0 errors across every src module: a typing
-    # regression fails the run instead of only showing up in the summary.
+    # Blocking since the base reached 0 errors across every src and scripts
+    # module: a typing regression fails the run instead of only showing up in
+    # the summary. The checked set comes from [tool.mypy] files in
+    # pyproject.toml, so `mypy` is intentionally called without arguments.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -207,7 +209,8 @@ jobs:
           set +e
           pytest tests/ -v --junitxml=pytest-report.xml \
             --cov=src --cov=scripts --cov-branch \
-            --cov-report=term-missing --cov-report=xml | tee pytest-output.txt
+            --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=75 | tee pytest-output.txt
           echo "pytest_exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Upload test artifacts
