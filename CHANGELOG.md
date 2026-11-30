@@ -7,6 +7,56 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the single-Pi research-signal
+  fetcher. `scripts/fetch_research_signal.py::main()` was the last cc-13 hotspot
+  in `scripts/`: one body built the eight-option argument parser, resolved the
+  provider and feed lists, ran the provider loop with its three error classes,
+  reported the failures, blended the signals, appended the news-item store,
+  wrote the canonical JSON and formatted the console summary. `main()` is now an
+  orchestrator at complexity 4 over `_build_arg_parser()` (1),
+  `_resolve_providers()` (2), `_resolve_news_feeds()` (2),
+  `_collect_provider_signals()` (6), `_print_provider_failures()` (2),
+  `_write_signal_file()` (1), `_store_summary()` (2) and
+  `_print_signal_summary()` (1). The module maximum stays at 9
+  (`_fetch_news_signal()` and `_combine_provider_signals()`, both untouched and
+  already under the limit), so no replacement exception is needed: the entry is
+  deleted and the `def` line loses its `# noqa: C901`, taking the ratchet from
+  28 pinned hotspots to 27. The option list, every default and every
+  `RESEARCH_*` environment fallback, the fatal "No providers configured" exit,
+  the `unknown_provider` / `network_error:` / `parse_error:` taxonomy, the
+  fail-closed "All configured providers failed" exit 1, the
+  `max(0.0, weight)` clamp, the `max(1, ...)` news bounds, the store append and
+  the trailing-newline JSON write are unchanged. The module grows from 629 to
+  693 lines because the eight helpers add signature and docstring boilerplate
+  only; no `LINE_CEILINGS` entry is needed because `tests/test_architecture.py`
+  scans `src/` only. `mypy` does cover `scripts/`, so the new helpers are
+  type-checked along with the other 112 files.
+  Equivalence was proven rather than asserted. Inlining each helper body back at
+  its call site in the new `main()` (with the declared parameter substitutions
+  `args.providers` -> `raw`, `args.news_feeds` -> `raw` and the tuple unpack of
+  the returned `(signals, errors)` pair) reproduces the old body exactly: the
+  30 statements match as a multiset, the order is identical except the declared
+  move of the `active = ",".join(...)` line from before the store summary to
+  inside `_print_signal_summary()`, the 37 module-level statements before
+  `main()` are an unchanged prefix, the 75 behavioural string literals match,
+  and no `# noqa: C901` marker survives (RUF100 would fail the lint gate). The
+  two modules were then loaded side by side and driven over 189 `main()`
+  invocations with the network faked - eight provider lists (including empty,
+  unknown, mixed and case/whitespace variants), six FNG and three news outcomes
+  (success, `URLError`, `ValueError`, `KeyError`, `JSONDecodeError`,
+  `ElementTree.ParseError`, uncaught `RuntimeError`, empty item list), six
+  `--news-store` values, six weight pairs and four feed-list variants - comparing
+  the exit status, stdout, stderr, the written signal JSON and the appended
+  news-item store: zero mismatches. The harness normalises the two temp
+  directories and the store's wall-clock `stored_at` field, which legitimately
+  differ between runs. All 17 research-signal tests that existed before the
+  split pass unchanged against both the original module copy and the split
+  module, and 17 new tests pin the moved blocks directly, including the real
+  quirks: an unexpected provider exception escapes instead of being recorded,
+  `_resolve_news_feeds()` splits on commas only (so `"a /b"` stays one feed),
+  the store summary falls back to `records=unknown, appended=unknown`, and an
+  unnamed provider is printed as `?` in the console line.
+
 - Continued the cyclomatic-complexity ratchet on the single-Pi tuning-cycle
   orchestrator. Both remaining `C901` hotspots in `scripts/run_tuning_cycle.py`
   were pinned: `_build_safety_guard_result()` at complexity 13 interleaved the GO
