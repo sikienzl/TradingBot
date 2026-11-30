@@ -195,7 +195,10 @@ jobs:
           # PostgreSQL safety stores in src/ and their tests import it at module
           # level, so the test job needs it to keep those tests and their coverage
           # instead of skipping the files.
-          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx "psycopg[binary]==3.2.9"
+          # websockets is pinned the same way: it is only imported by
+          # src/kraken_websocket_v2.py and its tests, and is deliberately absent
+          # from requirements-pi.txt.
+          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx "psycopg[binary]==3.2.9" "websockets==16.0"
 
       - name: Verify module imports
         env:

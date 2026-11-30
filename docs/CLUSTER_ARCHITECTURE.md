@@ -261,14 +261,14 @@ released profiles never sees it and version resolution stays at the `v*` tags.
 The slash also keeps the name out of the version namespace on purpose.
 
 Useful capability candidates that exist only in that snapshot, for a future
-selective port rather than a merge: the Kraken WebSocket v2 client
-(`src/kraken_websocket_v2.py`) and `src/hybrid/market_data_relay.py`. The
+selective port rather than a merge: `src/hybrid/market_data_relay.py`. The
+Kraken WebSocket v2 client (`src/kraken_websocket_v2.py`) and the
 trading-safety stores (`src/trading_safety/store.py`, `dry_run_store.py`) have
 been ported, see below. The snapshot also carries ~9 MB of
 `model/hailo_prefilter/` artifacts and lint-output scratch files that must not
 be ported.
 
-Four candidates have since been ported. The bloom filter now lives in the
+Five candidates have since been ported. The bloom filter now lives in the
 released tree as `src/bloom_filter.py`, flattened into the guarded `src/` layout
 and assigned layer 0 in `tests/test_architecture.py` because it imports nothing
 from `src`. The German FIFO tax calculator was flattened the same way, from the
@@ -286,16 +286,26 @@ flattened out of the snapshot's `src/trading_safety/` package into
 `src/trading_safety_store.py` and `src/dry_run_safety_store.py`, byte-identical,
 with the package's re-export `__init__.py` dropped and both assigned layer 1 next
 to the other persistence services; their guide is `docs/trading_safety_store.md`.
-All four ports are capability only: nothing calls `src/bloom_filter.py`,
-`src/german_tax_calculator.py` or either store, and neither release profile stages
-`scripts/rules_comparison.py` (the Pi archive and the cluster image each copy an
-explicit `scripts/` list), so no released runtime behaviour changes. The stores do
-travel with both profiles because each stages every `src/*.py`, but psycopg is not
-a Raspberry Pi dependency (`requirements-pi.txt` omits it), so importing them on a
-Pi is a `ModuleNotFoundError` and they stay unused there; the CI test job installs
-`psycopg[binary]` only so their tests run. In particular the snapshot's comparison
-container on cluster Node 1 is not restored, and the Hailo→Strategist duplicate
-suppression the bloom filter served there is not restored either.
+The Kraken WebSocket v2 tick recorder was ported at its original path as
+`src/kraken_websocket_v2.py` with its archived test module, assigned layer 1, and
+its guide is `docs/tick_recording.md`. It is the first port that needs a new
+dependency: `websockets==16.0` is pinned in `requirements.txt` and installed by
+the CI test job, and is deliberately absent from `requirements-pi.txt`. Its
+snapshot `_handle_message` reached cyclomatic complexity 18 against the repo limit
+of 10, so its dispatch is split into six helpers; the validation order, the
+discarded-entry rules, the exception types and the emitted ticks are unchanged.
+All five ports are capability only: nothing calls `src/bloom_filter.py`,
+`src/german_tax_calculator.py`, either store or `src/kraken_websocket_v2.py`, and
+neither release profile stages `scripts/rules_comparison.py` (the Pi archive and
+the cluster image each copy an explicit `scripts/` list), so no released runtime
+behaviour changes. The stores and the tick recorder do travel with both profiles
+because each stages every `src/*.py`, but psycopg and websockets are not
+Raspberry Pi dependencies (`requirements-pi.txt` omits both), so importing them on
+a Pi is a `ModuleNotFoundError` and they stay unused there; the CI test job
+installs `psycopg[binary]` and `websockets` only so their tests run. In particular
+the snapshot's comparison container on cluster Node 1 is not restored, and the
+Hailo→Strategist duplicate suppression the bloom filter served there is not
+restored either.
 
 ## Related runbooks
 
