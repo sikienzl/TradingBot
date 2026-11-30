@@ -515,7 +515,7 @@ release trigger. The tag push did execute the archived commit's own `ci.yml`
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
 either profile. Porting any capability from it is a separate, tested change. As
-of this writing three such ports exist. `src/bloom_filter.py` is the snapshot's
+of this writing four such ports exist. `src/bloom_filter.py` is the snapshot's
 `src/utils/bloom_filter.py` flattened into the guarded layout and layered 0 in
 `tests/test_architecture.py`, with its archived tests. `src/german_tax_calculator.py`
 is the snapshot's `src/utils/german_tax_calculator.py` flattened the same way and
@@ -531,14 +531,23 @@ documented in the module. `scripts/rules_comparison.py`
 and `docs/rules_comparison.md` were ported at their original path with their
 archived tests; the script subclasses `CryptoTradingBot`, so keeping it out of
 `src/` also keeps it away from the layering guard, which would otherwise have to
-place a bot subclass beside layer 2. None of the three is staged by either profile:
-the Pi archive and the cluster image each copy an explicit `scripts/` list that
-does not include the comparison script, and nothing calls the bloom filter or the
-tax calculator. The one archived test
+place a bot subclass beside layer 2. `src/trading_safety_store.py` and
+`src/dry_run_safety_store.py` are the snapshot's `src/trading_safety/store.py` and
+`dry_run_store.py`, byte-identical and flattened out of that package with its
+re-export `__init__.py` dropped, layered 1 beside the other persistence services,
+with the guide `docs/trading_safety_store.md`. None of the four is reachable from
+either profile's runtime: the Pi archive and the cluster image each copy an
+explicit `scripts/` list that does not include the comparison script, and nothing
+calls the bloom filter, the tax calculator or either store. The stores do sit in
+the `src/` tree both profiles stage, but psycopg is absent from
+`requirements-pi.txt`, so on a Pi they are unreachable imports rather than running
+services; the CI test job installs `psycopg[binary]` solely so their tests execute
+and their coverage counts. The archived test
 that needed a change is the comparison fixture, which now supplies
 `config.simulation_regime` because the released `classify_entry_market_mode()`
-reads it and the snapshot's classifier did not; the two tax test modules needed
-only their import path updated. No deployed profile's behaviour
+reads it and the snapshot's classifier did not; the two tax test modules and the
+trading-safety test module needed only their import path updated, and the dry-run
+store, which shipped with no tests at all, now has 24 test functions of its own. No deployed profile's behaviour
 or observed deployment state changes because of any port; the snapshot's
 comparison container on cluster Node 1 is recorded in the guide as historical
 and was not inspected.
