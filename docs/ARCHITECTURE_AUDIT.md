@@ -515,7 +515,7 @@ release trigger. The tag push did execute the archived commit's own `ci.yml`
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
 either profile. Porting any capability from it is a separate, tested change. As
-of this writing five such ports exist. `src/bloom_filter.py` is the snapshot's
+of this writing six such ports exist. `src/bloom_filter.py` is the snapshot's
 `src/utils/bloom_filter.py` flattened into the guarded layout and layered 0 in
 `tests/test_architecture.py`, with its archived tests. `src/german_tax_calculator.py`
 is the snapshot's `src/utils/german_tax_calculator.py` flattened the same way and
@@ -545,11 +545,36 @@ connection annotation moves from the deprecated
 `websockets.client.WebSocketClientProtocol` to
 `websockets.asyncio.client.ClientConnection`; the validation order, the
 discarded-entry rules, the exception types and the emitted ticks are unchanged. It
-imports `websockets`, which `requirements.txt` now pins at 16.0. None of the five is
+imports `websockets`, which `requirements.txt` now pins at 16.0. The sixth port is
+the snapshot's whole `src/hybrid/` package, flattened into
+`src/hybrid_decision_gate.py`, `src/hybrid_transport.py`,
+`src/hybrid_grpc_bridge.py`, `src/hybrid_monitoring.py` and
+`src/hybrid_market_data_relay.py` and layered 0, 1, 1, 0 and 2, again with the
+package's re-export `__init__.py` dropped. Those bodies are verbatim except for
+four deviations forced by the released gates: PEP 695 generics, `logger.exception`
+with lazy arguments in place of `exc_info=True`, one `# noqa: BLE001`, and an
+`ImportError` fallback that also binds `start_http_server = None` - the snapshot
+left that name unbound, which stayed hidden only because the metrics flag is false
+without the package. Its two optional dependencies, `grpcio` and
+`prometheus_client`, are in no requirements file here or in the snapshot and are
+not installed by CI either, so the tests assert the degraded paths: the relay
+records `flush_skipped` with no transport and the RPC constructors fail fast, and
+every metric is a `NullMetric`. The snapshot's edge tier
+(`src/hailo/edge_filter_service.py`, `inference.py`, `preprocessing.py`,
+`alert_exporter.py`) is deliberately not ported - the released tree keeps Hailo
+inference behind `src/inference_backend.py` - so the README's
+`HAILO8_ALERT_FALLBACK_MODE` legacy-JSONL switch has no implementation in the
+released tree, and the package's two infrastructure test modules are dropped
+because `scripts/rollout_hybrid_cluster.sh`,
+`scripts/install_monitoring_host.sh` and `k8s/overlays/market-data-relay/` do not
+exist on `main`. The guide is `docs/hybrid_cluster.md`, and the decision gate is
+not wired into the decision pyramid: it cannot approve or veto a trade, and the
+risk guardrails and kill switch stay independent of it. None of the six is
 reachable from either profile's runtime: the Pi archive and the cluster image each
 copy an explicit `scripts/` list that does not include the comparison script, and
-nothing calls the bloom filter, the tax calculator, either store or the tick
-recorder. The stores and the tick recorder do sit in the `src/` tree both profiles
+nothing calls the bloom filter, the tax calculator, either store, the tick
+recorder or any hybrid module. The stores, the tick recorder and the hybrid modules
+do sit in the `src/` tree both profiles
 stage, but psycopg and websockets are absent from `requirements-pi.txt`, so on a Pi
 they are unreachable imports rather than running services; the CI test job installs
 `psycopg[binary]` and `websockets` solely so their tests execute and their coverage

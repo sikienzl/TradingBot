@@ -261,14 +261,15 @@ released profiles never sees it and version resolution stays at the `v*` tags.
 The slash also keeps the name out of the version namespace on purpose.
 
 Useful capability candidates that exist only in that snapshot, for a future
-selective port rather than a merge: `src/hybrid/market_data_relay.py`. The
+selective port rather than a merge: `src/hybrid/market_data_relay.py` (now
+ported, see below). The
 Kraken WebSocket v2 client (`src/kraken_websocket_v2.py`) and the
 trading-safety stores (`src/trading_safety/store.py`, `dry_run_store.py`) have
 been ported, see below. The snapshot also carries ~9 MB of
 `model/hailo_prefilter/` artifacts and lint-output scratch files that must not
 be ported.
 
-Five candidates have since been ported. The bloom filter now lives in the
+Six candidates have since been ported. The bloom filter now lives in the
 released tree as `src/bloom_filter.py`, flattened into the guarded `src/` layout
 and assigned layer 0 in `tests/test_architecture.py` because it imports nothing
 from `src`. The German FIFO tax calculator was flattened the same way, from the
@@ -294,15 +295,41 @@ the CI test job, and is deliberately absent from `requirements-pi.txt`. Its
 snapshot `_handle_message` reached cyclomatic complexity 18 against the repo limit
 of 10, so its dispatch is split into six helpers; the validation order, the
 discarded-entry rules, the exception types and the emitted ticks are unchanged.
-All five ports are capability only: nothing calls `src/bloom_filter.py`,
-`src/german_tax_calculator.py`, either store or `src/kraken_websocket_v2.py`, and
+The last candidate is the whole `src/hybrid/` package, flattened into
+`src/hybrid_decision_gate.py`, `src/hybrid_transport.py`,
+`src/hybrid_grpc_bridge.py`, `src/hybrid_monitoring.py` and
+`src/hybrid_market_data_relay.py` (layers 0, 1, 1, 0 and 2) with its `__init__.py`
+re-export shim dropped. The bodies are verbatim apart from four gate-forced
+deviations: PEP 695 generics, `logger.exception` with lazy arguments instead of
+`exc_info=True`, one `# noqa: BLE001`, and a completed `ImportError` fallback list
+that also binds `start_http_server = None`. Its guide is
+`docs/hybrid_cluster.md`. `grpcio` and `prometheus_client` stay optional and are
+in no requirements file, here or in the snapshot, so the relay records
+`flush_skipped` without a transport and every metric degrades to `NullMetric`.
+The snapshot's edge tier (`src/hailo/edge_filter_service.py`, `inference.py`,
+`preprocessing.py`, `alert_exporter.py`) is not ported - the released tree keeps
+Hailo inference behind `src/inference_backend.py` - and the package's two
+infrastructure test modules are dropped because
+`scripts/rollout_hybrid_cluster.sh`, `scripts/install_monitoring_host.sh` and
+`k8s/overlays/market-data-relay/` do not exist on `main`.
+All six ports are capability only: nothing calls `src/bloom_filter.py`,
+`src/german_tax_calculator.py`, either store, `src/kraken_websocket_v2.py` or any
+hybrid module, and
 neither release profile stages `scripts/rules_comparison.py` (the Pi archive and
 the cluster image each copy an explicit `scripts/` list), so no released runtime
-behaviour changes. The stores and the tick recorder do travel with both profiles
+behaviour changes. The stores, the tick recorder and the five hybrid modules do
+travel with both profiles
 because each stages every `src/*.py`, but psycopg and websockets are not
 Raspberry Pi dependencies (`requirements-pi.txt` omits both), so importing them on
-a Pi is a `ModuleNotFoundError` and they stay unused there; the CI test job
-installs `psycopg[binary]` and `websockets` only so their tests run. In particular
+a Pi is a `ModuleNotFoundError` and they stay unused there; the relay is one more
+such case, because it imports the tick recorder and therefore `websockets`. The
+two remaining hybrid dependencies are guarded in code rather than in a
+requirements file: `src/hybrid_grpc_bridge.py` sets `grpc = None` when `grpcio` is
+missing and its constructors then raise, and `src/hybrid_monitoring.py` swaps every
+metric for `NullMetric`. The CI test job
+installs `psycopg[binary]` and `websockets` only so their tests run; it installs
+neither `grpcio` nor `prometheus_client`, so the hybrid tests exercise exactly the
+degraded paths a Pi would see. In particular
 the snapshot's comparison container on cluster Node 1 is not restored, and the
 Hailo→Strategist duplicate suppression the bloom filter served there is not
 restored either.
