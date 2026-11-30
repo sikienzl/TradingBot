@@ -1,0 +1,170 @@
+v1.0.36 - The archived Hailo-8/K3s snapshot fully evaluated, inert capability ports
+
+Date: 2026-11-30
+
+Summary
+
+This release is eight pull requests (#68 to #75) plus two complexity refactors,
+and it closes the archive work that v1.0.35 opened by replacing the stale
+`feature/hailo8-k3s-hybrid` branch with the annotated tag
+`archive/hailo8-k3s-hybrid-2026-11-08`. Every capability candidate in that
+snapshot has now been evaluated, and the six that fit the released layout were
+ported: the bloom filter, the rules-comparison tool, the German FIFO tax
+calculator, both PostgreSQL safety stores, the Kraken WebSocket v2 tick recorder
+and the whole `src/hybrid/` cluster data path. All of them are capability only -
+nothing in either release profile imports them, no service or timer starts them,
+and the release-prep and cluster staging lists are unchanged - and that claim is
+no longer prose: a new guard test pins it. The parts of the snapshot that were
+deliberately not ported are now listed in both architecture documents together
+with the reason, so the archive is closed rather than an open backlog. The
+coverage floor moved from 75 to 76 and two long-standing cyclomatic-complexity
+hotspots were split. No signal, entry rule, risk rule, threshold, order path,
+service, timer, port or state path changed, and the decision pyramid keeps its
+ordering.
+
+Changes
+
+Archive ports, capability only
+- `src/bloom_filter.py` (PR #69, layer 0, 116 lines): the snapshot's
+  `src/utils/bloom_filter.py` flattened into the guarded flat layout, with its
+  archived tests. Byte-identical apart from the docstring provenance and the
+  test import path.
+- `scripts/rules_comparison.py` and `docs/rules_comparison.md` (PR #70): ported
+  at their original path with their archived tests. The script subclasses
+  `CryptoTradingBot`, so keeping it out of `src/` also keeps it away from the
+  layering guard, which would otherwise have to place a layer-2 subclass beside
+  the orchestrator. Neither profile stages it: both copy an explicit `scripts/`
+  list.
+- `src/german_tax_calculator.py` (PR #71, layer 0) with both archived test
+  modules. The snapshot's 16-line re-export shim `src/tax_calculator.py` is
+  dropped because the released tree has no `src/utils/` package. The FIFO cost
+  basis, gain/loss arithmetic and report text are unchanged; the typing was
+  modernised to pass the released ruff and mypy configuration, and
+  `get_tax_report()` still ignores its `year` argument exactly as the snapshot
+  did.
+- `src/trading_safety_store.py` and `src/dry_run_safety_store.py` (PR #72,
+  layer 1): the snapshot's `src/trading_safety/store.py` and `dry_run_store.py`,
+  byte-identical (md5-verified) and flattened out of that package with its
+  re-export `__init__.py` dropped. The snapshot shipped 22 tests for the trading
+  store and none for the dry-run store; the dry-run store now has 24 test
+  functions of its own covering advisory-lock ownership, compare-and-swap
+  versions, parameter binding, rollback/close event order and error mapping.
+  Guide: `docs/trading_safety_store.md`.
+- `src/kraken_websocket_v2.py` (PR #73, layer 1, 761 lines) with its archived
+  test module. The first port that needed a dependency the released tree did not
+  have: `websockets==16.0` is pinned in `requirements.txt` and installed by the
+  CI test job, and `requirements-pi.txt` is deliberately unchanged. Not
+  byte-identical: the snapshot's single `_handle_message` reached cyclomatic
+  complexity 18 against the repo limit of 10, so its dispatch is split into six
+  helpers, and the connection annotation moves from the deprecated
+  `websockets.client.WebSocketClientProtocol` to
+  `websockets.asyncio.client.ClientConnection`. Validation order,
+  discarded-entry rules, exception types and emitted ticks are unchanged.
+  Guide: `docs/tick_recording.md`.
+- `src/hybrid_decision_gate.py`, `src/hybrid_transport.py`,
+  `src/hybrid_grpc_bridge.py`, `src/hybrid_monitoring.py` and
+  `src/hybrid_market_data_relay.py` (PR #74, layers 0, 1, 1, 0 and 2): the whole
+  snapshot `src/hybrid/` package flattened, again with the re-export
+  `__init__.py` dropped. Bodies verbatim apart from four gate-forced deviations:
+  PEP 695 generics, `logger.exception` with lazy arguments in place of
+  `exc_info=True`, one `# noqa: BLE001`, and an `ImportError` fallback that also
+  binds `start_http_server = None`, which the snapshot left unbound. Guide:
+  `docs/hybrid_cluster.md`.
+
+Inertness guard (PR #75)
+- `tests/test_capability_modules_inert.py` (16 tests) pins the capability-only
+  claim for all ten ported modules: no other `src/` module imports one or even
+  names one in a string constant (the shape a dynamic `importlib` reference
+  takes), the capability modules import only each other along the six documented
+  hybrid edges, no `deploy/*.service` or `deploy/*.timer` `ExecStart` launches
+  one, no file under `scripts/`, `ansible/` or `cluster-starter/` references one,
+  `grpcio` and `prometheus_client` stay out of every `requirements*.txt`, and
+  each module still imports with the installed dependency set alone without
+  pulling in a cluster-only package.
+- Every branch was verified by mutation: an import in `src/portfolio.py`, a
+  module-name constant in `src/trading_bot.py`, an `ExecStart` line in
+  `deploy/scorecard.service`, an undocumented edge in `src/hybrid_transport.py`,
+  a reference in `scripts/reconcile_fills.py` and a `grpcio` line in
+  `requirements-pi.txt` each fail exactly one test and no other.
+
+Archive closed, deliberately unported parts recorded (PR #75)
+- `docs/ARCHITECTURE_AUDIT.md` gained an "Archive evaluation closed" section and
+  `docs/CLUSTER_ARCHITECTURE.md` replaced its stale "future capability
+  candidates" paragraph. Both list what is excluded on purpose rather than
+  deferred: the `src/hailo/` edge tier (`edge_filter_service.py`, `inference.py`,
+  `preprocessing.py`, `alert_exporter.py`) because the released tree keeps Hailo
+  inference behind `src/inference_backend.py` and the documented
+  `hailo` -> CPU CatBoost/ONNX -> `rules_only` fallback order;
+  `HAILO8_ALERT_FALLBACK_MODE`, which has no implementation on `main` and is not
+  a supported option; the hybrid package's two infrastructure test modules, which
+  drive `scripts/rollout_hybrid_cluster.sh`,
+  `scripts/install_monitoring_host.sh` and `k8s/overlays/market-data-relay/`,
+  none of which exist here; the K3s/Kustomize manifests and nested package layout
+  with the three re-export shims only that layout needs; the ~9 MB of
+  `model/hailo_prefilter/` binaries and lint scratch files, because released
+  model artifacts follow the paired, versioned `.cbm`/`.onnx` plus `.hef`
+  contract; and the Node 1 comparison container with the bloom-filter duplicate
+  suppression it served.
+- Intended and still open, unchanged from v1.0.35: automating candidate training,
+  DFC compilation, target-Hailo validation and explicit promotion on the planned
+  x86 worker. None of the ported capability modules is scheduled for wiring.
+
+Quality gates
+- Coverage floor raised from 75 to 76 (PR #68), in `pyproject.toml` and in the CI
+  job, with `tests/test_ci_quality_gates.py` keeping the two in sync.
+- Two complexity hotspots split: `check_content` in the cluster-starter release
+  builder, and the two cc-14 functions in `src/public_paper_dashboard.py`
+  (`load_dashboard_data` into eight stage helpers, `_read_bot_log` into three).
+  Both splits add signature and docstring boilerplate only, no behaviour change;
+  the complexity ratchet stays at 30 entries and the `LINE_CEILINGS` entries for
+  the touched files were lowered, not raised.
+
+Dependency and packaging effect
+
+`requirements.txt` gains `websockets==16.0` and the CI test job installs
+`psycopg[binary]==3.2.9` (the version `requirements.txt` already pins) so the
+ported stores' tests execute. `requirements-pi.txt` is deliberately unchanged:
+the Pi profile still ships neither psycopg nor websockets, and `grpcio` and
+`prometheus_client` are in no requirements file here or in the snapshot. The ten
+ported modules are staged like every other `src/*.py` - the Pi archive copies all
+of `src/` and `docker/hailo-shadow.Dockerfile` does `COPY src /app/src` - but are
+inert on both profiles, and importing them on a Pi that followed
+`requirements-pi.txt` raises `ModuleNotFoundError`.
+
+Verification
+
+Both release profiles were re-verified from the repository only; no live host was
+contacted and the running data-collecting container was not rebuilt or restarted.
+`pytest tests/` runs 2538 passed, 3 skipped at 78.39 % coverage against the 76
+floor locally. On CI both matrix jobs report 2512 passed, 5 skipped and 77.03 %
+coverage on Python 3.12 and 3.13 - unchanged from v1.0.35, because the new guard
+reads the tree instead of adding covered statements. The CI-environment simulation
+(which blocks `talib`, `torch`, `transformers` and `onnx`) keeps the rules-only and
+no-model paths green, ruff and the blocking mypy check over `src/` and `scripts/`
+pass (112 source files), the deployment config check passes, both `unittest`
+suites pass, and the alert-rule count stays at 39.
+
+Migration and rollback
+
+No migration. No operator action, no configuration change and no restart is
+required: the ports add no service, timer, port, state path or environment
+variable, and the two refactors are behaviour-preserving. To back the capability
+ports out, revert the port commits; nothing else in either profile depends on
+them, which is exactly what the new guard test enforces.
+
+Still open, deliberately not in this release
+
+- Wiring any of the ten ported capability modules into a running process. None is
+  scheduled, and the guard test rejects it until a change removes the relevant
+  entry on purpose.
+- Automating candidate training, DFC compilation, target-Hailo validation and
+  explicit promotion of an immutable artifact pair on the planned x86 worker. This
+  is the only model-lifecycle work in the queue.
+- A cluster-wide shared kill switch and distributed risk-state store, one
+  execution owner per account across nodes, deriving a trusted position snapshot
+  from Kraken fills, running the weekly scorecard on the cluster profile itself,
+  staging validation of the paid news provider, and validating fill reconciliation
+  against the live exchange.
+- Tagging and building this release. `release_notes/v1.0.36.txt` exists so
+  `release.yml` and `scripts/create_pi_release.sh` can pick it up, but no tag was
+  created and no release workflow was run.
