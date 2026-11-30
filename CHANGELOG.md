@@ -7,6 +7,56 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Ported the whole `src/hybrid/` package from the archived Hailo-8/K3s snapshot,
+  the sixth and last capability candidate there: `decision_gate.py`,
+  `transport.py`, `grpc_bridge.py`, `monitoring.py` and `market_data_relay.py`
+  are now the flattened modules `src/hybrid_decision_gate.py`,
+  `src/hybrid_transport.py`, `src/hybrid_grpc_bridge.py`,
+  `src/hybrid_monitoring.py` and `src/hybrid_market_data_relay.py`, layered 0, 1,
+  1, 0 and 2 in `tests/test_architecture.py`. As for the tax calculator and the
+  two safety stores, the package's re-export `__init__.py` is dropped rather than
+  kept as a second import path. The bodies are otherwise verbatim: the threshold
+  rule, the payload fields, the RPC service names, the metric names, the latency
+  buckets, the event names, the log lines and the environment defaults are
+  unchanged. Four deviations, all forced by the released gates and recorded in the
+  module docstrings: `deserialize_message` uses PEP 695 syntax instead of a
+  `TypeVar` (UP047), the metrics-server failure branch logs with
+  `logger.exception` and lazy `%s` arguments instead of
+  `logger.error(..., exc_info=True)` (G201, then TRY401 once the interpolated
+  exception object was redundant), the relay's catch-all keeps its
+  `# noqa: BLE001`, and the `ImportError` branch of the monitoring import now also
+  binds `start_http_server = None` - the snapshot omitted that name, which stayed
+  hidden only because `enabled` is false without the package. `grpcio` and
+  `prometheus_client` stay optional and are added to **no** requirements file,
+  exactly as in the snapshot and for the same reason `psycopg` is absent from
+  `requirements-pi.txt`: the code already fails closed without them (`grpc` is
+  `None`, so the relay records `flush_skipped` and the RPC constructors raise an
+  explicit message; every metric degrades to `NullMetric`). No function exceeds
+  complexity 10, so the `test_complexity.py` ratchet is untouched, and no file is
+  large enough to need a `LINE_CEILINGS` entry. The snapshot shipped tests for
+  only two of the five modules (10 collected), so five new test modules with 58
+  test functions (70 collected) cover the threshold boundaries, the payload
+  round-trips, the `NullMetric` degradation, the fail-fast RPC constructors with a
+  stubbed `grpc`, and the relay's flush semantics: window/interval gating, the
+  exact sequence metadata, per-symbol buffers, `flush_skipped`/`flush_failed`/
+  `flush_rejected`/`flush_inference_disabled`, and `run()` clearing its up-flag
+  even when the listener raises. The two archived infrastructure test modules are
+  **not** ported: they assert on `scripts/rollout_hybrid_cluster.sh`,
+  `scripts/install_monitoring_host.sh` and `k8s/overlays/market-data-relay/`, and
+  none of those paths exists on `main`, where the cluster profile is
+  `cluster-starter/` plus `ansible/` over Docker. The snapshot's edge tier
+  (`src/hailo/edge_filter_service.py`, `inference.py`, `preprocessing.py`,
+  `alert_exporter.py`) is also not ported - the released tree keeps Hailo
+  inference behind `src/inference_backend.py` - which means the README's
+  `HAILO8_ALERT_FALLBACK_MODE` legacy-JSONL switch has no implementation here and
+  the guide says so. `docs/hybrid_cluster.md` carries that README behind a
+  provenance header plus the ported-scope table. Nothing in either release profile
+  imports any of the five, no service or timer starts them, and the released tree
+  configures none of their environment variables, so no deployed behaviour
+  changes; the modules travel with both profiles because each stages every
+  `src/*.py`, and the decision gate is explicitly **not** wired into the decision
+  pyramid - it cannot approve or veto a trade, and the risk guardrails and kill
+  switch remain independent of it.
 - Ported the Kraken WebSocket v2 tick recorder from the archived Hailo-8/K3s
   snapshot as `src/kraken_websocket_v2.py`, at its original path, with its
   archived test module `tests/test_kraken_websocket_v2.py` (15 test functions,
