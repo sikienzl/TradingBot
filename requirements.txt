@@ -12,6 +12,10 @@ scikit-learn==1.8.0
 fastapi==0.121.1
 pydantic==2.12.4
 uvicorn==0.38.0
+# Only used by src/kraken_websocket_v2.py (ported tick recorder). Nothing in
+# the bot imports it, and requirements-pi.txt deliberately omits it so the
+# single-Pi release stays free of the dependency.
+websockets==16.0
 
 # -----------------------------------------------------------------------
 # LLM inference – required only when USE_ML_MODEL=true (predict.py)

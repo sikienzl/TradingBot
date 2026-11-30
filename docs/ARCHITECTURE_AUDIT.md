@@ -515,7 +515,7 @@ release trigger. The tag push did execute the archived commit's own `ci.yml`
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
 either profile. Porting any capability from it is a separate, tested change. As
-of this writing four such ports exist. `src/bloom_filter.py` is the snapshot's
+of this writing five such ports exist. `src/bloom_filter.py` is the snapshot's
 `src/utils/bloom_filter.py` flattened into the guarded layout and layered 0 in
 `tests/test_architecture.py`, with its archived tests. `src/german_tax_calculator.py`
 is the snapshot's `src/utils/german_tax_calculator.py` flattened the same way and
@@ -535,17 +535,31 @@ place a bot subclass beside layer 2. `src/trading_safety_store.py` and
 `src/dry_run_safety_store.py` are the snapshot's `src/trading_safety/store.py` and
 `dry_run_store.py`, byte-identical and flattened out of that package with its
 re-export `__init__.py` dropped, layered 1 beside the other persistence services,
-with the guide `docs/trading_safety_store.md`. None of the four is reachable from
-either profile's runtime: the Pi archive and the cluster image each copy an
-explicit `scripts/` list that does not include the comparison script, and nothing
-calls the bloom filter, the tax calculator or either store. The stores do sit in
-the `src/` tree both profiles stage, but psycopg is absent from
-`requirements-pi.txt`, so on a Pi they are unreachable imports rather than running
-services; the CI test job installs `psycopg[binary]` solely so their tests execute
-and their coverage counts. The archived test
+with the guide `docs/trading_safety_store.md`. `src/kraken_websocket_v2.py`, the
+snapshot's Kraken WebSocket v2 tick recorder, was ported at its original path with
+its archived test module and layered 1; its guide is `docs/tick_recording.md`. It
+is the second port that is not a byte-identical copy and the first that needs a new
+dependency. The snapshot's single `_handle_message` reached cyclomatic complexity
+18 against the repo limit of 10, so its dispatch is split into six helpers, and the
+connection annotation moves from the deprecated
+`websockets.client.WebSocketClientProtocol` to
+`websockets.asyncio.client.ClientConnection`; the validation order, the
+discarded-entry rules, the exception types and the emitted ticks are unchanged. It
+imports `websockets`, which `requirements.txt` now pins at 16.0. None of the five is
+reachable from either profile's runtime: the Pi archive and the cluster image each
+copy an explicit `scripts/` list that does not include the comparison script, and
+nothing calls the bloom filter, the tax calculator, either store or the tick
+recorder. The stores and the tick recorder do sit in the `src/` tree both profiles
+stage, but psycopg and websockets are absent from `requirements-pi.txt`, so on a Pi
+they are unreachable imports rather than running services; the CI test job installs
+`psycopg[binary]` and `websockets` solely so their tests execute and their coverage
+counts. The archived test
 that needed a change is the comparison fixture, which now supplies
 `config.simulation_regime` because the released `classify_entry_market_mode()`
-reads it and the snapshot's classifier did not; the two tax test modules and the
+reads it and the snapshot's classifier did not; the tick recorder's test module
+gained an autouse fixture that re-arms `logging.disable`, because three of its
+tests assert on `caplog` and `scripts/collect_hailo_training` silences every
+logger in the process at import time; the two tax test modules and the
 trading-safety test module needed only their import path updated, and the dry-run
 store, which shipped with no tests at all, now has 24 test functions of its own. No deployed profile's behaviour
 or observed deployment state changes because of any port; the snapshot's

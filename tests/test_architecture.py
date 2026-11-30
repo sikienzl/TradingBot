@@ -80,6 +80,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "journal_guards",
         "journal_order_reader",
         "jsonl_retention",
+        "kraken_websocket_v2",
         "market_analysis",
         "market_data",
         "market_observations",
@@ -146,6 +147,11 @@ LINE_CEILINGS: dict[str, int] = {
     # boilerplate only, no new behaviour, and the cyclomatic complexity ratchet
     # in test_complexity.py is the tighter bound here.
     "public_paper_dashboard.py": 767,
+    # Explicit decision: the ported Kraken tick recorder arrives as one
+    # cohesive client (transport, tick composition, SQLite buffer and storage
+    # health). Pinning its imported size keeps it from growing further; every
+    # function in it is already at or below the complexity limit of 10.
+    "kraken_websocket_v2.py": 761,
     "historical_backtest.py": 637,
     "bot_config.py": 534,
     "ai_copilot_service.py": 584,

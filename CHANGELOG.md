@@ -7,6 +7,40 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Ported the Kraken WebSocket v2 tick recorder from the archived Hailo-8/K3s
+  snapshot as `src/kraken_websocket_v2.py`, at its original path, with its
+  archived test module `tests/test_kraken_websocket_v2.py` (15 test functions,
+  24 collected). The tests come over unchanged apart from one autouse fixture
+  that re-arms `logging.disable`, because three of them assert on `caplog` and
+  `scripts/collect_hailo_training` silences the whole process at import time -
+  the same order-dependent flake already fixed in `tests/test_market_analysis.py`. It is assigned layer 1 because it imports nothing
+  from `src`, and its guide is `docs/tick_recording.md`, which reproduces the
+  snapshot's `docs/tick_recording.md` behind a provenance header. This is the
+  first archive port that needs a dependency the released tree did not have:
+  `websockets==16.0` is now pinned in `requirements.txt` (where the snapshot
+  also pinned it) and installed by the CI test job, and `requirements-pi.txt`
+  is deliberately unchanged, so the module cannot be imported on a Pi that
+  followed that file. Unlike the two stores it is **not** a byte-identical
+  copy: the snapshot predates the released complexity, lint and type gates, so
+  its single `_handle_message` - cyclomatic complexity 18 against the repo
+  limit of 10 - is split into `_handle_control_message`, `_channel_of`,
+  `_record_entries`, `_record_entry`, `_record_ticker` and `_record_trade`, and
+  the connection annotation moves from the deprecated
+  `websockets.client.WebSocketClientProtocol` to
+  `websockets.asyncio.client.ClientConnection`, the class
+  `await websockets.connect(...)` actually returns in the pinned release, which
+  makes `_subscribe_ticker`/`_subscribe_trade` take the narrowed connection as
+  an explicit argument. `ticks_per_sec` is declared `float`, the type it always
+  ends up holding. The validation order, the discarded-entry rules, the
+  exception types and the emitted ticks are unchanged; three `# noqa`
+  suppressions (BLE001 twice, TRY004 once) carry the snapshot's error handling
+  verbatim. Maximum function complexity is now 10, so the `test_complexity.py`
+  ratchet is untouched, and the module is pinned at 761 lines in
+  `LINE_CEILINGS` because it is now the third largest file in `src/`. Nothing
+  in either release profile imports the client, no service or timer starts it,
+  and the released tree configures none of the `HAILO8_LOCAL_TICK_*` variables,
+  so no deployed behaviour changes; the module travels with both profiles
+  because each stages every `src/*.py`, and stays inert there.
 - Ported both PostgreSQL safety stores from the archived Hailo-8/K3s snapshot:
   `src/trading_safety/store.py` and `src/trading_safety/dry_run_store.py` are now
   the flattened modules `src/trading_safety_store.py` and
