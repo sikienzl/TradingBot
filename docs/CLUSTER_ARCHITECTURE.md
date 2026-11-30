@@ -260,14 +260,10 @@ no artifact, and the tag is not reachable from `main`, so `git describe` on the
 released profiles never sees it and version resolution stays at the `v*` tags.
 The slash also keeps the name out of the version namespace on purpose.
 
-Useful capability candidates that exist only in that snapshot, for a future
-selective port rather than a merge: `src/hybrid/market_data_relay.py` (now
-ported, see below). The
-Kraken WebSocket v2 client (`src/kraken_websocket_v2.py`) and the
-trading-safety stores (`src/trading_safety/store.py`, `dry_run_store.py`) have
-been ported, see below. The snapshot also carries ~9 MB of
-`model/hailo_prefilter/` artifacts and lint-output scratch files that must not
-be ported.
+The snapshot's capability candidates have now all been evaluated. Six were
+ported, listed below; the rest are excluded on purpose and are not open work.
+The snapshot also carries ~9 MB of `model/hailo_prefilter/` artifacts and
+lint-output scratch files that must not be ported.
 
 Six candidates have since been ported. The bloom filter now lives in the
 released tree as `src/bloom_filter.py`, flattened into the guarded `src/` layout
@@ -333,6 +329,36 @@ degraded paths a Pi would see. In particular
 the snapshot's comparison container on cluster Node 1 is not restored, and the
 Hailo→Strategist duplicate suppression the bloom filter served there is not
 restored either.
+
+Nothing from the snapshot is left unexamined. The parts that were not ported are
+excluded deliberately, not deferred:
+
+- `src/hailo/edge_filter_service.py`, `inference.py`, `preprocessing.py` and
+  `alert_exporter.py`. The cluster profile keeps Hailo inference behind
+  `src/hailo_service.py` and `src/inference_backend.py` with the
+  `hailo` -> CPU CatBoost/ONNX -> `rules_only` fallback order; the snapshot's
+  edge tier would be a second, uncoordinated Hailo path.
+- `HAILO8_ALERT_FALLBACK_MODE`, the legacy-JSONL alert switch in that tier's
+  README. It has no implementation on `main` and is not a supported option.
+- The hybrid package's two infrastructure test modules, which drive
+  `scripts/rollout_hybrid_cluster.sh`, `scripts/install_monitoring_host.sh` and
+  `k8s/overlays/market-data-relay/`. None of those exist on `main`; cluster
+  delivery here is `cluster-starter/` plus `ansible/` over Docker.
+- The K3s/Kustomize manifests and the nested package layout, including the three
+  re-export shims (`src/tax_calculator.py`, `src/trading_safety/__init__.py`,
+  `src/hybrid/__init__.py`) that only that layout needs.
+- The `model/hailo_prefilter/` binaries and lint scratch files. Cluster model
+  artifacts follow the paired, versioned `.cbm`/`.onnx` plus `.hef` contract in
+  the model-artifacts section above.
+
+`tests/test_capability_modules_inert.py` now pins the capability-only claim: no
+other `src/` module imports or names any of the ten ported modules, the hybrid
+modules import only each other along the documented edges, no `deploy/` unit
+`ExecStart` launches one, no file under `scripts/`, `ansible/` or
+`cluster-starter/` references one, and `grpcio` plus `prometheus_client` stay out
+of every requirements file. Enabling any of these capabilities on the cluster is
+therefore an explicit change to that guard, the layer table in
+`tests/test_architecture.py` and both architecture documents.
 
 ## Related runbooks
 

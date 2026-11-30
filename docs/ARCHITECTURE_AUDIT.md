@@ -590,3 +590,48 @@ store, which shipped with no tests at all, now has 24 test functions of its own.
 or observed deployment state changes because of any port; the snapshot's
 comparison container on cluster Node 1 is recorded in the guide as historical
 and was not inspected.
+
+### Archive evaluation closed
+
+Observed in git and in the released tree, not in either deployment: as of
+2026-11-30 the archived snapshot has been fully evaluated and no capability
+candidate that fits the released layout remains. The six ports above are the
+complete result of that evaluation, and the remaining parts of the snapshot are
+excluded on purpose rather than left as open work:
+
+- `src/hailo/edge_filter_service.py`, `inference.py`, `preprocessing.py` and
+  `alert_exporter.py` (the snapshot's edge inference tier). The released tree
+  keeps Hailo inference behind `src/inference_backend.py` and
+  `src/hailo_service.py`, with the documented `hailo` -> CPU -> `rules_only`
+  fallback order; a second Hailo path would fork that contract.
+- The `HAILO8_ALERT_FALLBACK_MODE` legacy-JSONL switch from that tier's README.
+  It has no implementation in the released tree and is not a supported option.
+- The hybrid package's two infrastructure test modules. They drive
+  `scripts/rollout_hybrid_cluster.sh`, `scripts/install_monitoring_host.sh` and
+  `k8s/overlays/market-data-relay/`, none of which exist on `main`; the released
+  cluster profile is `cluster-starter/` plus `ansible/` over Docker.
+- The K3s/Kustomize manifests and the nested package layout (`src/data/`,
+  `src/models/`, `src/utils/`, `src/hybrid/`, `src/hailo/`, `src/cloud/`,
+  `src/dashboard/`, `src/autoresearch/`), together with the three re-export
+  shims that only those packages need (`src/tax_calculator.py`,
+  `src/trading_safety/__init__.py`, `src/hybrid/__init__.py`).
+- The ~9 MB of `model/hailo_prefilter/` artifacts and the lint-output scratch
+  files. Model artifacts in the released tree follow the paired, versioned
+  `.cbm`/`.onnx` plus `.hef` contract in section 1, not snapshot binaries.
+- The snapshot's rules-comparison container on cluster Node 1 and the Hailo ->
+  Strategist duplicate suppression the bloom filter served there. Both were
+  deployment state on the superseded topology and are not restored.
+
+The inertness claim in the paragraph above is no longer prose only:
+`tests/test_capability_modules_inert.py` pins it. It asserts that no other
+`src/` module imports or names any of the ten ported capability modules, that
+those modules only import each other along the documented hybrid edges, that no
+`deploy/*.service` or `deploy/*.timer` `ExecStart` launches one of them, that no
+file under `scripts/`, `ansible/` or `cluster-starter/` references one, that
+`grpcio` and `prometheus_client` stay out of every requirements file, and that
+each capability module still imports with the installed dependency set alone.
+Wiring one of these modules into a release profile therefore has to be a
+deliberate change to the guard, the layer table and both architecture documents
+at once. Intended, still open: none of these modules is scheduled for wiring;
+automating candidate training, DFC compilation and promotion (section 1) stays
+the only model-lifecycle work in the queue.

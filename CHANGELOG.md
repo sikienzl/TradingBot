@@ -7,6 +7,36 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Pinned the "capability only" claim of the archive ports with a new guard,
+  `tests/test_capability_modules_inert.py` (16 tests). It asserts that no other
+  `src/` module imports or even names one of the ten ported capability modules
+  (`bloom_filter`, `german_tax_calculator`, `trading_safety_store`,
+  `dry_run_safety_store`, `kraken_websocket_v2` and the five `hybrid_*`), that
+  those modules import only each other along the six documented hybrid edges,
+  that no `deploy/*.service` or `deploy/*.timer` `ExecStart` launches one of
+  them, that no file under `scripts/`, `ansible/` or `cluster-starter/`
+  references one, that `grpcio` and `prometheus_client` stay out of every
+  `requirements*.txt`, and that each module still imports with the installed
+  dependency set alone without pulling in a cluster-only package. The string
+  constant scan also catches a dynamic `importlib` reference, which the static
+  import scan alone would miss. Every branch was verified by mutation: adding an
+  import to `src/portfolio.py`, a module-name constant to `src/trading_bot.py`,
+  an `ExecStart` line to `deploy/scorecard.service`, an undocumented edge inside
+  `src/hybrid_transport.py`, a reference in `scripts/reconcile_fills.py` and a
+  `grpcio` line to `requirements-pi.txt` each fails exactly one test. No
+  production file changed.
+- Recorded that the archived Hailo-8/K3s snapshot is now fully evaluated:
+  `docs/ARCHITECTURE_AUDIT.md` gained an "Archive evaluation closed" section and
+  `docs/CLUSTER_ARCHITECTURE.md` replaced its stale "future capability
+  candidates" paragraph. Both list the parts of the snapshot that are excluded
+  on purpose rather than deferred - the `src/hailo/` edge tier, the
+  `HAILO8_ALERT_FALLBACK_MODE` legacy-JSONL switch, the two hybrid infrastructure
+  test modules, the K3s manifests and nested layout with its three re-export
+  shims, the `model/hailo_prefilter/` binaries and lint scratch files, and the
+  Node 1 comparison container with its bloom-filter duplicate suppression - and
+  both point at the new guard as the executable statement of the inertness
+  claim. Observed deployment state is unchanged: no profile behaviour, service,
+  port or state path changed.
 - Ported the whole `src/hybrid/` package from the archived Hailo-8/K3s snapshot,
   the sixth and last capability candidate there: `decision_gate.py`,
   `transport.py`, `grpc_bridge.py`, `monitoring.py` and `market_data_relay.py`
@@ -180,8 +210,9 @@ a version heading is assigned when a release is prepared.
   `test_complexity.py` ratchet is untouched. Nothing calls it yet: it adds no
   dependency, changes no decision path, and reaches both release profiles only as
   an available helper (`scripts/create_pi_release.sh` stages every `src/*.py`).
-  These are the first of the capability candidates listed in
-  `docs/CLUSTER_ARCHITECTURE.md`; the others remain unported.
+  This was the first of the capability candidates listed in
+  `docs/CLUSTER_ARCHITECTURE.md`; the evaluation of that snapshot has since been
+  closed, see the archive-closure entry above.
 
 ### Changed
 
