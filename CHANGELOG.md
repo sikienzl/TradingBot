@@ -5,6 +5,8 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+## v1.0.36 - 2026-11-30
+
 ### Added
 
 - Pinned the "capability only" claim of the archive ports with a new guard,
