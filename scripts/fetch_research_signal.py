@@ -491,7 +491,8 @@ def _append_news_store_records(store_path: str, signal: dict[str, Any]) -> dict[
     return details
 
 
-def main() -> None:  # noqa: C901
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Command line parser for the research signal fetcher."""
     parser = argparse.ArgumentParser(
         description="Fetch modular research signal (FNG + optional RSS news) and write canonical JSON."
     )
@@ -543,29 +544,39 @@ def main() -> None:  # noqa: C901
         default=float(os.getenv("RESEARCH_NEWS_WEIGHT", "0.6")),
         help="Weight for RSS news provider in final blend.",
     )
-    args = parser.parse_args()
+    return parser
 
-    output_path = _resolve_output_path(args.output)
-    store_path = _resolve_store_path(args.news_store)
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
+def _resolve_providers(raw: str) -> list[str]:
+    """Normalised provider list; an empty list is a fatal configuration error."""
     providers = [p.strip().lower()
-                 for p in args.providers.split(",") if p.strip()]
+                 for p in raw.split(",") if p.strip()]
     if not providers:
         print("ERROR: No providers configured. Use --providers fng,news",
               file=sys.stderr)
         sys.exit(1)
+    return providers
 
-    news_feeds = [u.strip() for u in args.news_feeds.split(",") if u.strip()]
+
+def _resolve_news_feeds(raw: str) -> list[str]:
+    """Feed list from the comma-separated option, falling back to the defaults."""
+    news_feeds = [u.strip() for u in raw.split(",") if u.strip()]
     if not news_feeds:
         news_feeds = DEFAULT_NEWS_FEEDS
+    return news_feeds
 
-    provider_weights = {
-        "fng": max(0.0, args.fng_weight),
-        "news": max(0.0, args.news_weight),
-    }
 
+def _collect_provider_signals(
+    providers: list[str],
+    news_feeds: list[str],
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Run every configured provider, collecting signals and per-provider errors.
+
+    A provider that raises is recorded and skipped: the run only fails when no
+    provider produced a signal at all, so one dead feed cannot block the
+    fail-closed decision path the bot relies on.
+    """
     provider_signals: list[dict[str, Any]] = []
     provider_errors: dict[str, str] = {}
 
@@ -589,10 +600,74 @@ def main() -> None:  # noqa: C901
         except (ValueError, KeyError, json.JSONDecodeError, ET.ParseError) as exc:
             provider_errors[provider] = f"parse_error: {exc}"
 
+    return provider_signals, provider_errors
+
+
+def _print_provider_failures(provider_errors: dict[str, str]) -> None:
+    """Report every provider reason before the run exits with status 1."""
+    print("ERROR: All configured providers failed", file=sys.stderr)
+    for provider, reason in provider_errors.items():
+        print(f"  - {provider}: {reason}", file=sys.stderr)
+
+
+def _write_signal_file(output_path: str, signal: dict[str, Any]) -> None:
+    """Write the canonical signal JSON with a trailing newline."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(signal, f, indent=2)
+        f.write("\n")
+
+
+def _store_summary(store_path: str, signal: dict[str, Any]) -> str:
+    """One-line news-store description for the console summary."""
+    store_summary = "store=disabled"
+    if store_path:
+        store = signal.get("integration", {}).get("news_store", {})
+        store_summary = (
+            f"store={store_path} "
+            f"(records={store.get('records', 'unknown')}, "
+            f"appended={signal.get('integration', {}).get('news_store_appended', 'unknown')})"
+        )
+    return store_summary
+
+
+def _print_signal_summary(
+    output_path: str,
+    provider_signals: list[dict[str, Any]],
+    signal: dict[str, Any],
+    store_summary: str,
+) -> None:
+    """Console line confirming the written signal and its headline values."""
+    active = ",".join([p.get("provider", "?") for p in provider_signals])
+    print(
+        f"Research signal written to {output_path} "
+        f"(providers={active}, regime={signal['market_regime']}, "
+        f"sentiment={signal['sentiment_score']}, "
+        f"confidence={signal['confidence']}, {store_summary})"
+    )
+
+
+def main() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    output_path = _resolve_output_path(args.output)
+    store_path = _resolve_store_path(args.news_store)
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    providers = _resolve_providers(args.providers)
+    news_feeds = _resolve_news_feeds(args.news_feeds)
+
+    provider_weights = {
+        "fng": max(0.0, args.fng_weight),
+        "news": max(0.0, args.news_weight),
+    }
+
+    provider_signals, provider_errors = _collect_provider_signals(
+        providers, news_feeds, args)
+
     if not provider_signals:
-        print("ERROR: All configured providers failed", file=sys.stderr)
-        for provider, reason in provider_errors.items():
-            print(f"  - {provider}: {reason}", file=sys.stderr)
+        _print_provider_failures(provider_errors)
         sys.exit(1)
 
     signal = _combine_provider_signals(provider_signals, provider_weights)
@@ -604,24 +679,13 @@ def main() -> None:  # noqa: C901
         signal.setdefault("integration", {}).update(
             _append_news_store_records(store_path, signal))
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(signal, f, indent=2)
-        f.write("\n")
+    _write_signal_file(output_path, signal)
 
-    active = ",".join([p.get("provider", "?") for p in provider_signals])
-    store_summary = "store=disabled"
-    if store_path:
-        store = signal.get("integration", {}).get("news_store", {})
-        store_summary = (
-            f"store={store_path} "
-            f"(records={store.get('records', 'unknown')}, "
-            f"appended={signal.get('integration', {}).get('news_store_appended', 'unknown')})"
-        )
-    print(
-        f"Research signal written to {output_path} "
-        f"(providers={active}, regime={signal['market_regime']}, "
-        f"sentiment={signal['sentiment_score']}, "
-        f"confidence={signal['confidence']}, {store_summary})"
+    _print_signal_summary(
+        output_path,
+        provider_signals,
+        signal,
+        _store_summary(store_path, signal),
     )
 
 
