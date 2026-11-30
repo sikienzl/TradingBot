@@ -23,7 +23,17 @@ import pytest
 from scripts.recommend_tuning_change import load_status
 from scripts.run_tuning_cycle import (
     DEFAULT_MAX_VERDICT_AGE_SECONDS,
+    _build_commands,
     _build_safety_guard_result,
+    _echo_process_output,
+    _no_evidence_summary,
+    _prepare_output_dirs,
+    _recent_drawdown_guard,
+    _recent_no_go_guard,
+    _recommend_failure_summary,
+    _verdict_age_gate,
+    _verdict_gate,
+    _write_cycle_summary,
 )
 from src.scorecard_verdict_history import append_verdict_record
 from src.task_status import read_task_status, task_exit_code
@@ -499,3 +509,270 @@ def test_wrapper_resolves_relative_history_path(tmp_path: Path) -> None:
         line for line in proc.stdout.splitlines() if line.startswith("Verdict history:")
     )
     assert line.strip() == f"Verdict history: {ROOT}/custom_history.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for the helpers the two pinned hotspots were split into. They pin
+# the behaviour the differential harness compared against the pre-split
+# implementation, so a later refactor cannot silently change a stage.
+# ---------------------------------------------------------------------------
+
+
+def test_verdict_gate_blocks_non_go_verdict() -> None:
+    args = argparse.Namespace(require_go_verdict=True)
+
+    reasons: list[str] = []
+    assert _verdict_gate(args, "GO", reasons) is True
+    assert reasons == []
+
+    reasons = []
+    assert _verdict_gate(args, "NO-GO", reasons) is False
+    assert reasons == ["Apply blocked: latest verdict is NO-GO, required GO."], reasons
+
+    reasons = []
+    allow = _verdict_gate(
+        argparse.Namespace(require_go_verdict=False), "NO-GO", reasons
+    )
+    assert allow is True
+    assert reasons == []
+
+
+def test_verdict_age_gate_blocks_marker_without_timestamp() -> None:
+    reasons: list[str] = []
+    args = argparse.Namespace()
+    assert _verdict_age_gate(args, None, 0.0, reasons) is False
+    assert reasons == [
+        "Apply blocked: the scorecard evidence has no usable timestamp."
+    ], reasons
+
+
+def test_verdict_age_gate_allows_any_age_when_limit_disabled() -> None:
+    reasons: list[str] = []
+    assert _verdict_age_gate(argparse.Namespace(), 1e9, 0.0, reasons) is True
+    assert reasons == []
+
+
+def test_verdict_age_gate_blocks_stale_verdict() -> None:
+    reasons: list[str] = []
+    args = argparse.Namespace()
+    assert _verdict_age_gate(args, 3600.0, 60.0, reasons) is False
+    assert reasons == [
+        "Apply blocked: the newest scorecard verdict is 3600s old, above the 60s limit."
+    ], reasons
+
+
+def test_recent_no_go_guard_history_branch_skips_report_glob(tmp_path: Path) -> None:
+    history = tmp_path / "verdict_history.jsonl"
+    append_history(history, "NO-GO", offset=-100, report="reports/run.txt")
+    # A report the glob branch would have inspected stays untouched: the
+    # history is authoritative when configured.
+    stale = tmp_path / "reports" / "scorecard_stale.txt"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("Verdict summary: NO-GO\n", encoding="utf-8")
+
+    args = guard_args(
+        tmp_path,
+        block_on_recent_no_go=True,
+        recent_scorecard_limit=5,
+        verdict_history=str(history),
+    )
+    reasons: list[str] = []
+    checked, reports, verdicts, allow = _recent_no_go_guard(args, reasons)
+
+    assert checked == []
+    assert reports == []
+    assert len(verdicts) == 1 and verdicts[0].endswith(":NO-GO"), verdicts
+    assert allow is False
+    assert reasons == [
+        "Apply blocked: recent NO-GO verdict found in the verdict history."
+    ], reasons
+
+
+def test_recent_no_go_guard_falls_back_to_report_glob(tmp_path: Path) -> None:
+    report = tmp_path / "reports" / "scorecard_fallback.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("Verdict summary: NO-GO\n", encoding="utf-8")
+
+    args = guard_args(
+        tmp_path, block_on_recent_no_go=True, recent_scorecard_limit=5, verdict_history=""
+    )
+    reasons: list[str] = []
+    checked, reports, verdicts, allow = _recent_no_go_guard(args, reasons)
+
+    assert checked == [str(report)]
+    assert reports == [str(report)]
+    assert verdicts == []
+    assert allow is False
+    assert reasons == [
+        "Apply blocked: recent NO-GO scorecard found in checked reports."
+    ], reasons
+
+
+def test_recent_no_go_guard_records_reports_only_when_blocking(tmp_path: Path) -> None:
+    report = tmp_path / "reports" / "scorecard_disabled.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("Verdict summary: NO-GO\n", encoding="utf-8")
+
+    args = guard_args(
+        tmp_path, block_on_recent_no_go=False, recent_scorecard_limit=5, verdict_history=""
+    )
+    checked, reports, verdicts, allow = _recent_no_go_guard(args, [])
+
+    assert checked == []
+    assert reports == []
+    assert verdicts == []
+    assert allow is True
+
+
+def test_recent_drawdown_guard_disabled_without_limit(tmp_path: Path) -> None:
+    args = guard_args(tmp_path, recent_scorecard_limit=5)
+    violations, allow = _recent_drawdown_guard(args, [], [])
+
+    assert violations == []
+    assert allow is True
+
+
+def test_recent_drawdown_guard_reuses_the_report_list(tmp_path: Path) -> None:
+    report = tmp_path / "reports" / "scorecard_drawdown.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("Max DD (% of start): 25.00%\n", encoding="utf-8")
+
+    args = guard_args(
+        tmp_path, max_drawdown_pct_limit=10.0, recent_scorecard_limit=5
+    )
+    reasons: list[str] = []
+    violations, allow = _recent_drawdown_guard(args, [str(report)], reasons)
+
+    assert violations == [f"{report}: 25.00% > 10.00%"]
+    assert allow is False
+    expected_reason = (
+        "Apply blocked: max_drawdown_pct exceeds limit in recent reports: "
+        f"{violations}"
+    )
+    assert reasons == [expected_reason], reasons
+
+
+def test_recent_drawdown_guard_reglobs_when_list_is_empty(tmp_path: Path) -> None:
+    """The history branch leaves the list empty, so the guard must re-glob."""
+    report = tmp_path / "reports" / "scorecard_reglob.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("Max DD (% of start): 12.50%\n", encoding="utf-8")
+
+    args = guard_args(
+        tmp_path, max_drawdown_pct_limit=10.0, recent_scorecard_limit=5
+    )
+    reasons: list[str] = []
+    violations, allow = _recent_drawdown_guard(args, [], reasons)
+
+    assert violations == [f"{report}: 12.50% > 10.00%"]
+    assert allow is False
+
+
+def test_write_cycle_summary_writes_pretty_json_with_newline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "cycle_summary.json"
+    _write_cycle_summary(str(path), {"status": "ok", "nested": {"a": 1}})
+
+    text = path.read_text(encoding="utf-8")
+    assert json.loads(text) == {"status": "ok", "nested": {"a": 1}}
+    assert text.endswith("}\n")
+    assert '\n  "status": "ok",' in text
+    assert capsys.readouterr().out == ""
+
+
+def test_echo_process_output_keeps_streams_separate(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    proc = subprocess.CompletedProcess(["x"], 0, stdout="out line\n", stderr="err line\n")
+    _echo_process_output(proc)
+
+    captured = capsys.readouterr()
+    assert captured.out == "out line\n"
+    assert captured.err == "err line\n"
+
+
+def test_echo_process_output_skips_empty_streams(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _echo_process_output(subprocess.CompletedProcess(["x"], 0, stdout="", stderr=None))
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_build_commands_uses_configured_paths() -> None:
+    args = argparse.Namespace(
+        policy="policy.json",
+        status_json="status.json",
+        status_env="status.env",
+        verdict_history="",
+        env_file=".env",
+        recommender_state="state.json",
+        recommendation_json="rec.json",
+        apply_summary_json="apply.json",
+        backup_dir="backups",
+    )
+
+    recommend_cmd, apply_cmd = _build_commands(args)
+
+    script_dir = ROOT / "scripts"
+    assert recommend_cmd[:2] == [sys.executable, str(script_dir / "recommend_tuning_change.py")]
+    assert recommend_cmd[-2:] == ["--output-json", "rec.json"]
+    assert "--verdict-history" in recommend_cmd
+    assert recommend_cmd[recommend_cmd.index("--verdict-history") + 1] == "off"
+    assert apply_cmd[:2] == [
+        sys.executable,
+        str(script_dir / "apply_tuning_recommendation.py"),
+    ]
+    assert apply_cmd[-2:] == ["--output-json", "apply.json"]
+
+
+def test_prepare_output_dirs_creates_parents(tmp_path: Path) -> None:
+    args = argparse.Namespace(
+        recommendation_json=str(tmp_path / "results" / "rec.json"),
+        apply_summary_json=str(tmp_path / "results" / "apply.json"),
+        cycle_summary_json=str(tmp_path / "results" / "nested" / "cycle.json"),
+    )
+
+    _prepare_output_dirs(args)
+
+    assert (tmp_path / "results").is_dir()
+    assert (tmp_path / "results" / "nested").is_dir()
+
+
+def test_recommend_failure_summary_pins_failed_shape(tmp_path: Path) -> None:
+    args = argparse.Namespace(apply=True)
+    proc = subprocess.CompletedProcess(["rec"], 4, stdout="out", stderr="boom")
+
+    summary = _recommend_failure_summary(args, proc, ["python", "rec.py"])
+
+    assert summary["status"] == "failed"
+    assert summary["step"] == "recommend"
+    assert summary["returncode"] == 4
+    assert summary["apply_mode"] is True
+    assert summary["recommend_command"] == ["python", "rec.py"]
+    assert summary["stderr"] == "boom"
+    assert summary["generated_at_utc"].endswith("Z")
+
+
+def test_no_evidence_summary_pins_blocked_shape(tmp_path: Path) -> None:
+    args = guard_args(tmp_path)
+    args.status_json = str(tmp_path / "latest_status.json")
+    args.status_env = str(tmp_path / "latest_status.env")
+    args.apply = False
+    proc = subprocess.CompletedProcess(["rec"], 3, stdout="blocked", stderr="no evidence")
+
+    summary = _no_evidence_summary(args, proc, "blocked")
+
+    assert summary["status"] == "blocked"
+    assert summary["step"] == "safety_guard"
+    assert summary["reason"] == "no scorecard verdict evidence"
+    assert summary["status_json"] == str(tmp_path / "latest_status.json")
+    assert summary["status_env"] == str(tmp_path / "latest_status.env")
+    assert summary["verdict_history"] == str(tmp_path / "verdict_history.jsonl")
+    assert summary["apply_requested"] is False
+    assert summary["apply_effective"] is False
+    assert summary["recommendation_action"] == "blocked"
+    assert summary["recommend_returncode"] == 3

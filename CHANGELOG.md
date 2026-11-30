@@ -5,6 +5,58 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Changed
+
+- Continued the cyclomatic-complexity ratchet on the single-Pi tuning-cycle
+  orchestrator. Both remaining `C901` hotspots in `scripts/run_tuning_cycle.py`
+  were pinned: `_build_safety_guard_result()` at complexity 13 interleaved the GO
+  requirement, the verdict-age budget, the recent NO-GO guard (which has a
+  verdict-history branch and a report-glob branch) and the drawdown guard in one
+  body, and `main()` at complexity 12 built the argument parser, the two child
+  commands, the output directories, the guard result, three summary payloads and
+  the child-output echo in one body. `_build_safety_guard_result()` is now an
+  orchestrator at complexity 2 over `_verdict_gate()` (2), `_verdict_age_gate()`
+  (3), `_recent_no_go_guard()` (5) and `_recent_drawdown_guard()` (5); `main()` is
+  an orchestrator at complexity 8 over `_build_arg_parser()` (1),
+  `_build_commands()` (1), `_prepare_output_dirs()` (1), `_echo_process_output()`
+  (3), `_write_cycle_summary()` (1), `_recommend_failure_summary()` (1),
+  `_no_evidence_summary()` (1) and `_cycle_summary()` (1). The module maximum is
+  now 8, so no replacement exception is needed: both entries are deleted and both
+  `def` lines lose their `# noqa: C901`, taking the ratchet from 30 pinned
+  hotspots to 28. Stage order, every reason string, the 13-key guard payload, the
+  three summary shapes, the `--apply` append and both exits
+  (`SystemExit(rec_proc.returncode)` and `SystemExit(3)`) are unchanged, and the
+  three identical summary-write blocks and two identical stdout/stderr echo
+  blocks now share one helper each instead of being duplicated.
+  The module grows from 414 to 527 lines because the twelve helpers add signature
+  and docstring boilerplate only; no `LINE_CEILINGS` entry is needed because
+  `tests/test_architecture.py` scans `src/` only. `mypy` does cover `scripts/`,
+  so the new helpers are type-checked along with the other 111 files.
+  Equivalence was proven rather than asserted. Each stage helper body is the
+  statement list it replaced: the multiset of stripped statements for the old
+  hotspots matches the new hotspot functions after the declared renames
+  (`rec_proc.stdout`/`apply_proc.stdout` -> `proc.stdout` and friends,
+  `args.cycle_summary_json` -> `path`), a glue allow-list for the new
+  docstrings, returns and tuple unpacking, and an explicit expected-dedup
+  inventory for the blocks the de-duplication removed (the write/`json.dump`/
+  newline trio 3 -> 1, each echo pair 2 -> 1). The string-literal and raise-site
+  inventories match, no `# noqa: C901` marker survives (RUF100 would fail the
+  lint gate), and no top-level function disappeared. The two modules were then
+  loaded side by side and driven over 62 guard and argument combinations - GO,
+  NO-GO, HOLD and ERROR verdicts, missing and stale timestamps, age limits off
+  and exceeded, history and report-glob NO-GO evidence, drawdown limits above and
+  below threshold - comparing the returned guard payload, the written files and
+  the raised exception: zero mismatches. `verdict_age_seconds` reads the clock
+  inside `src/scorecard_gate.py`, so the harness freezes it by wrapping
+  `status_age_seconds(status, now=FIXED)`; patching the module's `datetime` does
+  not reach it. All 26 tuning-cycle tests that existed before the split pass
+  unchanged against both the original module copy and the split module, and 17
+  new tests pin the moved blocks directly, including the real quirks: the
+  drawdown guard re-globs the report directory when the verdict-history branch
+  left `recent_reports_checked` empty, `_write_cycle_summary()` does not print
+  (the "Cycle summary written" line stays in `main()`), and an empty or `None`
+  child stream is not echoed at all.
+
 ## v1.0.36 - 2026-11-30
 
 ### Added
