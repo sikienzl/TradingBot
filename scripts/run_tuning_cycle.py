@@ -88,22 +88,23 @@ def _extract_max_drawdown_pct(path: str) -> float | None:
     return None
 
 
-def _build_safety_guard_result(args: argparse.Namespace, status: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
-    verdict = str(status.get("verdict", "ERROR")).upper()
-    reasons: list[str] = []
-    recent_reports_checked: list[str] = []
-    recent_no_go_reports: list[str] = []
-    recent_no_go_verdicts: list[str] = []
-    recent_drawdown_violations: list[str] = []
+def _verdict_gate(
+    args: argparse.Namespace, verdict: str, reasons: list[str]
+) -> bool:
+    """The GO requirement: a non-GO verdict blocks a real apply."""
     allow_apply = True
-
     if args.require_go_verdict and verdict != "GO":
         allow_apply = False
         reasons.append(
             f"Apply blocked: latest verdict is {verdict}, required GO.")
+    return allow_apply
 
-    age_limit = float(args.max_verdict_age_seconds)
-    age = status_age_seconds(status)
+
+def _verdict_age_gate(
+    args: argparse.Namespace, age: float | None, age_limit: float, reasons: list[str]
+) -> bool:
+    """A verdict older than the budget says nothing about the current market."""
+    allow_apply = True
     if age is None:
         allow_apply = False
         reasons.append(
@@ -114,7 +115,17 @@ def _build_safety_guard_result(args: argparse.Namespace, status: dict[str, Any])
             "Apply blocked: the newest scorecard verdict is "
             f"{age:.0f}s old, above the {age_limit:.0f}s limit."
         )
+    return allow_apply
 
+
+def _recent_no_go_guard(
+    args: argparse.Namespace, reasons: list[str]
+) -> tuple[list[str], list[str], list[str], bool]:
+    """Recent NO-GO evidence, from the verdict history or the report glob."""
+    recent_reports_checked: list[str] = []
+    recent_no_go_reports: list[str] = []
+    recent_no_go_verdicts: list[str] = []
+    allow_apply = True
     if args.block_on_recent_no_go:
         history = str(args.verdict_history or "").strip()
         if history:
@@ -143,8 +154,22 @@ def _build_safety_guard_result(args: argparse.Namespace, status: dict[str, Any])
                 reasons.append(
                     "Apply blocked: recent NO-GO scorecard found in checked reports."
                 )
+    return (
+        recent_reports_checked,
+        recent_no_go_reports,
+        recent_no_go_verdicts,
+        allow_apply,
+    )
 
-    # Drawdown guard: block if any recent report exceeds threshold
+
+def _recent_drawdown_guard(
+    args: argparse.Namespace,
+    recent_reports_checked: list[str],
+    reasons: list[str],
+) -> tuple[list[str], bool]:
+    """Drawdown guard: block if any recent report exceeds threshold."""
+    recent_drawdown_violations: list[str] = []
+    allow_apply = True
     if args.max_drawdown_pct_limit is not None:
         for report in recent_reports_checked or _list_recent_scorecard_reports(
             args.scorecard_reports_dir, args.recent_scorecard_limit
@@ -158,6 +183,32 @@ def _build_safety_guard_result(args: argparse.Namespace, status: dict[str, Any])
             reasons.append(
                 f"Apply blocked: max_drawdown_pct exceeds limit in recent reports: {recent_drawdown_violations}"
             )
+    return recent_drawdown_violations, allow_apply
+
+
+def _build_safety_guard_result(
+    args: argparse.Namespace, status: dict[str, Any]
+) -> dict[str, Any]:
+    verdict = str(status.get("verdict", "ERROR")).upper()
+    reasons: list[str] = []
+    allow_apply = _verdict_gate(args, verdict, reasons)
+
+    age_limit = float(args.max_verdict_age_seconds)
+    age = status_age_seconds(status)
+    allow_apply = _verdict_age_gate(args, age, age_limit, reasons) and allow_apply
+
+    (
+        recent_reports_checked,
+        recent_no_go_reports,
+        recent_no_go_verdicts,
+        no_go_ok,
+    ) = _recent_no_go_guard(args, reasons)
+    allow_apply = no_go_ok and allow_apply
+
+    recent_drawdown_violations, drawdown_ok = _recent_drawdown_guard(
+        args, recent_reports_checked, reasons
+    )
+    allow_apply = drawdown_ok and allow_apply
 
     if allow_apply:
         reasons.append("Safety guard passed.")
@@ -179,7 +230,8 @@ def _build_safety_guard_result(args: argparse.Namespace, status: dict[str, Any])
     }
 
 
-def main() -> None:  # noqa: C901
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Every tuning-cycle knob, kept out of the orchestrator body."""
     parser = argparse.ArgumentParser(
         description="Run recommendation + apply tuning cycle")
     parser.add_argument("--policy", default="tuning_policy.json")
@@ -263,11 +315,11 @@ def main() -> None:  # noqa: C901
         default=None,
         help="Block real apply if any recent scorecard report has max_drawdown_pct above this threshold.",
     )
-    args = parser.parse_args()
+    return parser
 
-    if args.verdict_history is None:
-        args.verdict_history = resolve_verdict_history_path()
 
+def _build_commands(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    """The recommend and apply child commands for this cycle."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     recommend_script = os.path.join(script_dir, "recommend_tuning_change.py")
     apply_script = os.path.join(script_dir, "apply_tuning_recommendation.py")
@@ -303,84 +355,81 @@ def main() -> None:  # noqa: C901
         "--output-json",
         args.apply_summary_json,
     ]
+    return recommend_cmd, apply_cmd
+
+
+def _prepare_output_dirs(args: argparse.Namespace) -> None:
     os.makedirs(os.path.dirname(args.recommendation_json), exist_ok=True)
     os.makedirs(os.path.dirname(args.apply_summary_json), exist_ok=True)
     os.makedirs(os.path.dirname(args.cycle_summary_json), exist_ok=True)
 
-    rec_proc = _run(recommend_cmd)
-    if rec_proc.stdout:
-        print(rec_proc.stdout.rstrip())
-    if rec_proc.stderr:
-        print(rec_proc.stderr.rstrip(), file=sys.stderr)
 
-    if rec_proc.returncode != 0:
-        summary = {
-            "generated_at_utc": _utc_now(),
-            "status": "failed",
-            "step": "recommend",
-            "returncode": rec_proc.returncode,
-            "apply_mode": bool(args.apply),
-            "recommend_command": recommend_cmd,
-            "stderr": rec_proc.stderr,
-        }
-        with open(args.cycle_summary_json, "w", encoding="utf-8") as f:
-            json.dump(summary, f, ensure_ascii=True, indent=2)
-            f.write("\n")
-        print(f"Cycle summary written: {args.cycle_summary_json}")
-        raise SystemExit(rec_proc.returncode)
+def _echo_process_output(proc: subprocess.CompletedProcess[str]) -> None:
+    """Pass the child output through, keeping stdout and stderr separate."""
+    if proc.stdout:
+        print(proc.stdout.rstrip())
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr)
 
-    recommendation = _load_json(args.recommendation_json)
-    rec_action = str(recommendation.get(
-        "recommendation", {}).get("action") or "no_change")
 
-    status_payload = resolve_scorecard_status(
-        status_json_file=args.status_json,
-        status_env_file=args.status_env,
-        history_file=args.verdict_history or "",
-    )
-    if status_payload is None:
-        # No marker and no history: there is no evidence about the last
-        # scorecard, so the cycle stops without touching .env. Fail closed with
-        # a summary an operator can read instead of a traceback.
-        summary = {
-            "generated_at_utc": _utc_now(),
-            "status": "blocked",
-            "step": "safety_guard",
-            "reason": "no scorecard verdict evidence",
-            "status_json": args.status_json,
-            "status_env": args.status_env,
-            "verdict_history": args.verdict_history,
-            "apply_requested": bool(args.apply),
-            "apply_effective": False,
-            "recommendation_action": rec_action,
-            "recommend_returncode": rec_proc.returncode,
-        }
-        with open(args.cycle_summary_json, "w", encoding="utf-8") as f:
-            json.dump(summary, f, ensure_ascii=True, indent=2)
-            f.write("\n")
-        print(
-            "Apply blocked: no scorecard verdict evidence in "
-            f"{args.status_json}, {args.status_env} or {args.verdict_history}."
-        )
-        print(f"Cycle summary written: {args.cycle_summary_json}")
-        raise SystemExit(3)
+def _write_cycle_summary(path: str, summary: dict[str, Any]) -> None:
+    """Persist a cycle summary as pretty-printed JSON with a trailing newline."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=True, indent=2)
+        f.write("\n")
 
-    safety_guard = _build_safety_guard_result(args, status_payload)
-    apply_effective = bool(args.apply and safety_guard["allow_apply"])
 
-    if args.apply and not safety_guard["allow_apply"]:
-        for reason in safety_guard["reasons"]:
-            print(reason)
+def _recommend_failure_summary(
+    args: argparse.Namespace,
+    rec_proc: subprocess.CompletedProcess[str],
+    recommend_cmd: list[str],
+) -> dict[str, Any]:
+    """Summary for a recommend step that failed before any guard ran."""
+    summary = {
+        "generated_at_utc": _utc_now(),
+        "status": "failed",
+        "step": "recommend",
+        "returncode": rec_proc.returncode,
+        "apply_mode": bool(args.apply),
+        "recommend_command": recommend_cmd,
+        "stderr": rec_proc.stderr,
+    }
+    return summary
 
-    if apply_effective:
-        apply_cmd.append("--apply")
 
-    apply_proc = _run(apply_cmd)
-    if apply_proc.stdout:
-        print(apply_proc.stdout.rstrip())
-    if apply_proc.stderr:
-        print(apply_proc.stderr.rstrip(), file=sys.stderr)
+def _no_evidence_summary(
+    args: argparse.Namespace,
+    rec_proc: subprocess.CompletedProcess[str],
+    rec_action: str,
+) -> dict[str, Any]:
+    """Summary for the fail-closed case with no verdict evidence at all."""
+    summary = {
+        "generated_at_utc": _utc_now(),
+        "status": "blocked",
+        "step": "safety_guard",
+        "reason": "no scorecard verdict evidence",
+        "status_json": args.status_json,
+        "status_env": args.status_env,
+        "verdict_history": args.verdict_history,
+        "apply_requested": bool(args.apply),
+        "apply_effective": False,
+        "recommendation_action": rec_action,
+        "recommend_returncode": rec_proc.returncode,
+    }
+    return summary
 
+
+def _cycle_summary(
+    args: argparse.Namespace,
+    rec_proc: subprocess.CompletedProcess[str],
+    apply_proc: subprocess.CompletedProcess[str],
+    rec_action: str,
+    status_payload: dict[str, Any],
+    safety_guard: dict[str, Any],
+    apply_effective: bool,
+    recommend_cmd: list[str],
+    apply_cmd: list[str],
+) -> dict[str, Any]:
     status = "ok" if apply_proc.returncode == 0 else "failed"
     summary = {
         "generated_at_utc": _utc_now(),
@@ -399,11 +448,75 @@ def main() -> None:  # noqa: C901
         "apply_command": apply_cmd,
         "safety_guard": safety_guard,
     }
+    return summary
 
-    with open(args.cycle_summary_json, "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=True, indent=2)
-        f.write("\n")
 
+def main() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    if args.verdict_history is None:
+        args.verdict_history = resolve_verdict_history_path()
+
+    recommend_cmd, apply_cmd = _build_commands(args)
+    _prepare_output_dirs(args)
+
+    rec_proc = _run(recommend_cmd)
+    _echo_process_output(rec_proc)
+
+    if rec_proc.returncode != 0:
+        summary = _recommend_failure_summary(args, rec_proc, recommend_cmd)
+        _write_cycle_summary(args.cycle_summary_json, summary)
+        print(f"Cycle summary written: {args.cycle_summary_json}")
+        raise SystemExit(rec_proc.returncode)
+
+    recommendation = _load_json(args.recommendation_json)
+    rec_action = str(recommendation.get(
+        "recommendation", {}).get("action") or "no_change")
+
+    status_payload = resolve_scorecard_status(
+        status_json_file=args.status_json,
+        status_env_file=args.status_env,
+        history_file=args.verdict_history or "",
+    )
+    if status_payload is None:
+        # No marker and no history: there is no evidence about the last
+        # scorecard, so the cycle stops without touching .env. Fail closed with
+        # a summary an operator can read instead of a traceback.
+        summary = _no_evidence_summary(args, rec_proc, rec_action)
+        _write_cycle_summary(args.cycle_summary_json, summary)
+        print(
+            "Apply blocked: no scorecard verdict evidence in "
+            f"{args.status_json}, {args.status_env} or {args.verdict_history}."
+        )
+        print(f"Cycle summary written: {args.cycle_summary_json}")
+        raise SystemExit(3)
+
+    safety_guard = _build_safety_guard_result(args, status_payload)
+    apply_effective = bool(args.apply and safety_guard["allow_apply"])
+
+    if args.apply and not safety_guard["allow_apply"]:
+        for reason in safety_guard["reasons"]:
+            print(reason)
+
+    if apply_effective:
+        apply_cmd.append("--apply")
+
+    apply_proc = _run(apply_cmd)
+    _echo_process_output(apply_proc)
+
+    summary = _cycle_summary(
+        args,
+        rec_proc,
+        apply_proc,
+        rec_action,
+        status_payload,
+        safety_guard,
+        apply_effective,
+        recommend_cmd,
+        apply_cmd,
+    )
+    _write_cycle_summary(args.cycle_summary_json, summary)
     print(f"Cycle summary written: {args.cycle_summary_json}")
 
     if apply_proc.returncode != 0:

@@ -66,8 +66,6 @@ EXCEPTIONS: dict[str, int] = {
     "scripts/fetch_research_signal.py::main": 13,
     "scripts/hailo_compile_onnx.py::main": 11,
     "scripts/public_paper_daily_report.py::log_report": 12,
-    "scripts/run_tuning_cycle.py::main": 12,
-    "scripts/run_tuning_cycle.py::_build_safety_guard_result": 13,
     "scripts/update_autoresearch_signal.py::_discover_repo_candidates": 11,
     "scripts/update_autoresearch_signal.py::main": 12,
     "src/ai_copilot_service.py::can_run_ai_copilot": 12,
