@@ -7,6 +7,62 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the journal guard helpers.
+  `src/journal_guards.py` held two pinned hotspots: `_compute_dynamic_lossmaker_entry_pairs()`
+  mixed the journal contract check, the sells window, the column coercions and
+  all five pair thresholds in one body (cc 11), and
+  `_compute_degraded_entry_sources()` did the same for the per-source screen
+  (cc 11) — with the sells-window and coercion blocks written out twice. Each
+  function is now an orchestrator at complexity 4 over a screening-window
+  helper (`_lossmaker_screening_window()` / `_source_screening_window()`, 4), a
+  predicate helper (`_pair_is_lossmaker()` / `_source_is_degraded()`, 6) and the
+  two shared helpers `_recent_sells_window()` (3) and
+  `_normalize_sell_columns()` (1) that replace the duplicated blocks;
+  `_lossmaker_reason_column()` (1) carries the exit-reason series. The module
+  maximum drops from 11 to 9 (`_compute_recent_pnl_guard_state()`, untouched),
+  so both entries are deleted and both `def` lines lose their `# noqa: C901`,
+  taking the ratchet from 23 pinned hotspots to 21. The screening order, every
+  threshold comparison and every coercion is unchanged: the empty-journal,
+  missing-column and no-sells paths still all collapse to the same empty
+  result, the window is still `tail(max(1, int(window)))`, `signal_source`
+  still defaults to `rules`, `pnl_base`/`hold_seconds` are still coerced with
+  `errors="coerce"` and `fillna(0.0)`, the profit-factor sentinel is still
+  `999.0` when a source has no losses, and each threshold chain still stops at
+  the first failing comparison — including the compound lossmaker guard that
+  only clears a pair when the MAX-HOLD-TIME exit ratio is below its minimum
+  *and* the average hold is above its maximum. The last threshold of each chain
+  keeps its own guard rather than an inlined negation, so those two `if` lines
+  carry the module's only non-complexity suppressions, `# noqa: SIM103`. The
+  module grows from 242 to 313 lines because the seven helpers add signature
+  and docstring boilerplate only; `tests/test_architecture.py` pins no ceiling
+  for this file, so the complexity ratchet is the bound.
+  Equivalence was proven rather than asserted. Re-inlining each helper body at
+  its call site — including the two shared helpers, inlined into both guards as
+  the old duplication was — reproduces the old bodies exactly: 15 statements
+  for `_compute_dynamic_lossmaker_entry_pairs()`, 13 for
+  `_compute_degraded_entry_sources()` and 19 for the untouched
+  `_compute_recent_pnl_guard_state()`, in identical order. The only
+  normalisations the proof needs are the documented refactorings — the `None`
+  sentinel of the window helpers maps back to the original `return set()`
+  exits, and each predicate's `return False`/`return True` map back to
+  `continue` and the original loop tail. The string-literal inventory keeps all
+  24 distinct literals (81 occurrences before, 69 after — exactly the 12
+  literals the duplicated blocks contributed twice), the logger inventory stays
+  empty, and the four original docstrings and the public module API are
+  unchanged. A differential harness over 8,892 calls (38 journals — empty,
+  missing `action`/`coin`/`pnl_base`, buy-only, upper-case action, missing
+  `reason`/`hold_seconds`/`signal_source`, NaN, blank, mixed-case and emoji
+  exit reasons, text and NaN pnl/hold, zero pnl, duplicate index labels,
+  timestamp variants — crossed with 78 threshold combinations sweeping every
+  boundary and both compound-guard knobs) produced zero mismatches against the
+  original module for all three entry points. The two pre-existing gate tests
+  pass unchanged, and 41 new tests in `tests/test_journal_guards.py` pin each
+  helper's actual behaviour — including that an untrimmed `"  Sell "` action
+  never matches, that `min_sells=0` still requires one sell, that both the pnl
+  and win-rate comparisons are inclusive at the boundary, that a source without
+  losses is cleared by any finite profit-factor limit below the `999.0`
+  sentinel, and that the `src.trading_bot` re-exports are the same objects.
+
 - Continued the cyclomatic-complexity ratchet on the market screening service.
   `src/market_analysis.py` held two pinned hotspots: `dynamic_excluded_coins()`
   read the journal, filtered the sells window and applied all four lossmaker

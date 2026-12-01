@@ -12,7 +12,119 @@ from typing import Any
 import pandas as pd
 
 
-def _compute_dynamic_lossmaker_entry_pairs(  # noqa: C901
+def _recent_sells_window(df: pd.DataFrame, window: int) -> pd.DataFrame | None:
+    """Keep the last ``window`` sell rows, or ``None`` when there are none."""
+    sells = df.loc[
+        df["action"].fillna("").astype(str).str.lower() == "sell"
+    ].copy()
+    if sells.empty:
+        return None
+
+    recent_window = sells.tail(max(1, int(window))).copy()
+    if recent_window.empty:
+        return None
+
+    return recent_window
+
+
+def _normalize_sell_columns(recent_window: pd.DataFrame) -> None:
+    """Coerce the screening columns both entry guards read, in place."""
+    recent_window["signal_source"] = recent_window.get(
+        "signal_source",
+        pd.Series(index=recent_window.index, dtype=object),
+    ).fillna("rules").astype(str).str.lower()
+    recent_window["pnl_base"] = pd.to_numeric(
+        recent_window["pnl_base"], errors="coerce"
+    ).fillna(0.0)
+    recent_window["hold_seconds"] = pd.to_numeric(
+        recent_window.get(
+            "hold_seconds",
+            pd.Series(index=recent_window.index, dtype=float),
+        ),
+        errors="coerce",
+    ).fillna(0.0)
+
+
+def _lossmaker_screening_window(
+    df: pd.DataFrame, window: int
+) -> pd.DataFrame | None:
+    """Prepare the pair screening window, or ``None`` when nothing can be screened.
+
+    Returns ``None`` for an empty journal, a journal without the columns the
+    pair contract needs, and a journal that holds no sell inside the window.
+    """
+    if df.empty:
+        return None
+
+    required_columns = {"action", "coin", "pnl_base"}
+    if not required_columns.issubset(df.columns):
+        return None
+
+    recent_window = _recent_sells_window(df, window)
+    if recent_window is None:
+        return None
+
+    recent_window["coin"] = recent_window["coin"].fillna(
+        "").astype(str).str.upper()
+    _normalize_sell_columns(recent_window)
+    return recent_window
+
+
+def _lossmaker_reason_column(recent_window: pd.DataFrame) -> pd.Series:
+    """Take the exit-reason strings aligned to the screening window index."""
+    return recent_window.get(
+        "reason",
+        pd.Series(index=recent_window.index, dtype=object),
+    ).fillna("").astype(str)
+
+
+def _pair_is_lossmaker(
+    coin: str,
+    signal_source: str,
+    group: pd.DataFrame,
+    recent_reasons: pd.Series,
+    min_sells: int,
+    max_win_rate_pct: float,
+    min_pnl_loss: float,
+    min_max_hold_exit_ratio: float,
+    max_avg_hold_seconds: float,
+) -> bool:
+    """Decide whether one coin/source pair is a persistent short-hold lossmaker."""
+    if not coin or not signal_source:
+        return False
+    if len(group) < max(1, int(min_sells)):
+        return False
+
+    pnl = pd.to_numeric(group["pnl_base"], errors="coerce").fillna(0.0)
+    pnl_sum = float(pnl.sum())
+    if pnl_sum > -float(min_pnl_loss):
+        return False
+
+    win_rate_pct = float((pnl > 0).mean() * 100.0)
+    if win_rate_pct > float(max_win_rate_pct):
+        return False
+
+    avg_hold_seconds = float(
+        pd.to_numeric(group["hold_seconds"],
+                      errors="coerce").fillna(0.0).mean()
+    )
+
+    reasons = recent_reasons.loc[group.index]
+    max_hold_exit_ratio = float(
+        reasons.str.contains("MAX-HOLD-TIME", case=False, na=False).mean()
+    )
+    # The screening order stays verbatim, so the last threshold keeps its own
+    # guard instead of an inlined negation.
+    if (  # noqa: SIM103
+        max_hold_exit_ratio < float(min_max_hold_exit_ratio)
+        and avg_hold_seconds > float(max_avg_hold_seconds)
+    ):
+        return False
+
+    return True
+
+
+def _compute_dynamic_lossmaker_entry_pairs(
     df: pd.DataFrame,
     window: int,
     min_sells: int,
@@ -22,72 +134,18 @@ def _compute_dynamic_lossmaker_entry_pairs(  # noqa: C901
     max_avg_hold_seconds: float,
 ) -> set[tuple[str, str]]:
     """Returns recent coin/source pairs that should be temporarily suppressed."""
-    if df.empty:
+    recent_window = _lossmaker_screening_window(df, window)
+    if recent_window is None:
         return set()
 
-    required_columns = {"action", "coin", "pnl_base"}
-    if not required_columns.issubset(df.columns):
-        return set()
-
-    sells = df.loc[
-        df["action"].fillna("").astype(str).str.lower() == "sell"
-    ].copy()
-    if sells.empty:
-        return set()
-
-    recent_window = sells.tail(max(1, int(window))).copy()
-    if recent_window.empty:
-        return set()
-
-    recent_window["coin"] = recent_window["coin"].fillna(
-        "").astype(str).str.upper()
-    recent_window["signal_source"] = recent_window.get(
-        "signal_source",
-        pd.Series(index=recent_window.index, dtype=object),
-    ).fillna("rules").astype(str).str.lower()
-    recent_window["pnl_base"] = pd.to_numeric(
-        recent_window["pnl_base"], errors="coerce"
-    ).fillna(0.0)
-    recent_window["hold_seconds"] = pd.to_numeric(
-        recent_window.get(
-            "hold_seconds",
-            pd.Series(index=recent_window.index, dtype=float),
-        ),
-        errors="coerce",
-    ).fillna(0.0)
-    recent_reasons = recent_window.get(
-        "reason",
-        pd.Series(index=recent_window.index, dtype=object),
-    ).fillna("").astype(str)
+    recent_reasons = _lossmaker_reason_column(recent_window)
 
     blocked_pairs: set[tuple[str, str]] = set()
     for (coin, signal_source), group in recent_window.groupby(["coin", "signal_source"], dropna=False):
-        if not coin or not signal_source:
-            continue
-        if len(group) < max(1, int(min_sells)):
-            continue
-
-        pnl = pd.to_numeric(group["pnl_base"], errors="coerce").fillna(0.0)
-        pnl_sum = float(pnl.sum())
-        if pnl_sum > -float(min_pnl_loss):
-            continue
-
-        win_rate_pct = float((pnl > 0).mean() * 100.0)
-        if win_rate_pct > float(max_win_rate_pct):
-            continue
-
-        avg_hold_seconds = float(
-            pd.to_numeric(group["hold_seconds"],
-                          errors="coerce").fillna(0.0).mean()
-        )
-
-        reasons = recent_reasons.loc[group.index]
-        max_hold_exit_ratio = float(
-            reasons.str.contains("MAX-HOLD-TIME", case=False, na=False).mean()
-        )
-        if (
-            max_hold_exit_ratio < float(min_max_hold_exit_ratio)
-            and avg_hold_seconds > float(max_avg_hold_seconds)
+        if not _pair_is_lossmaker(
+            coin, signal_source, group, recent_reasons, min_sells,
+            max_win_rate_pct, min_pnl_loss, min_max_hold_exit_ratio,
+            max_avg_hold_seconds,
         ):
             continue
 
@@ -96,7 +154,66 @@ def _compute_dynamic_lossmaker_entry_pairs(  # noqa: C901
     return blocked_pairs
 
 
-def _compute_degraded_entry_sources(  # noqa: C901
+def _source_screening_window(df: pd.DataFrame, window: int) -> pd.DataFrame | None:
+    """Prepare the per-source screening window, or ``None`` when nothing can be screened.
+
+    Returns ``None`` for an empty journal, a journal without the columns the
+    source contract needs, and a journal that holds no sell inside the window.
+    """
+    if df.empty:
+        return None
+
+    required_columns = {"action", "pnl_base"}
+    if not required_columns.issubset(df.columns):
+        return None
+
+    recent_window = _recent_sells_window(df, window)
+    if recent_window is None:
+        return None
+
+    _normalize_sell_columns(recent_window)
+    return recent_window
+
+
+def _source_is_degraded(
+    source: str,
+    group: pd.DataFrame,
+    min_sells: int,
+    min_pnl_loss: float,
+    max_profit_factor: float,
+    max_avg_hold_seconds: float,
+) -> bool:
+    """Decide whether one signal source shows losing short-hold churn."""
+    if not source:
+        return False
+    if len(group) < max(1, int(min_sells)):
+        return False
+
+    pnl = pd.to_numeric(group["pnl_base"], errors="coerce").fillna(0.0)
+    pnl_sum = float(pnl.sum())
+    if pnl_sum > -float(min_pnl_loss):
+        return False
+
+    gross_profit = float(pnl[pnl > 0].sum())
+    gross_loss = float(-pnl[pnl < 0].sum())
+    profit_factor = (
+        gross_profit / gross_loss) if gross_loss > 0 else 999.0
+    if profit_factor > float(max_profit_factor):
+        return False
+
+    avg_hold_seconds = float(
+        pd.to_numeric(group["hold_seconds"],
+                      errors="coerce").fillna(0.0).mean()
+    )
+    # The screening order stays verbatim, so the last threshold keeps its own
+    # guard instead of an inlined negation.
+    if avg_hold_seconds > float(max_avg_hold_seconds):  # noqa: SIM103
+        return False
+
+    return True
+
+
+def _compute_degraded_entry_sources(
     df: pd.DataFrame,
     window: int,
     min_sells: int,
@@ -105,62 +222,16 @@ def _compute_degraded_entry_sources(  # noqa: C901
     max_avg_hold_seconds: float,
 ) -> set[str]:
     """Returns signal sources that recently underperform with short-hold churn."""
-    if df.empty:
+    recent_window = _source_screening_window(df, window)
+    if recent_window is None:
         return set()
-
-    required_columns = {"action", "pnl_base"}
-    if not required_columns.issubset(df.columns):
-        return set()
-
-    sells = df.loc[
-        df["action"].fillna("").astype(str).str.lower() == "sell"
-    ].copy()
-    if sells.empty:
-        return set()
-
-    recent_window = sells.tail(max(1, int(window))).copy()
-    if recent_window.empty:
-        return set()
-
-    recent_window["signal_source"] = recent_window.get(
-        "signal_source",
-        pd.Series(index=recent_window.index, dtype=object),
-    ).fillna("rules").astype(str).str.lower()
-    recent_window["pnl_base"] = pd.to_numeric(
-        recent_window["pnl_base"], errors="coerce"
-    ).fillna(0.0)
-    recent_window["hold_seconds"] = pd.to_numeric(
-        recent_window.get(
-            "hold_seconds",
-            pd.Series(index=recent_window.index, dtype=float),
-        ),
-        errors="coerce",
-    ).fillna(0.0)
 
     degraded_sources: set[str] = set()
     for source, group in recent_window.groupby("signal_source", dropna=False):
-        if not source:
-            continue
-        if len(group) < max(1, int(min_sells)):
-            continue
-
-        pnl = pd.to_numeric(group["pnl_base"], errors="coerce").fillna(0.0)
-        pnl_sum = float(pnl.sum())
-        if pnl_sum > -float(min_pnl_loss):
-            continue
-
-        gross_profit = float(pnl[pnl > 0].sum())
-        gross_loss = float(-pnl[pnl < 0].sum())
-        profit_factor = (
-            gross_profit / gross_loss) if gross_loss > 0 else 999.0
-        if profit_factor > float(max_profit_factor):
-            continue
-
-        avg_hold_seconds = float(
-            pd.to_numeric(group["hold_seconds"],
-                          errors="coerce").fillna(0.0).mean()
-        )
-        if avg_hold_seconds > float(max_avg_hold_seconds):
+        if not _source_is_degraded(
+            source, group, min_sells, min_pnl_loss, max_profit_factor,
+            max_avg_hold_seconds,
+        ):
             continue
 
         degraded_sources.add(str(source).lower())
