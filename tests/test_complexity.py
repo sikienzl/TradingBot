@@ -73,8 +73,6 @@ EXCEPTIONS: dict[str, int] = {
     "src/export_pnl_metrics.py::read_ai_copilot_usage": 11,
     "src/fill_reconciliation.py::reconcile_journal_fills": 11,
     "src/hailo_runtime.py::HailoModelMetadata.load": 12,
-    "src/journal_guards.py::_compute_degraded_entry_sources": 11,
-    "src/journal_guards.py::_compute_dynamic_lossmaker_entry_pairs": 11,
     "src/market_data.py::fetch_market_data": 11,
     "src/market_observations.py::_valid_rows": 12,
     "src/open_trade_manager.py::manage_open_trades": 12,
