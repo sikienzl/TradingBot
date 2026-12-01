@@ -7,6 +7,18 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Raised the coverage floor from 76 to 77. The three places that carry it moved
+  together: `[tool.coverage.report] fail_under` in `pyproject.toml`,
+  `--cov-fail-under` in the "Run tests" step of `.github/workflows/ci.yml`, and
+  `MIN_COVERAGE_FLOOR` in `tests/test_ci_quality_gates.py`, which pins the first
+  two against each other so they cannot drift. The measured total on `main` is
+  79.18% in both CI matrix jobs (15284 statements + 4654 branch outcomes, 2953
+  statements + 545 partial branches missed) and 80.53% locally, so 77 stays
+  below the observed value in either matrix job while a one-point regression
+  still fails the build. The floor is a ratchet: it is raised as coverage grows
+  and never lowered to absorb a regression. No runtime code, dependency or
+  deployment configuration changed.
+
 - Continued the cyclomatic-complexity ratchet on the AutoResearch signal writer.
   `scripts/update_autoresearch_signal.py` held two pinned hotspots: `main()`
   mixed the argparse contract, path resolution, env overrides, the whole
