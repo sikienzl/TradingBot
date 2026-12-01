@@ -218,7 +218,7 @@ jobs:
           pytest tests/ -v --junitxml=pytest-report.xml \
             --cov=src --cov=scripts --cov-branch \
             --cov-report=term-missing --cov-report=xml \
-            --cov-fail-under=76 | tee pytest-output.txt
+            --cov-fail-under=77 | tee pytest-output.txt
           echo "pytest_exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Upload test artifacts
