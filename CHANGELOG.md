@@ -7,6 +7,59 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the market screening service.
+  `src/market_analysis.py` held two pinned hotspots: `dynamic_excluded_coins()`
+  read the journal, filtered the sells window and applied all four lossmaker
+  thresholds in one body (cc 12), and `select_analysis_coins()` mixed the
+  exclusion, volume and spread gates with the Top-N cut and the open-position
+  append (cc 11). `dynamic_excluded_coins()` is now an orchestrator at
+  complexity 5 over `_lossmaker_journal()` (5), `_recent_lossmaker_sells()` (2)
+  and `_coin_is_lossmaker()` (5); `select_analysis_coins()` is now an
+  orchestrator at complexity 1 over `_filter_coins_by_volume()` (3), which
+  delegates each coin to `_passes_volume_and_spread_gate()` (6), then
+  `_limit_to_top_n_by_volume()` (2) and `_append_open_position_coins()` (4).
+  The module maximum drops from 12 to 6 (`analyze_markets()`, untouched), so
+  both entries are deleted and both `def` lines lose their `# noqa: C901`,
+  taking the ratchet from 25 pinned hotspots to 23. The screening order, every
+  threshold comparison, every log line and every message is unchanged: the
+  journal is still read only when both switches are on, the unreadable-journal
+  warning is still the only log on that path, the recent window is still taken
+  with `tail()` before the sells filter is re-applied, the four lossmaker
+  thresholds still run in the original sequence, and the volume gate, the
+  spread gate (including the missing-spread skip before inference), the Top-N
+  cut and the open-position append still run in that order. The module grows
+  from 194 to 278 lines because the seven helpers add signature and docstring
+  boilerplate only; `tests/test_architecture.py` pins no ceiling for this file,
+  so the complexity ratchet is the bound. The last lossmaker threshold keeps its
+  own guard rather than an inlined negation, so its `if` line carries the
+  module's only non-complexity suppression, `# noqa: SIM103`.
+  Equivalence was proven rather than asserted. Inlining each helper body back at
+  its call site reproduces the old bodies exactly: `dynamic_excluded_coins()`
+  matches its 14 statements and `select_analysis_coins()` its 7, in identical
+  order. The only normalisations the proof needs are the documented refactorings
+  — the `None`/empty-window sentinels of the two journal helpers map back to the
+  original `return set()` exits, the per-coin predicate's `return False`/
+  `return True` map back to `continue` and the original tail statement, and the
+  inverted volume guard `volume < min` maps back to the original nested
+  `volume >= min`. The string-literal inventory (49), the logger-call inventory
+  (9), the four original docstrings and all five original inline comments are
+  unchanged, and the public module API is unchanged. A differential harness over
+  44,928 `dynamic_excluded_coins()` configurations (13 journals — lossmaker,
+  multi-coin, lower-case coin, mixed winners, buy-only, empty, mixed-case exit
+  reason, non-numeric pnl, blank reason, missing file, a directory, wrong
+  columns, unclosed quote — crossed with both switches, six window sizes and
+  every threshold at and past each boundary), 64,800 `select_analysis_coins()`
+  cases (volume/spread grids with `None`, text, NaN, ±inf, boundary and numeric
+  strings, crossed with five Top-N limits, three volume minima, two spread
+  limits, six `extra_coins` shapes and two exclusion sets) and 234
+  `analyze_markets()` runs produced zero mismatches in return value and in the
+  full ordered list of log records. The 30 pre-existing module tests pass
+  unchanged on both the original and the split module, and ten new tests pin
+  each helper's actual behaviour — including that a negative spread is not
+  rejected, that the spread limit is a call argument rather than a config read,
+  and that `_append_open_position_coins()` mutates and returns the same list.
+  The module goes from 30 to 40 tests.
+
 - Continued the cyclomatic-complexity ratchet on the offline historical replay
   tool. `src/historical_backtest.py` held the last two cc-13 hotspots:
   `ReplaySettings.validate()` checked all 24 replay settings in one body, and
