@@ -65,8 +65,6 @@ EXCEPTIONS: dict[str, int] = {
     "cluster-starter/roles/storage/files/inspect_disk.py::inspect": 11,
     "scripts/hailo_compile_onnx.py::main": 11,
     "scripts/public_paper_daily_report.py::log_report": 12,
-    "scripts/update_autoresearch_signal.py::_discover_repo_candidates": 11,
-    "scripts/update_autoresearch_signal.py::main": 12,
     "src/ai_copilot_service.py::can_run_ai_copilot": 12,
     "src/analyze_trade_journal.py::summarize": 12,
     "src/backtesting.py::Backtester.run": 12,

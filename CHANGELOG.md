@@ -7,6 +7,48 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the AutoResearch signal writer.
+  `scripts/update_autoresearch_signal.py` held two pinned hotspots: `main()`
+  mixed the argparse contract, path resolution, env overrides, the whole
+  run-command/read/copy/staleness pipeline, the fallback handler and the report
+  in one body (cc 12), and `_discover_repo_candidates()` mixed the hint list,
+  the shallow dev-folder scan and the de-duplication (cc 11). `main()` is now an
+  orchestrator at complexity 3 over `_build_arg_parser()` (1),
+  `_resolve_signal_paths()` (2), `_resolve_repo_path()` (2),
+  `_resolve_run_options()` (1), `_build_canonical_payload()` (6),
+  `_write_signal_file()` (1) and `_report_signal()` (1), with
+  `_missing_source_help()` (3) owning the discovery help text and
+  `_build_canonical_payload()` keeping the exact try-body pipeline that the
+  original `except` block wrapped. `_discover_repo_candidates()` is now a
+  one-statement wrapper over `_hint_repo_candidates()` (3),
+  `_scan_dev_folder_candidates()` (7) and `_unique_paths()` (3). The module
+  maximum drops from 12 to 7, so both entries are deleted and the two `def`
+  lines lose their `# noqa: C901`, taking the ratchet from 20 pinned hotspots
+  to 18. The module grows from 351 to 430 lines because the helpers add
+  signature and docstring boilerplate only.
+  The pipeline order and every message are unchanged: the missing-source help
+  is still raised before any command runs, the command still runs with
+  `shell=True` in the repo (or repo-root) cwd, the source is still copied
+  verbatim to the output before it is read, the staleness check still fails
+  closed on a missing timestamp, the fallback still replaces the payload with
+  the neutral signal only when `--fallback-neutral` (or its env switch) is set,
+  and the five report lines are byte-identical. Equivalence was proven rather
+  than asserted. Re-inlining every helper body at its call site reproduces the
+  pre-split `main()` and `_discover_repo_candidates()` statement for statement
+  under `ast.dump` — 28 vs 28 and 11 vs 11 statements in identical order — with
+  an unchanged module top-level shape and no string literal lost or added
+  besides docstrings. A differential harness ran the pre-split and split
+  modules side by side over 40 argv/env/source variants (fresh, stale,
+  missing-timestamp, empty, array, invalid-JSON and unwritable sources,
+  succeeding/failing commands, repo-cwd side effects, every env override and
+  both fallback paths) and compared stdout, exception type and message, and
+  every file written: zero mismatches. The 40 new tests in
+  `tests/test_update_autoresearch_signal.py` pin each helper's actual
+  behaviour — including that `_is_stale({}, 180)` is `True`, that the copy step
+  writes the raw source verbatim while canonicalisation happens in memory, that
+  the fallback reason lands in `integration.fallback_reason`, and the exact
+  suggestion list in `_suggest_commands()`.
+
 - Continued the cyclomatic-complexity ratchet on the open-position sweep.
   `src/open_trade_manager.py::manage_open_trades()` mixed the excursion markers,
   the hold-limit warning, the ATR fallback, the dynamic levels, the exit-reason
