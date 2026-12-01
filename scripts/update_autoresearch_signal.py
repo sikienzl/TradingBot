@@ -9,9 +9,8 @@ from typing import Any
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
-def _discover_repo_candidates() -> list[str]:  # noqa: C901
-    """Returns likely local AutoResearch repository paths."""
-    home = os.path.expanduser("~")
+def _hint_repo_candidates(home: str) -> list[str]:
+    """Returns the fixed AutoResearch locations under ``home`` that already exist."""
     hints = [
         os.path.join(home, "AutoResearch"),
         os.path.join(home, "autoresearch"),
@@ -25,7 +24,11 @@ def _discover_repo_candidates() -> list[str]:  # noqa: C901
     for path in hints:
         if os.path.isdir(path):
             candidates.append(path)
+    return candidates
 
+
+def _scan_dev_folder_candidates(home: str) -> list[str]:
+    """Finds keyword-matched research repos in the common development folders."""
     # Shallow scan in common dev folders to avoid expensive full-home traversal.
     scan_roots = [
         os.path.join(home, "code"),
@@ -33,6 +36,7 @@ def _discover_repo_candidates() -> list[str]:  # noqa: C901
         home,
     ]
     keywords = ("autoresearch", "auto-research", "karpathy")
+    candidates: list[str] = []
     for base in scan_roots:
         if not os.path.isdir(base):
             continue
@@ -45,7 +49,11 @@ def _discover_repo_candidates() -> list[str]:  # noqa: C901
                     candidates.append(entry.path)
         except PermissionError:
             continue
+    return candidates
 
+
+def _unique_paths(candidates: list[str]) -> list[str]:
+    """De-duplicates candidate paths while preserving their discovery order."""
     # De-duplicate while preserving order.
     seen = set()
     unique = []
@@ -56,6 +64,14 @@ def _discover_repo_candidates() -> list[str]:  # noqa: C901
         seen.add(norm)
         unique.append(norm)
     return unique
+
+
+def _discover_repo_candidates() -> list[str]:
+    """Returns likely local AutoResearch repository paths."""
+    home = os.path.expanduser("~")
+    candidates = _hint_repo_candidates(home)
+    candidates.extend(_scan_dev_folder_candidates(home))
+    return _unique_paths(candidates)
 
 
 def _suggest_commands(repo_path: str, output_path: str) -> list[str]:
@@ -214,7 +230,8 @@ def _build_neutral_payload(reason: str = "") -> dict[str, Any]:
     return out
 
 
-def main() -> None:  # noqa: C901
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Builds the command-line interface of the AutoResearch signal writer."""
     parser = argparse.ArgumentParser(
         description="Run AutoResearch and write canonical signal JSON for model features."
     )
@@ -259,65 +276,125 @@ def main() -> None:  # noqa: C901
         default="",
         help="Optional custom reason string persisted in fallback metadata.",
     )
-    args = parser.parse_args()
+    return parser
 
+
+def _resolve_signal_paths(args: argparse.Namespace) -> tuple[str, str]:
+    """Resolves the canonical output path and the source JSON path for one run."""
     output_path = os.path.join(ROOT_DIR, args.output) if not os.path.isabs(
         args.output) else args.output
     source_path_arg = args.source.strip()
     source_path = source_path_arg or output_path
     if source_path_arg and not os.path.isabs(source_path_arg):
         source_path = os.path.join(ROOT_DIR, source_path_arg)
+    return output_path, source_path
 
+
+def _resolve_repo_path(args: argparse.Namespace) -> str:
+    """Resolves the optional AutoResearch repository path from flag or environment."""
     repo_path = args.repo_path.strip() or os.getenv(
         "AUTORESEARCH_REPO_PATH", "").strip()
     if repo_path and not os.path.isabs(repo_path):
         repo_path = os.path.join(ROOT_DIR, repo_path)
+    return repo_path
 
+
+def _resolve_run_options(args: argparse.Namespace) -> tuple[str, bool, str]:
+    """Resolves the AutoResearch command and the neutral-fallback options for one run."""
     command = args.command.strip() or os.getenv("AUTORESEARCH_CMD", "").strip()
     fallback_neutral = args.fallback_neutral or _env_bool(
         "AUTORESEARCH_WRITE_NEUTRAL_FALLBACK", False)
     fallback_reason = args.fallback_reason.strip() or os.getenv(
         "AUTORESEARCH_FALLBACK_REASON", "").strip()
+    return command, fallback_neutral, fallback_reason
+
+
+def _missing_source_help(repo_path: str, source_path: str) -> str:
+    """Builds the actionable error text for a run without command and without source JSON."""
+    candidate_repos = [
+        repo_path] if repo_path else _discover_repo_candidates()
+    help_lines = [
+        "No AutoResearch command configured and no source JSON found.",
+        "Set AUTORESEARCH_CMD or pass --command.",
+    ]
+    if candidate_repos:
+        chosen = os.path.abspath(candidate_repos[0])
+        help_lines.append(f"Candidate repo: {chosen}")
+        help_lines.append("Try one of these commands:")
+        for cmd in _suggest_commands(chosen, source_path):
+            help_lines.append(f"  - {cmd}")
+    else:
+        help_lines.append(
+            "No local AutoResearch repo candidate found. Clone it first, then set AUTORESEARCH_CMD."
+        )
+    return "\n".join(help_lines)
+
+
+def _build_canonical_payload(
+    args: argparse.Namespace,
+    output_path: str,
+    source_path: str,
+    repo_path: str,
+    command: str,
+) -> dict[str, Any]:
+    """Runs the configured command, reads the source JSON and builds the canonical payload."""
+    if not command and not os.path.exists(source_path):
+        raise RuntimeError(_missing_source_help(repo_path, source_path))
+
+    if command:
+        run_cwd = os.path.abspath(repo_path) if repo_path else ROOT_DIR
+        _run_command(command=command, cwd=run_cwd)
+
+    if not os.path.exists(source_path):
+        raise FileNotFoundError(
+            f"Research source JSON not found: {source_path}")
+
+    if source_path != output_path:
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        shutil.copyfile(source_path, output_path)
+
+    payload = _load_json(output_path)
+    if _is_stale(payload, args.max_age_minutes) and not args.allow_stale:
+        raise RuntimeError(
+            "Research payload is stale. Increase --max-age-minutes or pass --allow-stale."
+        )
+
+    return _build_output_payload(payload)
+
+
+def _write_signal_file(output_path: str, canonical_payload: dict[str, Any]) -> None:
+    """Persists the canonical signal JSON for the local train/predict readers."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(canonical_payload, f, ensure_ascii=True, indent=2)
+
+
+def _report_signal(output_path: str, canonical_payload: dict[str, Any]) -> None:
+    """Prints the operator-facing summary of the written signal."""
+    features = canonical_payload.get("normalized_features", {})
+    print("AutoResearch signal updated")
+    print(f"Output: {output_path}")
+    print(f"Sentiment: {features.get('research_sentiment_score', 0.0):.3f}")
+    print(f"Confidence: {features.get('research_confidence', 0.0):.3f}")
+    print(f"Risk: {features.get('research_risk_score', 0.0):.3f}")
+
+
+def main() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    output_path, source_path = _resolve_signal_paths(args)
+    repo_path = _resolve_repo_path(args)
+    command, fallback_neutral, fallback_reason = _resolve_run_options(args)
 
     try:
-        if not command and not os.path.exists(source_path):
-            candidate_repos = [
-                repo_path] if repo_path else _discover_repo_candidates()
-            help_lines = [
-                "No AutoResearch command configured and no source JSON found.",
-                "Set AUTORESEARCH_CMD or pass --command.",
-            ]
-            if candidate_repos:
-                chosen = os.path.abspath(candidate_repos[0])
-                help_lines.append(f"Candidate repo: {chosen}")
-                help_lines.append("Try one of these commands:")
-                for cmd in _suggest_commands(chosen, source_path):
-                    help_lines.append(f"  - {cmd}")
-            else:
-                help_lines.append(
-                    "No local AutoResearch repo candidate found. Clone it first, then set AUTORESEARCH_CMD."
-                )
-            raise RuntimeError("\n".join(help_lines))
-
-        if command:
-            run_cwd = os.path.abspath(repo_path) if repo_path else ROOT_DIR
-            _run_command(command=command, cwd=run_cwd)
-
-        if not os.path.exists(source_path):
-            raise FileNotFoundError(
-                f"Research source JSON not found: {source_path}")
-
-        if source_path != output_path:
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            shutil.copyfile(source_path, output_path)
-
-        payload = _load_json(output_path)
-        if _is_stale(payload, args.max_age_minutes) and not args.allow_stale:
-            raise RuntimeError(
-                "Research payload is stale. Increase --max-age-minutes or pass --allow-stale."
-            )
-
-        canonical_payload = _build_output_payload(payload)
+        canonical_payload = _build_canonical_payload(
+            args,
+            output_path,
+            source_path,
+            repo_path,
+            command,
+        )
     except (
         OSError,
         UnicodeError,
@@ -335,16 +412,8 @@ def main() -> None:  # noqa: C901
         print("AutoResearch unavailable, writing neutral fallback signal.")
         print(f"Reason: {reason}")
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(canonical_payload, f, ensure_ascii=True, indent=2)
-
-    features = canonical_payload.get("normalized_features", {})
-    print("AutoResearch signal updated")
-    print(f"Output: {output_path}")
-    print(f"Sentiment: {features.get('research_sentiment_score', 0.0):.3f}")
-    print(f"Confidence: {features.get('research_confidence', 0.0):.3f}")
-    print(f"Risk: {features.get('research_risk_score', 0.0):.3f}")
+    _write_signal_file(output_path, canonical_payload)
+    _report_signal(output_path, canonical_payload)
 
 
 if __name__ == "__main__":
