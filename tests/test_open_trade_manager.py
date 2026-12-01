@@ -17,6 +17,12 @@ import pytest
 from src.open_trade_manager import (
     OpenTradeContext,
     OpenTradeHooks,
+    _atr_or_fallback,
+    _attempt_exit,
+    _position_levels,
+    _record_trade_excursions,
+    _resolve_exit_reason,
+    _warn_position_hold_limit,
     manage_open_trades,
 )
 
@@ -547,3 +553,197 @@ def test_sweep_visits_every_position_and_removes_only_exits() -> None:
     assert portfolio.removed == ["BTCUSD", "SOLUSD"]
     assert list(portfolio.open_trades) == ["ETHUSD"]
     assert portfolio.save_state_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Extracted sweep helpers
+# ---------------------------------------------------------------------------
+
+def test_record_trade_excursions_reports_no_change_when_markers_already_wide() -> None:
+    trade = {"buy_price": 100.0, "peak_price": 110.0, "trough_price": 90.0}
+
+    moved = _record_trade_excursions(trade, 100.0, 105.0)
+
+    assert moved is False
+    assert trade["peak_price"] == 110.0
+    assert trade["trough_price"] == 90.0
+
+
+def test_record_trade_excursions_writes_both_markers_and_reports_move() -> None:
+    trade: dict[str, Any] = {"buy_price": 100.0}
+
+    moved = _record_trade_excursions(trade, 100.0, 97.0)
+
+    assert moved is True
+    assert trade["peak_price"] == 100.0
+    assert trade["trough_price"] == 97.0
+
+
+def _caplog_records(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records]
+
+
+def test_warn_position_hold_limit_message_fields(caplog: pytest.LogCaptureFixture) -> None:
+    trade = _trade(age_seconds=90.0)
+    with caplog.at_level(logging.WARNING, logger="src.open_trade_manager"):
+        _warn_position_hold_limit("BTCUSD", trade, 60, 0.25)
+
+    message = _caplog_records(caplog)[0]
+    assert message.startswith("Position hold limit reached: coin=BTCUSD")
+    assert "limit_seconds=60" in message
+    assert "overdue_seconds=30.0" in message
+    assert "atr_fetch_seconds=0.2" in message  # %.1f of 0.25
+    assert "not at an exact deadline" in message
+
+
+@pytest.mark.parametrize(
+    "max_hold_seconds,age_seconds",
+    [(0, 90.0), (120, 90.0)],
+)
+def test_warn_position_hold_limit_stays_silent_below_limit(
+    caplog: pytest.LogCaptureFixture,
+    max_hold_seconds: int,
+    age_seconds: float,
+) -> None:
+    trade = _trade(age_seconds=age_seconds)
+    with caplog.at_level(logging.WARNING, logger="src.open_trade_manager"):
+        _warn_position_hold_limit("BTCUSD", trade, max_hold_seconds, 0.1)
+
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "atr,expected",
+    [
+        (math.nan, 2.0),
+        (0.0, 2.0),
+        (2.5, 2.5),
+        (float("inf"), float("inf")),
+    ],
+)
+def test_atr_or_fallback_substitutes_two_percent_of_price(atr: float, expected: float) -> None:
+    assert _atr_or_fallback(atr, 100.0) == expected
+
+
+def test_position_levels_returns_stop_take_profit_and_partial_levels() -> None:
+    config = _Config(atr_stop_mult=2.0, atr_tp_mult=3.0,
+                     partial_take_profit_atr_mult=1.0)
+    trade = {"buy_price": 100.0}
+
+    stop, take_profit, partial = _position_levels(config, trade, 100.0, 105.0, 2.0)
+
+    assert (stop, take_profit, partial) == (96.0, 106.0, 102.0)
+    assert trade["peak_price"] == 105.0
+
+
+def test_position_levels_uses_current_price_when_buy_price_is_missing() -> None:
+    config = _Config()
+
+    stop, take_profit, partial = _position_levels(config, {}, 0.0, 42.0, 2.0)
+
+    assert stop == 42.0
+    assert (take_profit, partial) == (6.0, 3.0)  # atr_tp_mult 3.0 / partial 1.5
+
+
+def test_attempt_exit_without_reason_does_not_sell() -> None:
+    portfolio = _PortfolioStub({"BTCUSD": _trade()})
+    executor = _ExecutorStub()
+
+    assert _attempt_exit(portfolio, executor, "BTCUSD", 1.0, 100.0, 2.0, None) is False
+    assert executor.calls == []
+
+
+def test_attempt_exit_sells_and_confirms_removal(caplog: pytest.LogCaptureFixture) -> None:
+    portfolio = _PortfolioStub({"BTCUSD": _trade(amount_coin=2.0)})
+    executor = _ExecutorStub(result=True)
+
+    with caplog.at_level(logging.INFO, logger="src.open_trade_manager"):
+        removed = _attempt_exit(portfolio, executor, "BTCUSD", 2.0, 95.0, 2.0, "STOP")
+
+    assert removed is True
+    assert executor.calls == [("BTCUSD", "sell", 95.0, 190.0)]
+    assert executor.kwargs[0] == {"atr": 2.0, "reason": "STOP"}
+    assert "STOP \u2192 Verkauf BTCUSD @ 95.0000" in caplog.text
+
+
+def test_attempt_exit_keeps_position_when_sell_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    portfolio = _PortfolioStub({"BTCUSD": _trade(amount_coin=2.0)})
+    executor = _ExecutorStub(result=False)
+
+    with caplog.at_level(logging.WARNING, logger="src.open_trade_manager"):
+        removed = _attempt_exit(portfolio, executor, "BTCUSD", 2.0, 95.0, 2.0, "STOP")
+
+    assert removed is False
+    assert "Exit sell failed for BTCUSD; retaining the position for retry." in caplog.text
+
+
+@pytest.mark.parametrize(
+    "remaining_amount,expected",
+    [
+        (2.0, True),
+        (2.0 - 1e-13, True),
+        (2.0 - 1e-9, False),
+        (0.0, False),
+    ],
+)
+def test_attempt_exit_partial_fill_tolerance(
+    remaining_amount: float,
+    expected: bool,
+) -> None:
+    portfolio = _PortfolioStub({"BTCUSD": _trade(amount_coin=2.0)})
+    executor = _ExecutorStub(
+        result=True,
+        side_effect=lambda *_args, **_kwargs: portfolio.open_trades["BTCUSD"].update(
+            amount_coin=remaining_amount),
+    )
+
+    assert _attempt_exit(portfolio, executor, "BTCUSD", 2.0, 95.0, 2.0, "STOP") is expected
+
+
+def test_attempt_exit_accepts_position_that_disappeared_from_journal() -> None:
+    portfolio = _PortfolioStub({"BTCUSD": _trade(amount_coin=2.0)})
+    executor = _ExecutorStub(
+        result=True,
+        side_effect=lambda *_args, **_kwargs: portfolio.open_trades.pop("BTCUSD"),
+    )
+
+    assert _attempt_exit(portfolio, executor, "BTCUSD", 2.0, 95.0, 2.0, "STOP") is True
+
+
+def test_resolve_exit_reason_keeps_earlier_reason_when_core_stays_quiet() -> None:
+    config = _Config(atr_tp_mult=50.0,
+                     partial_take_profit_remainder_max_hold_seconds=30)
+    trade = _trade(age_seconds=90.0, partial_tp_timestamp=datetime.now() - timedelta(seconds=60))
+
+    reason = _resolve_exit_reason(
+        config, None, "BTCUSD", trade, True, trade["partial_tp_timestamp"],
+        103.0, 96.0, 200.0, 0, 90.0, 3.0, {"BTCUSD": {"recommendation": "HOLD"}},
+    )
+
+    assert reason is not None and reason.startswith("\u23f1\ufe0f PARTIAL-TP-REMAINDER-TIMEOUT")
+
+
+def test_resolve_exit_reason_core_chain_overrides_earlier_reason() -> None:
+    config = _Config(atr_tp_mult=50.0)
+    trade = _trade(age_seconds=90.0)
+
+    reason = _resolve_exit_reason(
+        config, "\u23f1\ufe0f PRESET", "BTCUSD", trade, False, None,
+        95.0, 96.0, 200.0, 0, 90.0, -5.0, None,
+    )
+
+    assert reason == "\U0001f6a8 ATR-STOP-LOSS (Stop: 96.0000)"
+
+
+def test_resolve_exit_reason_returns_none_when_no_rule_matches() -> None:
+    config = _Config(atr_tp_mult=50.0)
+    trade = _trade(age_seconds=90.0)
+
+    reason = _resolve_exit_reason(
+        config, None, "BTCUSD", trade, False, None,
+        103.0, 96.0, 200.0, 0, 90.0, 3.0, {"BTCUSD": {"recommendation": "HOLD"}},
+    )
+
+    assert reason is None

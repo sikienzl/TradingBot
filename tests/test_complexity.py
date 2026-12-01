@@ -75,7 +75,6 @@ EXCEPTIONS: dict[str, int] = {
     "src/hailo_runtime.py::HailoModelMetadata.load": 12,
     "src/market_data.py::fetch_market_data": 11,
     "src/market_observations.py::_valid_rows": 12,
-    "src/open_trade_manager.py::manage_open_trades": 12,
     "src/public_market_recorder.py::PublicMarketRecorder._record_candles": 12,
     "src/train_hailo_model.py::prepare_hailo_data": 11,
     "src/train_hailo_model.py::train_and_export": 12,

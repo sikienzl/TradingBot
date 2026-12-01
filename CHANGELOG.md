@@ -7,6 +7,51 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the open-position sweep.
+  `src/open_trade_manager.py::manage_open_trades()` mixed the excursion markers,
+  the hold-limit warning, the ATR fallback, the dynamic levels, the exit-reason
+  chain and the sell/retry bookkeeping in one body (cc 12, pinned). It is now an
+  orchestrator at complexity 8 over six helpers: `_record_trade_excursions()` (1)
+  refreshes the peak/trough markers and reports whether they moved,
+  `_warn_position_hold_limit()` (2) owns the overdue-position warning,
+  `_atr_or_fallback()` (2) applies the flat 2 % substitute for a missing ATR,
+  `_position_levels()` (1) returns the stop-loss/take-profit/partial-TP triple,
+  `_resolve_exit_reason()` (1) runs the four-step precedence chain and
+  `_attempt_exit()` (4) sells and decides whether the position may leave the
+  journal. The module maximum drops from 12 to 8, so the entry is deleted and the
+  `def` line loses its `# noqa: C901`, taking the ratchet from 21 pinned hotspots
+  to 20. The module grows from 182 to 279 lines because the six helpers add
+  signature and docstring boilerplate only; `tests/test_architecture.py` pins no
+  ceiling for this file, so the complexity ratchet is the bound.
+  The sweep order, every threshold and every log line is unchanged: market data
+  is still probed before the ATR fetch, the excursion markers are still written
+  before the PnL maths, the hold-limit warning is still emitted after the ATR
+  fetch and never decides the exit, the partial take-profit still short-circuits
+  the rest of the loop for that coin, the exit-reason chain still stops at the
+  partial-TP remainder before the reversal, uptrend and core checks, and a failed
+  sell still keeps the position for retry — including the partial-fill rule that
+  only removes a position whose remaining `amount_coin` is within `1e-12` of the
+  original. `excursions_updated` still gates the single dry-run `save_state()`.
+  Equivalence was proven rather than asserted. Re-inlining each helper body at
+  its call site reproduces the original orchestrator exactly: 8 statements in and
+  out, in identical order, with the same 5 logger call sites, the same 38 string
+  literals (26 distinct) and an unchanged module API and import block. A
+  differential harness ran the pre-split and split modules side by side over a
+  439,318-case grid (19 configs x 10 trade shapes x 6 prices x 4 ATR values x 6
+  signals x 2 sell results x 2 paper modes x 4 executor side effects, plus the
+  missing-market-data and multi-coin sweeps), sampled to 60,000 cases, and
+  compared the return value, exception chain, full log-record sequence, trade
+  dictionary mutations, `remove_trade`/`save_state` sequences and the
+  executor/ATR call arguments: zero mismatches, with 47 distinct exit reasons
+  and both the returned and raised outcomes exercised. The 23 pre-existing sweep
+  tests pass unchanged, and 22 new tests in `tests/test_open_trade_manager.py`
+  pin each helper's actual behaviour — including that an unchanged excursion
+  window returns `False` while still writing both keys, that the hold-limit
+  warning rounds the ATR fetch seconds to one decimal, that `inf` passes through
+  the ATR fallback while NaN and 0 do not, the exact level tuple order, the
+  `1e-12` partial-fill tolerance in both directions, and that a position which
+  vanished from the journal counts as exited.
+
 - Continued the cyclomatic-complexity ratchet on the journal guard helpers.
   `src/journal_guards.py` held two pinned hotspots: `_compute_dynamic_lossmaker_entry_pairs()`
   mixed the journal contract check, the sells window, the column coercions and
