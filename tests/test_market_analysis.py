@@ -14,6 +14,13 @@ from typing import Any
 import pytest
 
 from src.market_analysis import (
+    _append_open_position_coins,
+    _coin_is_lossmaker,
+    _filter_coins_by_volume,
+    _limit_to_top_n_by_volume,
+    _lossmaker_journal,
+    _passes_volume_and_spread_gate,
+    _recent_lossmaker_sells,
     analyze_markets,
     dynamic_excluded_coins,
     select_analysis_coins,
@@ -455,3 +462,200 @@ def test_analyze_markets_includes_extra_coins_for_open_positions(
         config, lambda: set(), _analyze_coin, market_data, extra_coins=["SUI"])
     assert analysed == ["BTC", "SUI"]
     assert set(analysis) == {"BTC", "SUI"}
+
+
+# ---------------------------------------------------------------------------
+# stage helpers behind dynamic_excluded_coins
+# ---------------------------------------------------------------------------
+def test_lossmaker_journal_is_off_without_either_switch(tmp_path):
+    for enabled, journal_on in ((False, True), (True, False)):
+        config = _lossmaker_config(
+            tmp_path,
+            dynamic_lossmaker_exclusion_enabled=enabled,
+            performance_log_enabled=journal_on,
+        )
+        assert _lossmaker_journal(config) is None
+
+
+def test_lossmaker_journal_reads_a_usable_journal(tmp_path):
+    config = _lossmaker_config(tmp_path)
+    df = _lossmaker_journal(config)
+    assert df is not None
+    assert len(df) == 3
+    assert {"action", "coin", "pnl_base", "reason"}.issubset(df.columns)
+
+
+def test_lossmaker_journal_rejects_unusable_journals(tmp_path, monkeypatch):
+    records = _capture(monkeypatch)
+    unreadable = _Config(
+        dynamic_lossmaker_exclusion_enabled=True,
+        performance_log_enabled=True,
+        performance_log_file=str(tmp_path),
+    )
+    assert _lossmaker_journal(unreadable) is None
+    assert len(records) == 1
+    assert records[0][0] == logging.WARNING
+
+    missing = _Config(
+        dynamic_lossmaker_exclusion_enabled=True,
+        performance_log_enabled=True,
+        performance_log_file=str(tmp_path / "nope.csv"),
+    )
+    assert _lossmaker_journal(missing) is None
+
+    path = tmp_path / "badcols.csv"
+    path.write_text("coin,action\nSUI,sell\n", encoding="utf-8")
+    bad_columns = _Config(
+        dynamic_lossmaker_exclusion_enabled=True,
+        performance_log_enabled=True,
+        performance_log_file=str(path),
+    )
+    assert _lossmaker_journal(bad_columns) is None
+
+    empty = _Config(
+        dynamic_lossmaker_exclusion_enabled=True,
+        performance_log_enabled=True,
+        performance_log_file=_journal(tmp_path, [], name="empty.csv"),
+    )
+    assert _lossmaker_journal(empty) is None
+    # Only the unreadable journal logs; the other rejections are silent.
+    assert len(records) == 1
+
+
+def _sells(config, window=None):
+    df = _lossmaker_journal(config)
+    assert df is not None
+    return _recent_lossmaker_sells(df, config.dynamic_lossmaker_window
+                                   if window is None else window)
+
+
+def test_recent_lossmaker_sells_keeps_only_sells_inside_the_window(tmp_path):
+    config = _lossmaker_config(
+        tmp_path,
+        rows=[
+            SELL_TIMEOUT.format(idx=1, pnl=-0.0020),
+            "2026-05-20T10:09:00,9,BTC,buy,1,1,1,0.01,0.2,60,rules,,BUY,ENTRY,true",
+            SELL_TIMEOUT.format(idx=2, pnl=-0.0015),
+        ],
+    )
+    sells = _sells(config)
+    assert len(sells) == 2
+    assert set(sells["coin"]) == {"SUI"}
+    # The window keeps the newest rows, so the oldest sell drops out first.
+    assert len(_sells(config, window=1)) == 1
+    assert _sells(config, window=0).empty
+
+
+def test_coin_is_lossmaker_gate_boundaries(tmp_path):
+    config = _lossmaker_config(tmp_path)
+    group = next(iter(_sells(config).groupby("coin", dropna=True)))[1]
+    assert _coin_is_lossmaker(group, config) is True
+
+    for override, expected in (
+        ({"dynamic_lossmaker_min_sells": 4}, False),
+        ({"dynamic_lossmaker_min_pnl_loss": 0.01}, False),
+        ({"dynamic_lossmaker_min_pnl_loss": 0.0}, True),
+        ({"dynamic_lossmaker_max_win_rate_pct": 0.0}, True),
+        ({"dynamic_lossmaker_min_max_hold_exit_ratio": 1.0}, True),
+    ):
+        assert _coin_is_lossmaker(group, _lossmaker_config(tmp_path, **override)) is expected
+
+
+def test_coin_is_lossmaker_needs_max_hold_exits(tmp_path):
+    group = next(iter(_sells(_lossmaker_config(
+        tmp_path,
+        rows=[row.replace("MAX-HOLD-TIME reached (420s >= 420s)",
+                          "ATR-TAKE-PROFIT")
+              for row in _lossmaker_rows()],
+    )).groupby("coin", dropna=True)))[1]
+    assert _coin_is_lossmaker(group, _Config()) is False
+
+
+# ---------------------------------------------------------------------------
+# stage helpers behind select_analysis_coins
+# ---------------------------------------------------------------------------
+def test_volume_and_spread_gate_rejections(monkeypatch: pytest.MonkeyPatch):
+    config = _Config(min_volume_base=100.0, excluded_coins={"LUNA"})
+    records = _capture(monkeypatch)
+    ok = {"price": 1.0, "volume": 100.0, "spread_bps": 99.5}
+
+    assert _passes_volume_and_spread_gate("BTC", ok, config, set(), 0.0) is True
+    # Exactly at the volume minimum the coin still passes.
+    assert _passes_volume_and_spread_gate(
+        "BTC", {"volume": 100.0}, config, set(), 0.0) is True
+    assert _passes_volume_and_spread_gate(
+        "DOGE", {"volume": 99.0}, config, set(), 0.0) is False
+    assert _passes_volume_and_spread_gate("LUNA", ok, config, set(), 0.0) is False
+    assert _passes_volume_and_spread_gate("SUI", ok, config, {"SUI"}, 0.0) is False
+    # The caller supplies the spread limit, so config is not consulted here.
+    assert _passes_volume_and_spread_gate(
+        "BTC", {"volume": 500.0}, _Config(min_volume_base=0.0,
+                                          max_entry_spread_bps=1.0),
+        set(), 0.0) is True
+
+    for spread in (None, "abc"):
+        assert _passes_volume_and_spread_gate(
+            "BTC", {"volume": 500.0, "spread_bps": spread},
+            _Config(), set(), 100.0) is False
+    for spread in (float("nan"), float("inf"), 125.0):
+        assert _passes_volume_and_spread_gate(
+            "BTC", {"volume": 500.0, "spread_bps": spread},
+            _Config(), set(), 100.0) is False
+    # A negative spread is finite and below the limit, so it is not rejected.
+    assert _passes_volume_and_spread_gate(
+        "BTC", {"volume": 500.0, "spread_bps": -1.0}, _Config(), set(), 100.0) is True
+    assert _passes_volume_and_spread_gate(
+        "BTC", {"volume": 500.0, "spread_bps": 100.0}, _Config(), set(), 100.0) is True
+    assert _passes_volume_and_spread_gate(
+        "BTC", {"volume": 500.0, "spread_bps": "120.5"}, _Config(), set(), 200.0) is True
+    assert any("spread is unavailable" in message for _level, message in records)
+    assert any("exceeds 100.00 bps" in message for _level, message in records)
+
+
+def test_filter_coins_by_volume_logs_the_gate_result(monkeypatch: pytest.MonkeyPatch):
+    config = _Config(min_volume_base=100.0, excluded_coins={"LUNA"})
+    records = _capture(monkeypatch)
+    market_data = {
+        "BTC": {"price": 1.0, "volume": 500.0},
+        "DOGE": {"price": 1.0, "volume": 99.0},
+        "LUNA": {"price": 1.0, "volume": 400.0},
+        "SUI": {"price": 1.0, "volume": 300.0},
+    }
+    assert _filter_coins_by_volume(config, market_data, {"SUI"}) == ["BTC"]
+    assert (
+        logging.INFO,
+        "Coins filtered by volume (100 EUR minimum): 1",
+    ) in records
+
+
+def test_limit_to_top_n_reports_both_branches(monkeypatch: pytest.MonkeyPatch):
+    market_data = {
+        "ADA": {"volume": 100.0},
+        "BTC": {"volume": 900.0},
+        "ETH": {"volume": 500.0},
+    }
+    records = _capture(monkeypatch)
+    assert _limit_to_top_n_by_volume(
+        _Config(top_n_for_analysis=2), market_data, ["ADA", "BTC", "ETH"]) == [
+            "BTC", "ETH"]
+    assert (
+        logging.INFO,
+        "Running detailed analysis for top 2 coins (by volume).",
+    ) in records
+    assert _limit_to_top_n_by_volume(
+        _Config(top_n_for_analysis=3), market_data, ["ADA", "BTC", "ETH"]) == [
+            "ADA", "BTC", "ETH"]
+    assert (
+        logging.INFO,
+        "Running detailed analysis for all 3 high-volume coins.",
+    ) in records
+
+
+def test_append_open_position_coins_mutates_and_returns_the_same_list():
+    market_data = {"BTC": {"volume": 900.0}, "SUI": {"volume": 10.0}}
+    selected = ["BTC"]
+    result = _append_open_position_coins(market_data, selected, ["SUI", "BTC", "DOGE"])
+    assert result is selected
+    assert selected == ["BTC", "SUI"]
+    assert _append_open_position_coins(market_data, selected, None) is selected
+    assert _append_open_position_coins(market_data, selected, []) == ["BTC", "SUI"]
