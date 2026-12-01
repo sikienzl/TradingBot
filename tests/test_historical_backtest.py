@@ -4,6 +4,10 @@ import pytest
 from src.historical_backtest import (
     HistoricalRuleBacktester,
     ReplaySettings,
+    _drop_incomplete_candles,
+    _normalize_ohlcv_columns,
+    _require_ohlcv_columns,
+    _validate_ohlcv_candles,
     load_ohlcv,
 )
 from src.strategy_rules import rule_recommendation
@@ -186,3 +190,138 @@ def test_load_ohlcv_rejects_duplicate_rows(tmp_path):
 
     with pytest.raises(ValueError, match="duplicate"):
         load_ohlcv(path, ReplaySettings())
+
+
+def _valid_frame() -> pd.DataFrame:
+    return pd.DataFrame([
+        {"timestamp": "2026-01-01T00:00:00Z", "coin": " ada ", "open": 1.0,
+         "high": 1.2, "low": 0.9, "close": 1.1, "volume": 100.0},
+        {"timestamp": "2026-01-01T01:00:00Z", "coin": "XLM", "open": 2.0,
+         "high": 2.2, "low": 1.9, "close": 2.1, "volume": 200.0},
+    ])
+
+
+def test_require_ohlcv_columns_lists_every_missing_column_sorted():
+    frame = _valid_frame().drop(columns=["volume", "coin"])
+
+    with pytest.raises(ValueError, match="coin, volume"):
+        _require_ohlcv_columns(frame)
+
+    assert _require_ohlcv_columns(_valid_frame()) == {
+        "timestamp", "coin", "open", "high", "low", "close", "volume",
+    }
+
+
+def test_normalize_ohlcv_columns_coerces_timestamps_coins_and_numbers():
+    frame = _valid_frame()
+
+    normalized = _normalize_ohlcv_columns(frame)
+
+    assert normalized["timestamp"].dt.tz is not None
+    assert list(normalized["coin"]) == ["ADA", "XLM"]
+    assert normalized["close"].dtype == "float64"
+
+
+def test_normalize_ohlcv_columns_rejects_bad_rows():
+    bad_timestamp = _valid_frame()
+    bad_timestamp.loc[0, "timestamp"] = "not-a-date"
+    with pytest.raises(ValueError, match="invalid timestamps"):
+        _normalize_ohlcv_columns(bad_timestamp)
+
+    blank_coin = _valid_frame()
+    blank_coin.loc[1, "coin"] = "   "
+    with pytest.raises(ValueError, match="coin symbols must not be empty"):
+        _normalize_ohlcv_columns(blank_coin)
+
+    non_numeric = _valid_frame()
+    non_numeric["close"] = non_numeric["close"].astype(object)
+    non_numeric.loc[0, "close"] = "abc"
+    with pytest.raises(ValueError, match="invalid numeric values"):
+        _normalize_ohlcv_columns(non_numeric)
+
+
+def test_validate_ohlcv_candles_rejects_impossible_candles():
+    zero_price = _valid_frame()
+    zero_price.loc[0, "close"] = 0.0
+    with pytest.raises(ValueError, match="prices must be greater than zero"):
+        _validate_ohlcv_candles(_normalize_ohlcv_columns(zero_price))
+
+    negative_volume = _valid_frame()
+    negative_volume.loc[0, "volume"] = -1.0
+    with pytest.raises(ValueError, match="volume must be non-negative"):
+        _validate_ohlcv_candles(_normalize_ohlcv_columns(negative_volume))
+
+    high_below_low = _valid_frame()
+    high_below_low.loc[0, "high"] = 0.5
+    with pytest.raises(ValueError, match="high is lower than another price"):
+        _validate_ohlcv_candles(_normalize_ohlcv_columns(high_below_low))
+
+    low_above_high = _valid_frame()
+    # open/close stay below the low, so the high check passes and the low
+    # check is the one that rejects the candle.
+    low_above_high.loc[0, "high"] = 2.0
+    low_above_high.loc[0, "low"] = 1.5
+    with pytest.raises(ValueError, match="low is higher than another price"):
+        _validate_ohlcv_candles(_normalize_ohlcv_columns(low_above_high))
+
+    assert _validate_ohlcv_candles(_normalize_ohlcv_columns(_valid_frame())) is None
+
+
+def test_drop_incomplete_candles_sorts_and_drops_running_period():
+    frame = pd.DataFrame([
+        {"timestamp": "2026-01-01T01:00:00Z", "coin": "XLM", "open": 2.0,
+         "high": 2.2, "low": 1.9, "close": 2.1, "volume": 200.0},
+        {"timestamp": "2026-01-01T00:00:00Z", "coin": "ADA", "open": 1.0,
+         "high": 1.2, "low": 0.9, "close": 1.1, "volume": 100.0},
+        {"timestamp": "2026-01-01T00:00:00Z", "coin": "XLM", "open": 3.0,
+         "high": 3.2, "low": 2.9, "close": 3.1, "volume": 300.0},
+    ])
+
+    kept = _drop_incomplete_candles(
+        _normalize_ohlcv_columns(frame), ReplaySettings(timeframe_seconds=3600)
+    )
+
+    assert list(kept["timestamp"]) == [
+        pd.Timestamp("2026-01-01T00:00:00Z"),
+        pd.Timestamp("2026-01-01T00:00:00Z"),
+        pd.Timestamp("2026-01-01T01:00:00Z"),
+    ]
+    assert list(kept["coin"]) == ["ADA", "XLM", "XLM"]
+
+    now = pd.Timestamp.now(tz="UTC")
+    running = _valid_frame()
+    running["timestamp"] = now
+    with pytest.raises(ValueError, match="No completed OHLCV candles remain"):
+        _drop_incomplete_candles(
+            _normalize_ohlcv_columns(running), ReplaySettings(timeframe_seconds=3600)
+        )
+
+
+def test_validate_setting_groups_raise_their_own_messages():
+    settings = ReplaySettings()
+    assert settings.validate() is None
+
+    with pytest.raises(ValueError, match="initial_cash must be greater than zero"):
+        ReplaySettings(initial_cash=0).validate()
+    with pytest.raises(ValueError, match="fee_rate and slippage"):
+        ReplaySettings(fee_rate=1.0).validate()
+    with pytest.raises(ValueError, match="indicator periods and top_n"):
+        ReplaySettings(rsi_period=0).validate()
+    with pytest.raises(ValueError, match="sma_short must be less than sma_long"):
+        ReplaySettings(sma_short=50, sma_long=50).validate()
+    with pytest.raises(ValueError, match="entry score and trade amounts"):
+        ReplaySettings(trade_amount=0).validate()
+    with pytest.raises(ValueError, match="risk_pct must be in the range"):
+        ReplaySettings(risk_pct=1.5).validate()
+    with pytest.raises(ValueError, match="max_open_trades must be positive"):
+        ReplaySettings(max_open_trades=0).validate()
+    with pytest.raises(ValueError, match="cash_reserve_pct must be in the range"):
+        ReplaySettings(cash_reserve_pct=1.0).validate()
+    with pytest.raises(ValueError, match="stop_loss_pct and take_profit_pct"):
+        ReplaySettings(stop_loss_pct=1.0).validate()
+    with pytest.raises(ValueError, match="hold time and timeframe"):
+        ReplaySettings(timeframe_seconds=0).validate()
+    with pytest.raises(ValueError, match="min_volume_base must be non-negative"):
+        ReplaySettings(min_volume_base=-1).validate()
+    with pytest.raises(ValueError, match="recent PnL guard window"):
+        ReplaySettings(recent_pnl_guard_min_trades=0).validate()

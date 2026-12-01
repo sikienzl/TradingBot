@@ -40,17 +40,28 @@ class ReplaySettings:
         "ZEC", "HYPE", "TON", "BTC", "XRP",
     })
 
-    def validate(self) -> None:  # noqa: C901
+    def validate(self) -> None:
+        """Validate every replay setting, cheapest contract first."""
+        self._validate_capital_and_costs()
+        self._validate_indicator_settings()
+        self._validate_position_sizing()
+        self._validate_exit_and_guard_settings()
+
+    def _validate_capital_and_costs(self) -> None:
         if self.initial_cash <= 0:
             raise ValueError("initial_cash must be greater than zero")
         if not 0 <= self.fee_rate < 1 or not 0 <= self.slippage < 1:
             raise ValueError("fee_rate and slippage must be in the range [0, 1)")
+
+    def _validate_indicator_settings(self) -> None:
         if min(self.rsi_period, self.sma_short, self.sma_long, self.top_n) < 1:
             raise ValueError("indicator periods and top_n must be positive")
         if self.sma_short >= self.sma_long:
             raise ValueError("sma_short must be less than sma_long")
         if self.min_entry_score < 0 or self.trade_amount <= 0 or self.min_trade_amount <= 0:
             raise ValueError("entry score and trade amounts must be valid")
+
+    def _validate_position_sizing(self) -> None:
         if not 0 <= self.risk_pct <= 1:
             raise ValueError("risk_pct must be in the range [0, 1]")
         if self.max_open_trades < 1:
@@ -59,6 +70,8 @@ class ReplaySettings:
             raise ValueError("cash_reserve_pct must be in the range [0, 1)")
         if not 0 <= self.stop_loss_pct < 1 or self.take_profit_pct < 0:
             raise ValueError("stop_loss_pct and take_profit_pct must be valid")
+
+    def _validate_exit_and_guard_settings(self) -> None:
         if self.max_hold_seconds < 0 or self.timeframe_seconds < 1:
             raise ValueError("hold time and timeframe must be non-negative/positive")
         if self.min_volume_base < 0:
@@ -67,16 +80,31 @@ class ReplaySettings:
             raise ValueError("recent PnL guard window and minimum trades must be positive")
 
 
-def load_ohlcv(path: str | Path, settings: ReplaySettings) -> pd.DataFrame:  # noqa: C901
+def load_ohlcv(path: str | Path, settings: ReplaySettings) -> pd.DataFrame:
+    """Read, validate and signal-annotate a historical OHLCV CSV."""
     df = pd.read_csv(path)
+    required = _require_ohlcv_columns(df)
+    df = df[list(required)].copy()
+    df = _normalize_ohlcv_columns(df)
+    _validate_ohlcv_candles(df)
+    df = _drop_incomplete_candles(df, settings)
+
+    return _add_rule_signals(df, settings)
+
+
+def _require_ohlcv_columns(df: pd.DataFrame) -> set[str]:
+    """Columns a replay needs; raises listing every missing one."""
     required = {"timestamp", "coin", "open", "high", "low", "close", "volume"}
     missing = required.difference(df.columns)
     if missing:
         raise ValueError(
             f"OHLCV data is missing required columns: {', '.join(sorted(missing))}"
         )
+    return required
 
-    df = df[list(required)].copy()
+
+def _normalize_ohlcv_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Coerce timestamp, coin symbol and price/volume columns in place."""
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     if df["timestamp"].isna().any():
         raise ValueError("OHLCV data contains invalid timestamps")
@@ -89,6 +117,11 @@ def load_ohlcv(path: str | Path, settings: ReplaySettings) -> pd.DataFrame:  # n
         df[column] = pd.to_numeric(df[column], errors="coerce")
     if not np.isfinite(df[["open", "high", "low", "close", "volume"]].to_numpy()).all():
         raise ValueError("OHLCV data contains invalid numeric values")
+    return df
+
+
+def _validate_ohlcv_candles(df: pd.DataFrame) -> None:
+    """Reject impossible candles and duplicate coin/timestamp rows."""
     if (df[["open", "high", "low", "close"]] <= 0).any().any():
         raise ValueError("OHLCV prices must be greater than zero")
     if (df["volume"] < 0).any():
@@ -100,6 +133,9 @@ def load_ohlcv(path: str | Path, settings: ReplaySettings) -> pd.DataFrame:  # n
     if df.duplicated(["timestamp", "coin"]).any():
         raise ValueError("OHLCV data contains duplicate coin/timestamp rows")
 
+
+def _drop_incomplete_candles(df: pd.DataFrame, settings: ReplaySettings) -> pd.DataFrame:
+    """Sort chronologically and drop the candle for the running period."""
     df = df.sort_values(["timestamp", "coin"], kind="stable").reset_index(drop=True)
     # Avoid using an unfinished current candle as an observation or execution bar.
     now = pd.Timestamp.now(tz="UTC")
@@ -112,8 +148,7 @@ def load_ohlcv(path: str | Path, settings: ReplaySettings) -> pd.DataFrame:  # n
     df = df[df["timestamp"] < current_period_start].copy()
     if df.empty:
         raise ValueError("No completed OHLCV candles remain after validation")
-
-    return _add_rule_signals(df, settings)
+    return df
 
 
 def _add_rule_signals(df: pd.DataFrame, settings: ReplaySettings) -> pd.DataFrame:

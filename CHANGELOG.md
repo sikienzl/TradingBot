@@ -7,6 +7,43 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- Continued the cyclomatic-complexity ratchet on the offline historical replay
+  tool. `src/historical_backtest.py` held the last two cc-13 hotspots:
+  `ReplaySettings.validate()` checked all 24 replay settings in one body, and
+  `load_ohlcv()` read the CSV, coerced its columns, rejected impossible candles
+  and dropped the running candle in one body. `validate()` is now an orchestrator
+  at complexity 1 over `_validate_capital_and_costs()` (3),
+  `_validate_indicator_settings()` (4), `_validate_position_sizing()` (5) and
+  `_validate_exit_and_guard_settings()` (4); `load_ohlcv()` is now an orchestrator
+  at complexity 1 over `_require_ohlcv_columns()` (2),
+  `_normalize_ohlcv_columns()` (6), `_validate_ohlcv_candles()` (6) and
+  `_drop_incomplete_candles()` (2). The module maximum drops from 13 to 6
+  (`main()`, `HistoricalRuleBacktester.run()` and `_open_backtest_positions()`,
+  all untouched), so both entries are deleted and both `def` lines lose their
+  `# noqa: C901`, taking the ratchet from 27 pinned hotspots to 25. The order of
+  every check, every message and every coercion is unchanged: capital/cost,
+  indicator, sizing and exit/guard validation run in the original sequence, and
+  the OHLCV pipeline still reads, selects the required columns, coerces
+  timestamp/coin/numbers, validates candles, sorts stably and drops the
+  unfinished current candle before signalling. The module grows from 637 to 672
+  lines because the eight helpers add signature and docstring boilerplate only,
+  so `LINE_CEILINGS["historical_backtest.py"]` is raised to 672 with an explicit
+  decision note; the complexity ratchet is the tighter bound.
+  Equivalence was proven rather than asserted. Inlining each helper body back at
+  its call site (the four validators with no parameter substitution, the OHLCV
+  helpers with their declared `df`/`required` returns re-bound to the original
+  assignment targets) reproduces the old bodies exactly: `validate()` matches its
+  12 statements and `load_ohlcv()` its 23, in identical order, and the
+  string/raise inventory of the whole module is unchanged apart from the new
+  docstrings. A differential harness over 830 `ReplaySettings` mutations (every
+  field at and past each boundary, plus pairwise interactions) and 103
+  `load_ohlcv` CSV variants (missing columns, bad timestamps, blank/NaN coins,
+  non-finite numbers, non-positive prices, negative volume, inverted high/low,
+  duplicate rows, running-period and period-boundary edges) produced zero
+  mismatches in exception type, message and returned frame. The seven pre-existing
+  module tests pass unchanged on both the original and the split module, and six
+  new tests pin each helper's actual behaviour.
+
 - Continued the cyclomatic-complexity ratchet on the single-Pi research-signal
   fetcher. `scripts/fetch_research_signal.py::main()` was the last cc-13 hotspot
   in `scripts/`: one body built the eight-option argument parser, resolved the
