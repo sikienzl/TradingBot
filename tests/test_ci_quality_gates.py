@@ -27,6 +27,8 @@ test job installs neither ruff, mypy, PyYAML nor coverage.py.
 from __future__ import annotations
 
 import re
+import shlex
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -52,34 +54,142 @@ def _pyproject() -> dict:
 def _step_block(step_name: str) -> str:
     """Return the text of one CI step, from its name up to the next step."""
     text = CI_WORKFLOW.read_text(encoding="utf-8")
-    marker = f"- name: {step_name}"
-    start = text.index(marker)
-    block = text[start:]
-    end = block.index("- name:", len(marker))
-    return block[:end]
+    markers = list(
+        re.finditer(r"(?m)^[ \t]*-[ \t]+name:[ \t]*([^\r\n]*?)[ \t]*$", text)
+    )
+    for index, marker in enumerate(markers):
+        if marker.group(1) == step_name:
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+            return text[marker.start() : end]
+    raise AssertionError(f"CI workflow has no step named {step_name!r}")
 
 
-def _pytest_run_block() -> str:
-    """Return the shell block of the "Run tests" step in the CI workflow."""
-    block = _step_block("Run tests")
-    assert "pytest tests/" in block, "CI test step no longer runs tests/"
-    return block
+def _run_script(step_name: str) -> str:
+    """Return the literal shell script from a multiline CI run block."""
+    block = _step_block(step_name)
+    lines = block.splitlines()
+    run_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"^[ \t]*run:[ \t]*\|[ \t]*$", line)
+        ),
+        None,
+    )
+    assert run_index is not None, f"CI step {step_name!r} has no multiline run block"
+    run_indent = len(lines[run_index]) - len(lines[run_index].lstrip())
+    script_lines = []
+    for line in lines[run_index + 1 :]:
+        indent = len(line) - len(line.lstrip())
+        if line.strip() and indent <= run_indent:
+            break
+        script_lines.append(line)
+
+    script = textwrap.dedent("\n".join(script_lines))
+    assert script.strip(), f"CI step {step_name!r} has an empty run block"
+    return re.sub(r"\\[ \t]*\n[ \t]*", " ", script)
+
+
+def _shell_invocations(script: str, executable: str) -> list[list[str]]:
+    """Return direct invocations of an executable from a shell script."""
+    script = re.sub(r"\\[ \t]*\n[ \t]*", " ", script)
+    invocations = []
+    for line in script.splitlines():
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError as error:
+            raise AssertionError(f"could not parse shell command {line!r}") from error
+        if not tokens or tokens[0] != executable:
+            continue
+        if "|" in tokens:
+            tokens = tokens[: tokens.index("|")]
+        invocations.append(tokens)
+    return invocations
+
+
+def _pytest_arguments() -> list[str]:
+    calls = _shell_invocations(_run_script("Run tests"), "pytest")
+    assert len(calls) == 1, (
+        f"expected one direct pytest invocation in CI, found {len(calls)}"
+    )
+    assert calls[0][1:2] == ["tests/"], "CI test step no longer runs pytest tests/"
+    return calls[0][1:]
+
+
+def _option_value(arguments: list[str], option: str) -> str | None:
+    for index, argument in enumerate(arguments):
+        if argument == option:
+            return arguments[index + 1] if index + 1 < len(arguments) else None
+        if argument.startswith(f"{option}="):
+            return argument.partition("=")[2]
+    return None
+
+
+def _mypy_target_arguments(arguments: list[str]) -> list[str]:
+    """Find positional targets while allowing values for common mypy options."""
+    option_value_counts = {
+        "--always-false": 1,
+        "--always-true": 1,
+        "--config-file": 1,
+        "--custom-typeshed-dir": 1,
+        "--disable-error-code": 1,
+        "--enable-error-code": 1,
+        "--exclude": 1,
+        "--follow-imports": 1,
+        "--mypy-path": 1,
+        "--platform": 1,
+        "--python-executable": 1,
+        "--python-version": 1,
+        "--shadow-file": 2,
+    }
+    target_options = {"--module", "--package", "-m", "-p"}
+    positional = []
+    skip_values = 0
+    for argument in arguments:
+        if skip_values:
+            skip_values -= 1
+        elif argument in option_value_counts:
+            skip_values = option_value_counts[argument]
+        elif argument in target_options or any(
+            argument.startswith(f"{option}=") for option in target_options
+        ):
+            positional.append(argument)
+        elif argument.startswith("-"):
+            continue
+        else:
+            positional.append(argument)
+    return positional
+
+
+def _assert_exit_code_is_enforced(step_name: str, step_id: str) -> None:
+    script = _run_script(step_name)
+    output = re.escape(f"steps.{step_id}.outputs.{step_id}_exit_code")
+    gate = re.search(
+        rf'if\s+\[\[.*?{output}.*?!=\s*"0".*?\]\];\s*then(?P<body>.*?)\bfi\b',
+        script,
+        flags=re.DOTALL,
+    )
+    assert gate is not None, (
+        f"CI step {step_name!r} must fail when {step_id}_exit_code is not 0"
+    )
+    assert re.search(r"\bexit\s+1\b", gate.group("body")), (
+        f"CI step {step_name!r} must exit 1 for a failed command"
+    )
 
 
 def test_ci_workflow_enforces_coverage_floor() -> None:
-    block = _pytest_run_block()
-    assert "pytest tests/" in block, "CI test step no longer runs tests/"
-    assert "--cov=src" in block, "CI coverage no longer measures src"
-    assert "--cov=scripts" in block, "CI coverage no longer measures scripts"
-    assert "--cov-branch" in block, "CI coverage no longer measures branches"
+    arguments = _pytest_arguments()
+    assert "--cov=src" in arguments, "CI coverage no longer measures src"
+    assert "--cov=scripts" in arguments, "CI coverage no longer measures scripts"
+    assert "--cov-branch" in arguments, "CI coverage no longer measures branches"
 
-    match = re.search(r"--cov-fail-under=(\d+(?:\.\d+)?)", block)
-    assert match is not None, (
+    fail_under = _option_value(arguments, "--cov-fail-under")
+    assert fail_under is not None, (
         "the CI test step lost its --cov-fail-under gate; a coverage "
         "regression would no longer fail the build"
     )
-    assert float(match.group(1)) >= MIN_COVERAGE_FLOOR, (
-        f"CI coverage floor {match.group(1)} is below the ratcheted minimum "
+    assert float(fail_under) >= MIN_COVERAGE_FLOOR, (
+        f"CI coverage floor {fail_under} is below the ratcheted minimum "
         f"{MIN_COVERAGE_FLOOR}"
     )
 
@@ -92,9 +202,9 @@ def test_coverage_floor_matches_pyproject() -> None:
         f"ratcheted minimum {MIN_COVERAGE_FLOOR}"
     )
 
-    match = re.search(r"--cov-fail-under=(\d+(?:\.\d+)?)", _pytest_run_block())
-    assert match is not None
-    assert float(match.group(1)) == float(fail_under), (
+    ci_fail_under = _option_value(_pytest_arguments(), "--cov-fail-under")
+    assert ci_fail_under is not None
+    assert float(ci_fail_under) == float(fail_under), (
         "the CI --cov-fail-under value and [tool.coverage.report] fail_under "
         "drifted apart; keep them identical so local runs and CI agree"
     )
@@ -123,18 +233,39 @@ def test_mypy_job_runs_configured_file_set() -> None:
     Passing paths on the command line would override ``[tool.mypy] files`` and
     let the two definitions of the checked set drift apart.
     """
-    step = _step_block("Run mypy")
-    calls = [
-        line.strip()
-        for line in step.splitlines()
-        if re.match(r"^mypy(\s|$)", line.strip())
+    calls = _shell_invocations(_run_script("Run mypy"), "mypy")
+    assert len(calls) == 1, (
+        f"expected one direct mypy invocation in CI, found {len(calls)}"
+    )
+    # Only the part before a pipe is the mypy invocation itself.
+    arguments = calls[0][1:]
+    targets = _mypy_target_arguments(arguments)
+    assert not targets, (
+        f"the mypy job hard-codes {targets}; the checked set belongs in "
+        "[tool.mypy] files so scripts/ cannot be dropped silently"
+    )
+
+
+def test_shell_invocations_ignore_comments_and_join_continuations() -> None:
+    script = (
+        "# pytest tests/ --cov-fail-under=1\n"
+        "echo 'pytest tests/ --cov-fail-under=1'\n"
+        "pytest tests/ \\\n"
+        "  --cov=src\n"
+    )
+    assert _shell_invocations(script, "pytest") == [
+        ["pytest", "tests/", "--cov=src"]
     ]
-    assert calls, "the mypy job no longer invokes mypy"
-    for call in calls:
-        # Only the part before a pipe is the mypy invocation itself.
-        mypy_part = call.split("|", 1)[0]
-        args = [arg for arg in mypy_part.split()[1:] if not arg.startswith("-")]
-        assert not args, (
-            f"the mypy job hard-codes {args}; the checked set belongs in "
-            "[tool.mypy] files so scripts/ cannot be dropped silently"
-        )
+
+
+def test_mypy_target_argument_detection_handles_option_values() -> None:
+    assert _mypy_target_arguments(["--config-file", "pyproject.toml"]) == []
+    assert _mypy_target_arguments(["--config-file=pyproject.toml", "src"]) == [
+        "src"
+    ]
+    assert _mypy_target_arguments(["--module=src"]) == ["--module=src"]
+
+
+def test_ci_jobs_fail_when_tests_or_mypy_fail() -> None:
+    _assert_exit_code_is_enforced("Enforce test gate", "pytest")
+    _assert_exit_code_is_enforced("Enforce type check gate", "mypy")
