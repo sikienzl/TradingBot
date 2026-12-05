@@ -34,7 +34,9 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "hailo_contract",
         "hybrid_decision_gate",
         "hybrid_monitoring",
+        "return_statistics",
         "strategy_rules",
+        "volatility_estimators",
     ),
     # Focused services: data access, indicators, persistence, prediction,
     # metrics and model training.

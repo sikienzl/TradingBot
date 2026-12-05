@@ -32,6 +32,10 @@ MIN_DRAWDOWN_PCT_BASE_USD = 1.0
 # Journal columns that carry the trade return, in preference order.
 RETURN_PCT_KEYS = ('pnl_pct', 'pnl_percent', 'return_pct', 'return')
 
+# The journal writes these in percent units (0.5 means 0.5 %); only the bare
+# ``return`` column is ambiguous and falls back to a magnitude heuristic.
+_PERCENT_UNIT_KEYS = frozenset({'pnl_pct', 'pnl_percent', 'return_pct'})
+
 
 def parse_timestamp(timestamp_str: str | None) -> datetime | None:
     """Parse ISO timestamps with or without microseconds."""
@@ -55,6 +59,8 @@ def extract_return_pct(trade: Mapping[str, Any]) -> float:
             continue
         try:
             val = float(raw)
+            if key in _PERCENT_UNIT_KEYS:
+                return val / 100.0
             return val / 100.0 if abs(val) > 1.0 else val
         except ValueError:
             continue

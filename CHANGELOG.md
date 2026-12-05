@@ -5,6 +5,28 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Added
+
+- Research tooling, all read-only and outside the order path (affects neither
+  release profile at runtime): `src/return_statistics.py` (Probabilistic Sharpe
+  Ratio, minimum track record length, circular block-bootstrap intervals, Wilson
+  win-rate interval, Monte Carlo drawdown, shrunk fractional Kelly ceiling),
+  `src/volatility_estimators.py` (EWMA, Parkinson and Garman-Klass volatility,
+  Hurst exponent, variance ratio, regime label, volatility-target size scale
+  that can only shrink), `scripts/trade_robustness_report.py` (judges a trade
+  journal gross or net of a per-trade cost) and
+  `scripts/download_historical_ohlcv.py` (checksum-verified monthly Binance
+  archive candles in the `load_ohlcv` format). Both modules are stdlib-only
+  layer-0 modules; the scripts are not staged into the Pi archive.
+
+### Fixed
+
+- `extract_return_pct` guessed the unit of `pnl_pct` from its magnitude, but the
+  journal always writes percent, so a +0.5 % trade was read as +50 %. The
+  percent-named columns (`pnl_pct`, `pnl_percent`, `return_pct`) are now always
+  divided by 100; only the bare `return` column keeps the heuristic. This
+  changes `trading_sharpe_ratio` for journals with sub-1 % trades.
+
 ### Changed
 
 - Raised the coverage floor from 76 to 77. The three places that carry it moved
