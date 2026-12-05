@@ -81,25 +81,29 @@ jobs:
           set -euo pipefail
 
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "LOOKBACK_DAYS=${{ github.event.inputs.lookback_days }}" >> "$GITHUB_ENV"
-            echo "STARTING_CAPITAL=${{ github.event.inputs.starting_capital }}" >> "$GITHUB_ENV"
-            echo "MIN_CLOSED_TRADES=${{ github.event.inputs.min_closed_trades }}" >> "$GITHUB_ENV"
-            echo "MIN_WIN_RATE=${{ github.event.inputs.min_win_rate }}" >> "$GITHUB_ENV"
-            echo "MIN_PROFIT_FACTOR=${{ github.event.inputs.min_profit_factor }}" >> "$GITHUB_ENV"
-            echo "MIN_AVG_PNL=${{ github.event.inputs.min_avg_pnl }}" >> "$GITHUB_ENV"
-            echo "MAX_DRAWDOWN_PCT=${{ github.event.inputs.max_drawdown_pct }}" >> "$GITHUB_ENV"
-            echo "FAIL_ON_HOLD=${{ github.event.inputs.fail_on_hold }}" >> "$GITHUB_ENV"
-            echo "FAIL_ON_NOGO=${{ github.event.inputs.fail_on_nogo }}" >> "$GITHUB_ENV"
+            {
+              echo "LOOKBACK_DAYS=${{ github.event.inputs.lookback_days }}"
+              echo "STARTING_CAPITAL=${{ github.event.inputs.starting_capital }}"
+              echo "MIN_CLOSED_TRADES=${{ github.event.inputs.min_closed_trades }}"
+              echo "MIN_WIN_RATE=${{ github.event.inputs.min_win_rate }}"
+              echo "MIN_PROFIT_FACTOR=${{ github.event.inputs.min_profit_factor }}"
+              echo "MIN_AVG_PNL=${{ github.event.inputs.min_avg_pnl }}"
+              echo "MAX_DRAWDOWN_PCT=${{ github.event.inputs.max_drawdown_pct }}"
+              echo "FAIL_ON_HOLD=${{ github.event.inputs.fail_on_hold }}"
+              echo "FAIL_ON_NOGO=${{ github.event.inputs.fail_on_nogo }}"
+            } >> "$GITHUB_ENV"
           else
-            echo "LOOKBACK_DAYS=7" >> "$GITHUB_ENV"
-            echo "STARTING_CAPITAL=20" >> "$GITHUB_ENV"
-            echo "MIN_CLOSED_TRADES=200" >> "$GITHUB_ENV"
-            echo "MIN_WIN_RATE=45" >> "$GITHUB_ENV"
-            echo "MIN_PROFIT_FACTOR=1.2" >> "$GITHUB_ENV"
-            echo "MIN_AVG_PNL=0.0" >> "$GITHUB_ENV"
-            echo "MAX_DRAWDOWN_PCT=10" >> "$GITHUB_ENV"
-            echo "FAIL_ON_HOLD=false" >> "$GITHUB_ENV"
-            echo "FAIL_ON_NOGO=true" >> "$GITHUB_ENV"
+            {
+              echo "LOOKBACK_DAYS=7"
+              echo "STARTING_CAPITAL=20"
+              echo "MIN_CLOSED_TRADES=200"
+              echo "MIN_WIN_RATE=45"
+              echo "MIN_PROFIT_FACTOR=1.2"
+              echo "MIN_AVG_PNL=0.0"
+              echo "MAX_DRAWDOWN_PCT=10"
+              echo "FAIL_ON_HOLD=false"
+              echo "FAIL_ON_NOGO=true"
+            } >> "$GITHUB_ENV"
           fi
 
       - name: Run weekly scorecard
@@ -125,8 +129,10 @@ jobs:
             primary_reason="$(awk '/^Reason\(s\):/{in_reasons=1; next} in_reasons && /^- /{sub(/^- /, "", $0); print; exit} in_reasons && NF==0{exit}' results/scorecards/latest_scorecard.txt)"
           fi
 
-          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
-          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          {
+            echo "exit_code=$rc"
+            echo "verdict=$verdict"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "primary_reason<<EOF"
             echo "$primary_reason"
