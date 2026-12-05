@@ -68,9 +68,9 @@ def test_parse_timestamp_accepts_microseconds_and_rejects_garbage():
 
 def test_extract_return_pct_prefers_first_present_column_and_normalises_percent():
     assert extract_return_pct({"pnl_pct": "5"}) == 0.05
-    assert extract_return_pct({"pnl_pct": "0.05"}) == 0.05
     assert extract_return_pct({"pnl_pct": "", "return_pct": "-2"}) == -0.02
     assert extract_return_pct({"pnl_pct": "bad", "return": "1.5"}) == 0.015
+    assert extract_return_pct({"return": "0.05"}) == 0.05
     assert extract_return_pct({}) == 0.0
     assert extract_return_pct({"return": "nonsense"}) == 0.0
 
