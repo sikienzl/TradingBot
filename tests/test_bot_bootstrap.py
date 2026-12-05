@@ -76,6 +76,12 @@ def _records(logger: logging.Logger) -> list[str]:
     return handler.records
 
 
+GROSS_WARNING = (
+    "WARNING|DRY-RUN results are gross of fees and slippage; set "
+    "DRY_RUN_COSTS_ENABLED=true before judging profitability"
+)
+
+
 # ---------------------------------------------------------------------------
 # validate_startup_config
 # ---------------------------------------------------------------------------
@@ -229,25 +235,31 @@ def test_log_startup_details_emits_run_banner(logger: logging.Logger) -> None:
             "INFO|DRY-RUN execution cost mode=gross_legacy fee_rate=0.000000 "
             "slippage_rate=0.000000"
         ),
+        GROSS_WARNING,
     ]
 
 
 def test_log_startup_details_gross_legacy_costs(logger: logging.Logger) -> None:
     log_startup_details(logger, _Config(dry_run_costs_enabled=False), "r", "h")
-    assert _records(logger)[1] == (
-        "INFO|DRY-RUN execution cost mode=gross_legacy fee_rate=0.000000 "
-        "slippage_rate=0.000000"
-    )
+    assert _records(logger)[1:] == [
+        (
+            "INFO|DRY-RUN execution cost mode=gross_legacy fee_rate=0.000000 "
+            "slippage_rate=0.000000"
+        ),
+        GROSS_WARNING,
+    ]
 
 
 def test_log_startup_details_net_costs(logger: logging.Logger) -> None:
     config = _Config(dry_run_costs_enabled=True, dry_run_fee_rate=0.002,
                      dry_run_slippage_rate=0.0007)
     log_startup_details(logger, config, "r", "h")
-    assert _records(logger)[1] == (
-        "INFO|DRY-RUN execution cost mode=net_costs fee_rate=0.002000 "
-        "slippage_rate=0.000700"
-    )
+    assert _records(logger)[1:] == [
+        (
+            "INFO|DRY-RUN execution cost mode=net_costs fee_rate=0.002000 "
+            "slippage_rate=0.000700"
+        ),
+    ]
 
 
 def test_log_startup_details_skips_costs_outside_dry_run(logger: logging.Logger) -> None:
