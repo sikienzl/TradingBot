@@ -266,6 +266,18 @@ def test_mypy_target_argument_detection_handles_option_values() -> None:
     assert _mypy_target_arguments(["--module=src"]) == ["--module=src"]
 
 
-def test_ci_jobs_fail_when_tests_or_mypy_fail() -> None:
+def test_ruff_job_runs_repository_lint() -> None:
+    calls = _shell_invocations(_run_script("Lint check (ruff)"), "ruff")
+    assert len(calls) == 1, (
+        f"expected one direct ruff invocation in CI, found {len(calls)}"
+    )
+    assert calls[0][1:3] == ["check", "."], "CI no longer lints the repository"
+    assert "--output-format=github" in calls[0], (
+        "CI Ruff output no longer uses GitHub annotations"
+    )
+
+
+def test_ci_jobs_fail_when_tests_mypy_or_ruff_fail() -> None:
     _assert_exit_code_is_enforced("Enforce test gate", "pytest")
     _assert_exit_code_is_enforced("Enforce type check gate", "mypy")
+    _assert_exit_code_is_enforced("Enforce lint gate", "ruff")
