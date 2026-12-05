@@ -19,6 +19,17 @@ a version heading is assigned when a release is prepared.
   archive candles in the `load_ohlcv` format). Both modules are stdlib-only
   layer-0 modules; the scripts are not staged into the Pi archive.
 
+- `scripts/walk_forward_backtest.py`: rolling walk-forward evaluation of the
+  rule strategy on historical candles. Each fold picks the best of a small
+  parameter grid on its training window only (and stands aside when that pick
+  is not profitable in-sample), then replays it on the following unseen window.
+  Pooled out-of-sample trades are judged with `src/return_statistics.py` next
+  to an equal-weight buy-and-hold benchmark. It reuses
+  `src/historical_backtest.py` unchanged. On 11 months of 1h Binance EUR
+  candles (ETH, SOL, LINK, ADA) 7 of 8 folds stood aside and the one traded
+  fold lost 10.9% out-of-sample, so the rules show no supported edge there.
+  Research only; not staged into the Pi archive.
+
 ### Fixed
 
 - `extract_return_pct` guessed the unit of `pnl_pct` from its magnitude, but the
