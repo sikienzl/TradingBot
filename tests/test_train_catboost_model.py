@@ -6,6 +6,7 @@ import pytest
 
 from src.train_catboost_model import (
     _json_fold,
+    add_features,
     align_class_probabilities,
     create_profit_labels,
     generate_walk_forward_splits,
@@ -58,6 +59,61 @@ def test_create_profit_labels_applies_roundtrip_costs():
 
     assert np.isclose(out.loc[0, "future_net_return"], expected_net)
     assert out.loc[0, "label"] == "halten"
+
+
+def test_profit_labels_do_not_cross_a_timestamp_gap():
+    df = pd.DataFrame(
+        {
+            "coin": ["ADA/EUR"] * 4,
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-01-01T00:00:00Z",
+                    "2024-01-01T01:00:00Z",
+                    "2024-01-03T00:00:00Z",
+                    "2024-01-03T01:00:00Z",
+                ],
+                utc=True,
+            ),
+            "close": [100.0, 110.0, 1000.0, 1100.0],
+        }
+    )
+
+    out = create_profit_labels(
+        df,
+        horizon=1,
+        buy_threshold=0.05,
+        sell_threshold=-0.05,
+        fee_per_trade=0.0,
+        slippage=0.0,
+    )
+
+    assert out.loc[0, "future_net_return"] == pytest.approx(0.1)
+    assert pd.isna(out.loc[1, "future_net_return"])
+    assert out.loc[2, "future_net_return"] == pytest.approx(0.1)
+
+
+def test_return_features_restart_after_a_timestamp_gap():
+    df = pd.DataFrame(
+        {
+            "coin": ["ADA/EUR"] * 5,
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-01-01T00:00:00Z",
+                    "2024-01-01T01:00:00Z",
+                    "2024-01-01T02:00:00Z",
+                    "2024-01-03T00:00:00Z",
+                    "2024-01-03T01:00:00Z",
+                ],
+                utc=True,
+            ),
+            "close": [100.0, 110.0, 121.0, 1000.0, 1100.0],
+        }
+    )
+
+    out = add_features(df)
+
+    assert pd.isna(out.loc[3, "ret_1"])
+    assert out.loc[4, "ret_1"] == pytest.approx(0.1)
 
 
 def test_train_val_split_purges_labels_that_cross_validation_boundary():

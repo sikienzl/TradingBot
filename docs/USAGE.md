@@ -132,6 +132,11 @@ multiclass Brier score and log-loss plus top-label, buy and sell expected
 calibration error (ECE). These are probability diagnostics, not calibrated
 probabilities and not new trading thresholds; no live decision behavior changes.
 
+When timestamps are present, generated return/volatility features and forward
+labels are segmented at per-market timestamp gaps larger than 1.5 times the
+median positive bar interval. This prevents a future archive/live-data join from
+treating a long missing period as adjacent bars. Invalid timestamps fail closed.
+
 The final validation set is still used for model selection and confidence-
 threshold tuning, so those final-validation metrics are not an untouched test.
 Use the outer walk-forward results and, before promoting a model, assess it on
