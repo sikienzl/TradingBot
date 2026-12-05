@@ -99,6 +99,91 @@ def tune_confidence_threshold(
     return best_th, {"macro_f1": best_macro, "coverage": best_cov}
 
 
+def align_class_probabilities(
+    probabilities: np.ndarray,
+    model_classes: np.ndarray,
+    n_classes: int = len(LABEL_MAP),
+) -> np.ndarray:
+    """Place model probability columns into the fixed integer label order."""
+    raw = np.asarray(probabilities, dtype=float)
+    classes = np.asarray(model_classes)
+    if raw.ndim != 2 or raw.shape[1] != len(classes):
+        raise ValueError("probability columns do not match model classes")
+    aligned = np.zeros((raw.shape[0], n_classes), dtype=float)
+    seen: set[int] = set()
+    for column, raw_class in enumerate(classes):
+        class_id = int(raw_class)
+        if class_id < 0 or class_id >= n_classes or class_id in seen:
+            raise ValueError(f"invalid or duplicate model class: {raw_class!r}")
+        seen.add(class_id)
+        aligned[:, class_id] = raw[:, column]
+    return aligned
+
+
+def _calibration_error(probabilities: np.ndarray, outcomes: np.ndarray, bins: int) -> float:
+    bin_ids = np.minimum((probabilities * bins).astype(int), bins - 1)
+    error = 0.0
+    for bin_id in range(bins):
+        selected = bin_ids == bin_id
+        if np.any(selected):
+            error += float(np.mean(selected)) * abs(
+                float(np.mean(probabilities[selected]))
+                - float(np.mean(outcomes[selected]))
+            )
+    return error
+
+
+def probability_metrics(
+    y_true: np.ndarray,
+    probabilities: np.ndarray,
+    bins: int = 10,
+) -> dict[str, float]:
+    """Score raw class probabilities on an untouched chronological fold.
+
+    ECE is reported for the top-label confidence and separately for buy/sell
+    probabilities. These are diagnostics, not calibrated outputs or thresholds.
+    """
+    labels = np.asarray(y_true, dtype=int)
+    proba = np.asarray(probabilities, dtype=float)
+    if bins <= 0:
+        raise ValueError("bins must be positive")
+    if labels.ndim != 1 or len(labels) == 0:
+        raise ValueError("y_true must be a non-empty one-dimensional array")
+    if proba.shape != (len(labels), len(LABEL_MAP)):
+        raise ValueError("probabilities must have one column per model label")
+    if np.any(labels < 0) or np.any(labels >= len(LABEL_MAP)):
+        raise ValueError("y_true contains a label outside the model label map")
+    if (
+        not np.all(np.isfinite(proba))
+        or np.any(proba < 0.0)
+        or np.any(proba > 1.0)
+        or not np.allclose(proba.sum(axis=1), 1.0, atol=1e-6)
+    ):
+        raise ValueError("probabilities must be finite, in [0, 1], and sum to 1")
+
+    one_hot = np.eye(len(LABEL_MAP), dtype=float)[labels]
+    multiclass_brier = float(np.mean(np.sum((proba - one_hot) ** 2, axis=1)))
+    chosen_probability = proba[np.arange(len(labels)), labels]
+    log_loss = float(-np.mean(np.log(np.clip(chosen_probability, 1e-15, 1.0))))
+
+    top_class = np.argmax(proba, axis=1)
+    top_confidence = np.max(proba, axis=1)
+    top_correct = (top_class == labels).astype(float)
+    buy_class = LABEL_MAP["kaufen"]
+    sell_class = LABEL_MAP["verkaufen"]
+    buy_outcome = (labels == buy_class).astype(float)
+    sell_outcome = (labels == sell_class).astype(float)
+    return {
+        "multiclass_brier": multiclass_brier,
+        "log_loss": log_loss,
+        "top_label_ece": _calibration_error(top_confidence, top_correct, bins),
+        "buy_brier": float(np.mean((proba[:, buy_class] - buy_outcome) ** 2)),
+        "buy_ece": _calibration_error(proba[:, buy_class], buy_outcome, bins),
+        "sell_brier": float(np.mean((proba[:, sell_class] - sell_outcome) ** 2)),
+        "sell_ece": _calibration_error(proba[:, sell_class], sell_outcome, bins),
+    }
+
+
 def load_data(path: str = "training_data.csv") -> pd.DataFrame:
     df = pd.read_csv(path)
     if "timestamp" in df.columns:
@@ -255,7 +340,16 @@ def run_walk_forward_evaluation(
         if train_df.empty:
             continue
 
-        x_train, y_train, _ = prepare_xy(train_df)
+        fit_df, early_stop_df = train_val_split_time(
+            train_df,
+            train_ratio=0.85,
+            horizon=LABEL_HORIZON,
+        )
+        if fit_df.empty or early_stop_df.empty:
+            continue
+
+        x_train, y_train, _ = prepare_xy(fit_df)
+        x_early_stop, y_early_stop, _ = prepare_xy(early_stop_df)
         x_val, y_val, _ = prepare_xy(val_df)
         class_weights = compute_class_weights(y_train)
 
@@ -269,17 +363,27 @@ def run_walk_forward_evaluation(
             random_seed=42,
             verbose=False,
         )
-        model.fit(x_train, y_train, eval_set=(
-            x_val, y_val), use_best_model=True)
+        model.fit(
+            x_train,
+            y_train,
+            eval_set=(x_early_stop, y_early_stop),
+            use_best_model=True,
+        )
 
-        y_pred = model.predict(x_val).reshape(-1).astype(int)
+        fold_proba = align_class_probabilities(
+            model.predict_proba(x_val), model.classes_
+        )
+        y_pred = np.argmax(fold_proba, axis=1).astype(int)
+        probability_report = probability_metrics(y_val, fold_proba)
         rows.append({
             "fold": fold_idx,
             "train_size": len(x_train),
+            "early_stop_size": len(x_early_stop),
             "val_size": len(x_val),
             "accuracy": float(accuracy_score(y_val, y_pred)),
             "macro_f1": float(f1_score(y_val, y_pred, average="macro", zero_division=0)),
             "weighted_f1": float(f1_score(y_val, y_pred, average="weighted", zero_division=0)),
+            **probability_report,
         })
 
     return pd.DataFrame(rows)
@@ -289,7 +393,7 @@ def _json_fold(fold: dict[str, Any]) -> dict[str, Any]:
     """One walk-forward fold as JSON-safe scalars for the model metadata."""
     record: dict[str, Any] = {}
     for key, value in fold.items():
-        if key in ("fold", "train_size", "val_size"):
+        if key in ("fold", "train_size", "early_stop_size", "val_size"):
             record[key] = int(value)
         else:
             record[key] = float(value)
@@ -391,7 +495,7 @@ def train_model(
 
     model.save_model(model_path)
 
-    val_proba = model.predict_proba(x_val)
+    val_proba = align_class_probabilities(model.predict_proba(x_val), model.classes_)
     recommended_conf_threshold, threshold_stats = tune_confidence_threshold(
         y_true=y_val,
         proba=val_proba,
@@ -429,6 +533,18 @@ def train_model(
             "accuracy": float(walk_forward_df["accuracy"].mean()),
             "macro_f1": float(walk_forward_df["macro_f1"].mean()),
             "weighted_f1": float(walk_forward_df["weighted_f1"].mean()),
+            **{
+                metric: float(walk_forward_df[metric].mean())
+                for metric in (
+                    "multiclass_brier",
+                    "log_loss",
+                    "top_label_ece",
+                    "buy_brier",
+                    "buy_ece",
+                    "sell_brier",
+                    "sell_ece",
+                )
+            },
         }
 
     metadata = {
@@ -472,7 +588,11 @@ def train_model(
             "Mittelwerte: "
             f"accuracy={walk_forward_df['accuracy'].mean():.4f}, "
             f"macro_f1={walk_forward_df['macro_f1'].mean():.4f}, "
-            f"weighted_f1={walk_forward_df['weighted_f1'].mean():.4f}"
+            f"weighted_f1={walk_forward_df['weighted_f1'].mean():.4f}, "
+            f"brier={walk_forward_df['multiclass_brier'].mean():.4f}, "
+            f"log_loss={walk_forward_df['log_loss'].mean():.4f}, "
+            f"buy_ece={walk_forward_df['buy_ece'].mean():.4f}, "
+            f"sell_ece={walk_forward_df['sell_ece'].mean():.4f}"
         )
         walk_forward_path = os.path.join(output_dir, "walk_forward_report.csv")
         walk_forward_df.to_csv(walk_forward_path, index=False)

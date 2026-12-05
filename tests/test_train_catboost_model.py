@@ -6,8 +6,11 @@ import pytest
 
 from src.train_catboost_model import (
     _json_fold,
+    align_class_probabilities,
     create_profit_labels,
     generate_walk_forward_splits,
+    probability_metrics,
+    run_walk_forward_evaluation,
     train_val_split_time,
 )
 
@@ -77,6 +80,7 @@ def test_json_fold_writes_json_safe_scalars():
     fold = {
         "fold": np.int64(2),
         "train_size": np.int64(650),
+        "early_stop_size": np.int64(70),
         "val_size": np.int64(150),
         "accuracy": np.float64(0.79),
         "macro_f1": np.float32(0.7),
@@ -88,13 +92,114 @@ def test_json_fold_writes_json_safe_scalars():
     assert set(record) == set(fold)
     assert isinstance(record["fold"], int)
     assert isinstance(record["train_size"], int)
+    assert isinstance(record["early_stop_size"], int)
     assert isinstance(record["val_size"], int)
     assert all(isinstance(record[key], float) for key in ("accuracy", "macro_f1", "weighted_f1"))
     restored = json.loads(json.dumps(record))
     assert restored["fold"] == 2
     assert restored["train_size"] == 650
+    assert restored["early_stop_size"] == 70
     assert restored["accuracy"] == pytest.approx(0.79)
     assert restored["macro_f1"] == pytest.approx(0.7, abs=1e-6)
+
+
+def test_align_class_probabilities_uses_fixed_label_order():
+    raw = np.array([[0.7, 0.3], [0.2, 0.8]])
+
+    aligned = align_class_probabilities(raw, np.array([2, 0]))
+
+    np.testing.assert_allclose(
+        aligned,
+        np.array([[0.3, 0.0, 0.7], [0.8, 0.0, 0.2]]),
+    )
+
+
+def test_probability_metrics_are_zero_for_perfect_probabilities():
+    labels = np.array([0, 1, 2])
+    probabilities = np.eye(3)
+
+    metrics = probability_metrics(labels, probabilities)
+
+    assert metrics["multiclass_brier"] == pytest.approx(0.0)
+    assert metrics["log_loss"] == pytest.approx(0.0)
+    assert metrics["top_label_ece"] == pytest.approx(0.0)
+    assert metrics["buy_brier"] == pytest.approx(0.0)
+    assert metrics["buy_ece"] == pytest.approx(0.0)
+    assert metrics["sell_brier"] == pytest.approx(0.0)
+    assert metrics["sell_ece"] == pytest.approx(0.0)
+
+
+def test_probability_metrics_expose_overconfident_buy_predictions():
+    labels = np.array([0, 0, 2, 2])
+    probabilities = np.tile(np.array([[0.1, 0.1, 0.8]]), (4, 1))
+
+    metrics = probability_metrics(labels, probabilities)
+
+    assert metrics["buy_brier"] == pytest.approx(0.34)
+    assert metrics["buy_ece"] == pytest.approx(0.3)
+    assert metrics["top_label_ece"] == pytest.approx(0.3)
+    assert metrics["log_loss"] > 0
+
+
+def test_walk_forward_uses_inner_early_stop_and_outer_test_fold(monkeypatch):
+    class FakeClassifier:
+        classes_ = np.array([0, 1, 2])
+
+        def __init__(self, **_kwargs):
+            self.early_stop_end = None
+            self.early_stop_size = 0
+
+        def fit(self, x_train, _y_train, *, eval_set, use_best_model):
+            x_early, _y_early = eval_set
+            assert use_best_model is True
+            assert x_train.index.max() < x_early.index.min()
+            self.early_stop_end = x_early.index.max()
+            self.early_stop_size = len(x_early)
+
+        def predict_proba(self, x_test):
+            assert self.early_stop_end < x_test.index.min()
+            assert self.early_stop_size < len(x_test)
+            return np.tile(np.array([[0.2, 0.6, 0.2]]), (len(x_test), 1))
+
+    monkeypatch.setattr(
+        "src.train_catboost_model.CatBoostClassifier", FakeClassifier
+    )
+    labels = ["verkaufen", "halten", "kaufen"] * 400
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=len(labels), freq="min"),
+            "coin": ["ADA/EUR"] * len(labels),
+            "close": np.linspace(1.0, 2.0, len(labels)),
+            "rsi": np.full(len(labels), 50.0),
+            "label": labels,
+        }
+    )
+
+    folds = run_walk_forward_evaluation(
+        frame,
+        n_splits=2,
+        min_train_size=300,
+        min_val_size=100,
+    )
+
+    assert len(folds) == 2
+    assert (folds["early_stop_size"] < folds["val_size"]).all()
+    assert folds["multiclass_brier"].notna().all()
+    assert folds["buy_ece"].notna().all()
+
+
+@pytest.mark.parametrize(
+    ("labels", "probabilities"),
+    [
+        (np.array([], dtype=int), np.empty((0, 3))),
+        (np.array([3]), np.array([[0.2, 0.3, 0.5]])),
+        (np.array([0]), np.array([[0.2, 0.3, 0.4]])),
+        (np.array([0]), np.array([[np.nan, 0.0, 1.0]])),
+    ],
+)
+def test_probability_metrics_reject_invalid_inputs(labels, probabilities):
+    with pytest.raises(ValueError):
+        probability_metrics(labels, probabilities)
 
 
 def test_train_val_split_purges_per_coin_without_timestamps():
