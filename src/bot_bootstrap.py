@@ -109,6 +109,11 @@ def log_startup_details(
             config.dry_run_fee_rate if config.dry_run_costs_enabled else 0.0,
             config.dry_run_slippage_rate if config.dry_run_costs_enabled else 0.0,
         )
+        if not config.dry_run_costs_enabled:
+            logger.warning(
+                "DRY-RUN results are gross of fees and slippage; set "
+                "DRY_RUN_COSTS_ENABLED=true before judging profitability"
+            )
 
 
 def log_active_release(logger: logging.Logger, config: Any) -> ActiveRelease | None:

@@ -472,7 +472,10 @@ Trade-journal confidence-threshold analysis selects a candidate on the first
 The report also warns when journal events are older than 24 hours, since stale
 trade metrics should not be mistaken for current bot activity.
 
-Dry-run execution costs are opt-in. Set `DRY_RUN_COSTS_ENABLED=true` to apply
+Dry-run execution costs are opt-in. Without them a dry run is gross of fees
+and slippage and logs a startup warning; do not judge profitability from such
+a journal (`scripts/trade_robustness_report.py --round-trip-cost-pct` can
+apply a per-trade cost afterwards). Set `DRY_RUN_COSTS_ENABLED=true` to apply
 `DRY_RUN_FEE_RATE=0.002` and `DRY_RUN_SLIPPAGE_RATE=0.001` per side; both rates
 are fractions, not percentages. Slippage is a combined execution-cost
 allowance, not a separately measured bid-ask spread. Buy fees are included in

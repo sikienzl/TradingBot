@@ -29,6 +29,14 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- A dry-run bot that runs without `DRY_RUN_COSTS_ENABLED=true` now logs a
+  startup warning that its results are gross of fees and slippage. The default
+  stays opt-in so running journals remain comparable; the warning and a note in
+  `docs/USAGE.md` point operators at the cost setting before they judge
+  profitability. Observed on the cluster shadow bot: a +0.16% mean return per
+  trade turns into -0.44% once a 0.6% round-trip cost is applied. Affects both
+  profiles' dry-run logs only; no behaviour or configuration change.
+
 - Raised the coverage floor from 76 to 77. The three places that carry it moved
   together: `[tool.coverage.report] fail_under` in `pyproject.toml`,
   `--cov-fail-under` in the "Run tests" step of `.github/workflows/ci.yml`, and
