@@ -87,7 +87,7 @@ def _run_script(step_name: str) -> str:
 
     script = textwrap.dedent("\n".join(script_lines))
     assert script.strip(), f"CI step {step_name!r} has an empty run block"
-    return re.sub(r"\\[ \t]*\n[ \t]*", " ", script)
+    return script
 
 
 def _shell_invocations(script: str, executable: str) -> list[list[str]]:
@@ -161,19 +161,19 @@ def _mypy_target_arguments(arguments: list[str]) -> list[str]:
     return positional
 
 
-def _assert_exit_code_is_enforced(step_name: str, step_id: str) -> None:
-    script = _run_script(step_name)
+def _has_exit_code_failure_gate(script: str, step_id: str) -> bool:
     output = re.escape(f"steps.{step_id}.outputs.{step_id}_exit_code")
     gate = re.search(
         rf'if\s+\[\[.*?{output}.*?!=\s*"0".*?\]\];\s*then(?P<body>.*?)\bfi\b',
         script,
         flags=re.DOTALL,
     )
-    assert gate is not None, (
-        f"CI step {step_name!r} must fail when {step_id}_exit_code is not 0"
-    )
-    assert re.search(r"\bexit\s+1\b", gate.group("body")), (
-        f"CI step {step_name!r} must exit 1 for a failed command"
+    return gate is not None and re.search(r"\bexit\s+1\b", gate.group("body")) is not None
+
+
+def _assert_exit_code_is_enforced(step_name: str, step_id: str) -> None:
+    assert _has_exit_code_failure_gate(_run_script(step_name), step_id), (
+        f"CI step {step_name!r} must exit 1 when {step_id}_exit_code is not 0"
     )
 
 
@@ -264,6 +264,20 @@ def test_mypy_target_argument_detection_handles_option_values() -> None:
         "src"
     ]
     assert _mypy_target_arguments(["--module=src"]) == ["--module=src"]
+
+
+def test_exit_code_gate_rejects_missing_or_weakened_failure_handling() -> None:
+    step_id = "pytest"
+    output = "${{ steps.pytest.outputs.pytest_exit_code }}"
+    valid_gate = f'if [[ "{output}" != "0" ]]; then exit 1; fi'
+    no_exit = f'if [[ "{output}" != "0" ]]; then echo failed; fi'
+    wrong_exit = f'if [[ "{output}" != "0" ]]; then exit 0; fi'
+    wrong_condition = f'if [[ "{output}" == "0" ]]; then exit 1; fi'
+
+    assert _has_exit_code_failure_gate(valid_gate, step_id)
+    assert not _has_exit_code_failure_gate(no_exit, step_id)
+    assert not _has_exit_code_failure_gate(wrong_exit, step_id)
+    assert not _has_exit_code_failure_gate(wrong_condition, step_id)
 
 
 def test_ruff_job_runs_repository_lint() -> None:
