@@ -191,6 +191,35 @@ def load_data(path: str = "training_data.csv") -> pd.DataFrame:
     return df
 
 
+def _time_series_groupers(df: pd.DataFrame) -> list[pd.Series]:
+    """Group rows by asset and contiguous timestamp segment, when timestamps exist."""
+    groupers = [df["coin"]] if "coin" in df.columns else []
+    if "timestamp" not in df.columns or df.empty:
+        return groupers
+
+    timestamps = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+    if timestamps.isna().any():
+        raise ValueError("Training data contains invalid timestamps")
+    assets = (
+        df["coin"].astype(str)
+        if "coin" in df.columns
+        else pd.Series("__all__", index=df.index)
+    )
+    intervals = timestamps.groupby(assets, sort=False).diff()
+    positive_intervals = intervals[intervals > pd.Timedelta(0)]
+    cadence_by_asset = positive_intervals.groupby(
+        assets.loc[positive_intervals.index], sort=False
+    ).median()
+    typical_interval = assets.map(cadence_by_asset)
+    segment_start = (
+        intervals.isna()
+        | (intervals <= pd.Timedelta(0))
+        | (intervals > typical_interval * 1.5)
+    )
+    segments = segment_start.groupby(assets, sort=False).cumsum()
+    return [*groupers, segments]
+
+
 def add_features(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
 
@@ -201,14 +230,23 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # Additional robust features
     if "close" in out.columns:
-        out["ret_1"] = out.groupby("coin")["close"].pct_change(
-            1) if "coin" in out.columns else out["close"].pct_change(1)
-        out["ret_3"] = out.groupby("coin")["close"].pct_change(
-            3) if "coin" in out.columns else out["close"].pct_change(3)
-        out["ret_6"] = out.groupby("coin")["close"].pct_change(
-            6) if "coin" in out.columns else out["close"].pct_change(6)
-        out["vol_6"] = out.groupby("coin")["close"].pct_change().rolling(6).std().reset_index(
-            level=0, drop=True) if "coin" in out.columns else out["close"].pct_change().rolling(6).std()
+        groupers = _time_series_groupers(out)
+        close = out.groupby(groupers, sort=False)["close"] if groupers else out["close"]
+        out["ret_1"] = close.pct_change(1)
+        out["ret_3"] = close.pct_change(3)
+        out["ret_6"] = close.pct_change(6)
+        one_bar_returns = (
+            out.groupby(groupers, sort=False)["close"].pct_change()
+            if groupers
+            else out["close"].pct_change()
+        )
+        out["vol_6"] = (
+            one_bar_returns.groupby(groupers, sort=False).transform(
+                lambda values: values.rolling(6).std()
+            )
+            if groupers
+            else one_bar_returns.rolling(6).std()
+        )
 
     return out
 
@@ -223,8 +261,9 @@ def create_profit_labels(
 ) -> pd.DataFrame:
     out = df.copy()
 
-    if "coin" in out.columns:
-        future_close = out.groupby("coin")["close"].shift(-horizon)
+    groupers = _time_series_groupers(out)
+    if groupers:
+        future_close = out.groupby(groupers, sort=False)["close"].shift(-horizon)
     else:
         future_close = out["close"].shift(-horizon)
 
