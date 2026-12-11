@@ -492,7 +492,7 @@ class CryptoTradingBot:
     def _write_analytics_snapshot(
         self,
         portfolio_value: float,
-        market_analysis: dict[str, dict, Any],
+        market_analysis: dict[str, dict[str, Any]],
     ) -> None:
         snapshot_every = max(1, int(self.config.analytics_db_snapshot_every))
         if self.iteration % snapshot_every != 0:
@@ -1937,6 +1937,7 @@ if __name__ == "__main__":
         "--backtest-fee-rate",
         type=float,
         default=0.002,
+                                                        
                                                          help="Estimated exchange fee per side as a decimal (default: 0.002)",
     )
     parser.add_argument(
