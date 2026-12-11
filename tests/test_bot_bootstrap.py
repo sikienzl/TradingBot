@@ -662,3 +662,52 @@ def test_load_tabular_predictor_stays_silent_without_releases(
     assert _records(logger) == [
         "INFO|\U0001f4ca CatBoost model loaded from 'model/catboost_trading_model'."
     ]
+
+
+def test_load_tabular_predictor_blocks_missing_active_release(
+    logger: logging.Logger, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TRADING_MODEL_RELEASE_ROOT", str(tmp_path / "models"))
+
+    assert load_tabular_predictor(
+        logger,
+        _Config(use_tabular_model=True, tabular_model_backend="catboost"),
+    ) is None
+    assert any("No valid active model release" in record for record in _records(logger))
+    assert any("Continuing with rules only" in record for record in _records(logger))
+
+
+def test_load_tabular_predictor_blocks_tampered_active_release(
+    logger: logging.Logger, tmp_path, monkeypatch
+) -> None:
+    root = _release_root(tmp_path, tamper="checksum")
+    monkeypatch.setenv("TRADING_MODEL_RELEASE_ROOT", str(root))
+
+    assert load_tabular_predictor(
+        logger,
+        _Config(
+            use_tabular_model=True,
+            tabular_model_backend="catboost",
+            tabular_model_path=str(root / "active" / "cpu"),
+        ),
+    ) is None
+    assert any("failed artifact verification" in record for record in _records(logger))
+    assert any("Continuing with rules only" in record for record in _records(logger))
+
+
+def test_load_tabular_predictor_blocks_model_path_outside_active_release(
+    logger: logging.Logger, tmp_path, monkeypatch
+) -> None:
+    root = _release_root(tmp_path)
+    monkeypatch.setenv("TRADING_MODEL_RELEASE_ROOT", str(root))
+
+    assert load_tabular_predictor(
+        logger,
+        _Config(
+            use_tabular_model=True,
+            tabular_model_backend="catboost",
+            tabular_model_path="model/catboost_trading_model",
+        ),
+    ) is None
+    assert any("is outside active model release" in record for record in _records(logger))
+    assert any("Continuing with rules only" in record for record in _records(logger))

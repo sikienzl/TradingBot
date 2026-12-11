@@ -204,8 +204,38 @@ def load_tabular_predictor(logger: logging.Logger, config: Any) -> Any:
 
     A deployment that uses paired releases also states which release it is
     running before the first prediction, so the log answers "which model served
-    this decision?" without a second command.
+    this decision?" without a second command. If a release root is configured,
+    however, loading a tabular model requires a valid, verified active release
+    and an in-release CPU model path. This prevents a damaged or dangling
+    release from silently falling back to an untracked model.
     """
-    if getattr(config, "use_tabular_model", False):
-        log_active_release(logger, config)
+    if not getattr(config, "use_tabular_model", False):
+        return None
+
+    release_root = resolve_release_root()
+    if release_root:
+        active = log_active_release(logger, config)
+        if active is None or not active.artifacts_verified:
+            logger.error(
+                "Tabular model loading blocked: the configured active model release "
+                "is missing or failed artifact verification. Continuing with rules only."
+            )
+            return None
+
+        model_path = str(getattr(config, "tabular_model_path", "") or "").strip()
+        if model_path:
+            try:
+                loaded = Path(model_path).resolve()
+                inside = loaded == active.release_path or active.release_path in loaded.parents
+            except OSError:
+                inside = False
+            if not inside:
+                logger.error(
+                    "Tabular model loading blocked: TABULAR_MODEL_PATH '%s' is outside "
+                    "active model release %s. Continuing with rules only.",
+                    model_path,
+                    active.release_path,
+                )
+                return None
+
     return build_tabular_predictor(logger, config)
