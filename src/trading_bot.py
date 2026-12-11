@@ -10,9 +10,6 @@ from collections.abc import Container
 from datetime import UTC, date, datetime
 from typing import Any
 
-import ccxt
-import numpy as np
-import pandas as pd
 from dotenv import load_dotenv  # noqa: F401  (re-exported: tests patch src.trading_bot.load_dotenv)
 
 from src.ai_copilot_service import (
@@ -150,6 +147,15 @@ from src.entry_selection import (
     select_entry_candidate_shortlist as _entry_selection_select_shortlist,
 )
 from src.execution_owner import ExecutionOwnerLock, PostgresAdvisoryExecutionLease
+from src.exchange_bootstrap import (
+    ExchangeBootstrapContext as _ExchangeBootstrapContext,
+)
+from src.exchange_bootstrap import (
+    initialize_exchange as _exchange_initialize,
+)
+from src.exchange_bootstrap import (
+    load_market_info as _exchange_load_market_info,
+)
 from src.execution_service import (
     EntryHooks as _EntryHooks,
 )
@@ -1021,68 +1027,19 @@ class CryptoTradingBot:
 
     def _initialize_exchange(self):
         """Initialises the exchange with ccxt."""
-        if self.config.simulate_data:
-            logger.info(
-                "Simulation mode active, no real exchange connection.")
-            return None
-        try:
-            exchange_class = getattr(ccxt, self.config.exchange_name)
-            exchange = exchange_class({
-                'apiKey': self.config.api_key,
-                'secret': self.config.api_secret,
-                'enableRateLimit': True,  # ccxt Rate Limiting
-                'timeout': self.config.exchange_timeout_ms,
-                'options': {
-                    'adjustForTimeDifference': True,
-                    'verbose': False  # Set to True for verbose ccxt output
-                }
-            })
-            logger.info(
-                f"Exchange {self.config.exchange_name} successfully initialised.")
-            return exchange
-        except (ccxt.NetworkError, ccxt.ExchangeNotAvailable, ccxt.AuthenticationError) as e:
-            if self.config.simulation_initial_balance_from_kraken:
-                raise RuntimeError("Cannot initialize public Kraken exchange") from e
-            logger.error(
-                f"Exchange initialisation failed: {e}. Enabling simulation mode.")
-            self.config.simulate_data = True
-            return None
-        except (ccxt.BaseError, AttributeError, TypeError, ValueError) as e:
-            if self.config.simulation_initial_balance_from_kraken:
-                raise RuntimeError("Cannot initialize public Kraken exchange") from e
-            logger.error(
-                f"Unexpected error during exchange initialisation: {e}. Enabling simulation mode.")
-            self.config.simulate_data = True
-            return None
+        return _exchange_initialize(_ExchangeBootstrapContext(config=self.config))
 
     def _load_market_info(self):
         """Loads all tradeable markets from the exchange."""
-        if self.exchange is None:
-            return
-        try:
-            markets = self.exchange.load_markets()
-            for symbol, market in markets.items():
-                if market['quote'] == self.config.base_currency and market['active']:
-                    self.all_symbols.append(symbol)
-                    self.all_coins.append(market['base'])
-            # Unique coin list
-            self.all_coins = sorted(set(self.all_coins))
-            logger.info(
-                f"Loaded {len(self.all_symbols)} trading pairs and {len(self.all_coins)} coins with {self.config.base_currency}.")
-        except ccxt.BaseError as e:
-            logger.error(f"Error loading market information: {e}")
-            self.all_symbols = [
-                f"{coin}/{self.config.base_currency}" for coin in self.config.quote_currencies]
-            self.all_coins = self.config.quote_currencies
-            logger.warning(
-                "Using fallback coins for analysis due to an error loading market information.")
-        if self.config.simulate_data:
-            # Fallback for simulation mode if no markets were loaded
-            if not self.all_coins:
-                self.all_coins = ['BTC', 'ETH']
-            if not self.all_symbols:
-                self.all_symbols = [
-                    f'{coin}/{self.config.base_currency}' for coin in self.all_coins]
+        context = _ExchangeBootstrapContext(
+            config=self.config,
+            exchange=self.exchange,
+            all_symbols=self.all_symbols,
+            all_coins=self.all_coins,
+        )
+        _exchange_load_market_info(context)
+        self.all_symbols = context.all_symbols or []
+        self.all_coins = context.all_coins or []
 
     def _update_portfolio_balance(self):
         """Delegates to :func:`src.portfolio_bootstrap.update_portfolio_balance`."""
@@ -1973,7 +1930,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--backtest", action="store_true",
-                        help="Start backtest on training data")
+                        help="Start backtest on trading data")
     parser.add_argument(
         "--backtest-fee-rate",
         type=float,
