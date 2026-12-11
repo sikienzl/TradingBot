@@ -10,6 +10,8 @@ from collections.abc import Container
 from datetime import UTC, date, datetime
 from typing import Any
 
+import numpy as np
+import pandas as pd
 from dotenv import load_dotenv  # noqa: F401  (re-exported: tests patch src.trading_bot.load_dotenv)
 
 from src.ai_copilot_service import (
@@ -146,7 +148,6 @@ from src.entry_selection import (
 from src.entry_selection import (
     select_entry_candidate_shortlist as _entry_selection_select_shortlist,
 )
-from src.execution_owner import ExecutionOwnerLock, PostgresAdvisoryExecutionLease
 from src.exchange_bootstrap import (
     ExchangeBootstrapContext as _ExchangeBootstrapContext,
 )
@@ -156,6 +157,7 @@ from src.exchange_bootstrap import (
 from src.exchange_bootstrap import (
     load_market_info as _exchange_load_market_info,
 )
+from src.execution_owner import ExecutionOwnerLock, PostgresAdvisoryExecutionLease
 from src.execution_service import (
     EntryHooks as _EntryHooks,
 )
@@ -490,7 +492,7 @@ class CryptoTradingBot:
     def _write_analytics_snapshot(
         self,
         portfolio_value: float,
-        market_analysis: dict[str, dict[str, Any]],
+        market_analysis: dict[str, dict, Any],
     ) -> None:
         snapshot_every = max(1, int(self.config.analytics_db_snapshot_every))
         if self.iteration % snapshot_every != 0:
@@ -1935,7 +1937,7 @@ if __name__ == "__main__":
         "--backtest-fee-rate",
         type=float,
         default=0.002,
-        help="Estimated exchange fee per side as a decimal (default: 0.002)",
+                                                         help="Estimated exchange fee per side as a decimal (default: 0.002)",
     )
     parser.add_argument(
         "--backtest-slippage",
@@ -1946,7 +1948,7 @@ if __name__ == "__main__":
     args, _ = parser.parse_known_args()
 
     if args.backtest:
-        print("\nStarting backtest on training data...",)
+        print("\nStarting backtest on trading data...",)
         backtester = Backtester(
             data_file="training_data.csv",
             initial_cash=10000,

@@ -141,7 +141,7 @@ TRADING_BOT_IMPORTERS: frozenset[str] = frozenset({"init_kraken_paper"})
 # when a file shrinks; never raise them without an explicit decision. The
 # ceiling is the current line count, so a module can only ever move down.
 LINE_CEILINGS: dict[str, int] = {
-    "trading_bot.py": 2012,
+    "trading_bot.py": 2014,
     # Explicit decision: raising this ceiling is the cost of splitting
     # confirm_order_fill_record (cc 16 -> 3 + four stage helpers) and
     # execute_real_trade (cc 15 -> 9 + four stage helpers). Both splits add

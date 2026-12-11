@@ -60,8 +60,6 @@ def test_initialize_exchange_skips_live_connection_in_simulation(monkeypatch) ->
 
 
 def test_load_market_info_filters_quote_and_active_markets() -> None:
-    logger = _logger()
-
     class _Exchange:
         def load_markets(self):
             return {
@@ -86,8 +84,6 @@ def test_load_market_info_filters_quote_and_active_markets() -> None:
 
 
 def test_load_market_info_falls_back_on_ccxt_error() -> None:
-    logger = _logger()
-
     class _Exchange:
         def load_markets(self):
             raise ccxt.ExchangeError("boom")
@@ -106,8 +102,6 @@ def test_load_market_info_falls_back_on_ccxt_error() -> None:
 
 
 def test_load_market_info_simulation_fallback_is_used_when_empty() -> None:
-    logger = _logger()
-
     class _Exchange:
         def load_markets(self):
             return {}
