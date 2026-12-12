@@ -59,11 +59,10 @@ def test_postgres_lease_acquires_verifies_and_releases(monkeypatch, tmp_path):
     owner.assert_owned()
     owner.release()
 
-    assert len(calls) == 4
+    assert len(calls) == 3
     assert calls[0][0] == "SELECT pg_try_advisory_lock(%s)"
-    assert calls[1][0] == "SELECT pg_try_advisory_lock(%s)"
+    assert "FROM pg_locks" in calls[1][0]
     assert calls[2][0] == "SELECT pg_advisory_unlock(%s)"
-    assert calls[3][0] == "SELECT pg_advisory_unlock(%s)"
     assert connection.closed is True
 
 
