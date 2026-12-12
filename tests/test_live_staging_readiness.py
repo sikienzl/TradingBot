@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import src.live_staging_readiness as readiness
+
+
+def test_live_configuration_requires_live_mode_credentials_and_clear_kill_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("EXCHANGE_NAME", "kraken")
+    monkeypatch.setenv("KRAKEN_API_KEY", "key")
+    monkeypatch.setenv("KRAKEN_API_SECRET", "secret")
+    monkeypatch.setenv("TRADING_KILL_SWITCH_FILE", str(tmp_path / "kill-switch"))
+    monkeypatch.setenv("TRADING_FILL_RECONCILIATION_ENABLED", "true")
+
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+
+    assert checks["live_mode_disabled"].passed is True
+    assert checks["kraken_exchange"].passed is True
+    assert checks["kraken_credentials"].passed is True
+    assert checks["kill_switch_clear"].passed is True
+    assert checks["fill_reconciliation_enabled"].passed is True
+
+
+def test_live_configuration_fails_closed_when_kill_switch_exists(monkeypatch, tmp_path):
+    kill_switch = tmp_path / "kill-switch"
+    kill_switch.write_text("STOP", encoding="utf-8")
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH_FILE", str(kill_switch))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["kill_switch_clear"].passed is False
+
+
+def test_scorecard_check_is_fail_closed(monkeypatch):
+    monkeypatch.setattr(
+        readiness,
+        "scorecard_gate_settings",
+        lambda: SimpleNamespace(evaluate=lambda: SimpleNamespace(
+            allowed=False,
+            reason="no scorecard",
+            age_seconds=None,
+        )),
+    )
+
+    check = readiness.check_scorecard()
+    assert check.passed is False
+    assert check.detail == "no scorecard"
+
+
+def test_reconciliation_rejects_mismatches(monkeypatch):
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    monkeypatch.setattr(
+        readiness,
+        "reconcile_journal_fills",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            complete=True,
+            has_mismatches=True,
+            reason="reconciled",
+            orders=3,
+        ),
+    )
+
+    check = readiness.check_reconciliation(object())
+    assert check.passed is False
+
+
+def test_exchange_checks_do_not_print_secrets(monkeypatch):
+    class Exchange:
+        def load_markets(self):
+            return {"BTC/EUR": {}}
+
+        def fetch_balance(self):
+            return {"EUR": {"free": 10.0}}
+
+        def fetch_open_orders(self):
+            return []
+
+    checks = readiness.check_exchange(Exchange())
+    text = " ".join(check.detail for check in checks)
+    assert "secret" not in text.lower()
+    assert "key" not in text.lower()

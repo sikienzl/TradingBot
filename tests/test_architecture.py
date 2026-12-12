@@ -87,6 +87,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "journal_guards",
         "journal_order_reader",
         "jsonl_retention",
+        "live_staging_readiness",
         "kraken_websocket_v2",
         "market_analysis",
         "market_data",
