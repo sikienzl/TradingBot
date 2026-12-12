@@ -40,10 +40,17 @@ def check_configuration() -> list[ReadinessCheck]:
     checks: list[ReadinessCheck] = []
 
     dry_run = _env_bool("DRY_RUN", True)
+    simulate_data = _env_bool("SIMULATE_DATA", False)
     checks.append(ReadinessCheck(
-        "live_mode_disabled",
+        "live_mode_enabled",
         not dry_run,
-        "DRY_RUN=false required for live mode" if not dry_run else "DRY_RUN is enabled",
+        "DRY_RUN=false configured for live mode" if not dry_run else "DRY_RUN=true disables live mode",
+    ))
+    checks.append(ReadinessCheck(
+        "simulation_data_disabled",
+        not simulate_data,
+        "SIMULATE_DATA=false for live exchange data" if not simulate_data
+        else "SIMULATE_DATA=true conflicts with live-trading readiness",
     ))
 
     exchange = os.getenv("EXCHANGE_NAME", "kraken").strip().lower()
@@ -76,6 +83,17 @@ def check_configuration() -> list[ReadinessCheck]:
         reconciliation.enabled,
         "fill reconciliation is enabled" if reconciliation.enabled
         else "TRADING_FILL_RECONCILIATION_ENABLED is disabled",
+    ))
+
+    from src.risk_state import read_risk_state
+
+    risk_state_path = os.getenv("TRADING_RISK_STATE_FILE", ".trading_risk_state.json")
+    risk_state = read_risk_state(risk_state_path)
+    checks.append(ReadinessCheck(
+        "risk_state_readable",
+        not risk_state.unreadable,
+        "risk state is missing or readable" if not risk_state.unreadable
+        else f"risk state is unreadable or invalid: {risk_state_path}",
     ))
 
     return checks

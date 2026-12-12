@@ -44,19 +44,12 @@ class PostgresAdvisoryExecutionLease:
         if self.connection is None or self.connection.closed:
             raise RuntimeError("Cluster execution lease connection is not active")
 
-        unsigned = self.lock_key & ((1 << 64) - 1)
-        low_unsigned = unsigned & 0xFFFFFFFF
-        high_unsigned = (unsigned >> 32) & 0xFFFFFFFF
-        high = high_unsigned - (1 << 32) if high_unsigned >= (1 << 31) else high_unsigned
-        low = low_unsigned - (1 << 32) if low_unsigned >= (1 << 31) else low_unsigned
-
         with self.connection.cursor() as cursor:
             cursor.execute(
                 "SELECT EXISTS ("
                 "SELECT 1 FROM pg_locks "
                 "WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
-                "AND granted AND classid = %s AND objid = %s)",
-                (high, low),
+                "AND granted AND objsubid = 2)",
             )
             row = cursor.fetchone()
             if not row or row[0] is not True:

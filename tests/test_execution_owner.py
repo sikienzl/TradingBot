@@ -31,7 +31,7 @@ def test_postgres_lease_acquires_verifies_and_releases(monkeypatch, tmp_path):
         def __exit__(self, *_args):
             return None
 
-        def execute(self, query, params):
+        def execute(self, query, params=None):
             calls.append((query, params))
 
         def fetchone(self):
@@ -106,3 +106,47 @@ def test_postgres_lease_denial_releases_local_lock(monkeypatch, tmp_path):
     replacement = ExecutionOwnerLock(path)
     replacement.acquire()
     replacement.release()
+
+
+def test_postgres_lease_assert_owned_fails_when_lock_is_lost(monkeypatch, tmp_path):
+    class Cursor:
+        def __init__(self):
+            self.owned = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute(self, query, *_args):
+            if "pg_locks" in query:
+                self.owned = False
+
+        def fetchone(self):
+            return (self.owned,)
+
+    class Connection:
+        closed = False
+
+        def cursor(self):
+            return Cursor()
+
+        def close(self):
+            self.closed = True
+
+    connection = Connection()
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "psycopg",
+        type("Psycopg", (), {"connect": staticmethod(lambda *_args, **_kwargs: connection)}),
+    )
+
+    lease = PostgresAdvisoryExecutionLease("postgresql://test", "account")
+    owner = ExecutionOwnerLock(str(tmp_path / "bot.lock"), lease)
+    owner.acquire()
+
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        owner.assert_owned()
+
+    owner.release()
