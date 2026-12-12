@@ -32,11 +32,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps({
+            "schema_version": 1,
             "ready": ready,
+            "passed": sum(check.passed for check in checks),
+            "failed": sum(not check.passed for check in checks),
             "checks": [check.to_dict() for check in checks],
         }, sort_keys=True))
     else:
-        print("Live staging readiness:", "READY" if ready else "NOT READY")
+        passed = sum(check.passed for check in checks)
+        failed = len(checks) - passed
+        print(
+            f"Live staging readiness: {'READY' if ready else 'NOT READY'} "
+            f"({passed} passed, {failed} failed)"
+        )
         for check in checks:
             marker = "PASS" if check.passed else "FAIL"
             print(f"  [{marker}] {check.name}: {check.detail}")
