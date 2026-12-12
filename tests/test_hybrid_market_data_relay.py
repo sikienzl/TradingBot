@@ -157,7 +157,9 @@ def test_non_positive_window_or_interval_is_rejected(
 
 
 def test_stream_id_changes_between_restarts(build_relay) -> None:
-    assert build_relay().stream_id != build_relay().stream_id
+    first = build_relay().stream_id
+    second = build_relay().stream_id
+    assert first != second
 
 
 def test_ticks_below_window_never_flush(build_relay) -> None:

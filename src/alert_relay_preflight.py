@@ -66,13 +66,6 @@ EXIT_CLEAN = 0
 EXIT_FINDINGS = 1
 EXIT_DELIVERY_FAILED = 2
 
-# ``KEY=value`` lines, tolerating the ``export`` prefix systemd accepts.
-ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
-# A URL that still contains the template marker is not a configured receiver.
-PLACEHOLDER_PATTERN = re.compile(
-    r"example\.invalid|localhost|127\.0\.0\.1|<[^>]*>|\bREPLACE_WITH|\bchange[-_]?me",
-    re.IGNORECASE,
-)
 # Minimal Alertmanager config reader: the webhook receiver URL and whether
 # resolved notifications are enabled. No YAML dependency, same style as
 # ``tests/test_alert_rules.py``. MULTILINE because the whole file is scanned.
@@ -218,6 +211,20 @@ def _account_group(gid: int) -> str:
         return str(gid)
 
 
+def parse_env_line(line: str) -> tuple[str, str] | None:
+    """Parse one KEY=value line without regular-expression backtracking."""
+    stripped = line.strip()
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    if "=" not in stripped:
+        return None
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    if not key or not key[0].isalpha() or not all(ch.isalnum() or ch == "_" for ch in key):
+        return None
+    return key, value.strip().strip('"').strip("'")
+
+
 def read_env_file(path: Path) -> dict[str, str]:
     """Parse a relay environment file. An unreadable file yields no values."""
     try:
@@ -228,10 +235,11 @@ def read_env_file(path: Path) -> dict[str, str]:
     for line in text.splitlines():
         if line.lstrip().startswith("#"):
             continue
-        match = ENV_LINE.match(line)
-        if not match:
+        result = parse_env_line(line)
+        if result is None:
             continue
-        values[match.group(1)] = match.group(2).strip('"').strip("'")
+        key, value = result
+        values[key] = value
     return values
 
 
@@ -288,7 +296,7 @@ def check_webhook_url(url: str) -> list[Finding]:
         findings.append(
             Finding("webhook_url_invalid", f"{WEBHOOK_URL_KEY} has no host")
         )
-    if PLACEHOLDER_PATTERN.search(url):
+    if is_placeholder_url(url):
         findings.append(
             Finding(
                 "webhook_url_placeholder",
@@ -340,7 +348,7 @@ def check_alertmanager_wiring(
         findings.append(
             Finding("alertmanager_no_webhook", f"{path} configures no webhook receiver")
         )
-    expected = f"http://{RELAY_HOST}:{port}{RELAY_PATH}"
+    expected = f"http://{RELAY_HOST}:{port}{RELAY_PATH}"  # NOSONAR python:S5332 - loopback-only relay
     if urls and expected not in urls:
         findings.append(
             Finding(
@@ -359,7 +367,7 @@ def check_alertmanager_wiring(
 
 
 def relay_endpoint(port: int) -> str:
-    return f"http://{RELAY_HOST}:{int(port)}{RELAY_PATH}"
+    return f"http://{RELAY_HOST}:{int(port)}{RELAY_PATH}"  # NOSONAR python:S5332 - loopback-only relay
 
 
 def synthetic_alert_payload(now: datetime | None = None) -> bytes:
@@ -573,3 +581,20 @@ def read_report_marker(path: str) -> dict[str, str] | None:
     if not path:
         return None
     return read_task_status(Path(path))
+
+
+PLACEHOLDER_MARKERS = (
+    "example.invalid",
+    "localhost",
+    "127.0.0.1",
+    "<",
+    "replace_with",
+    "change-me",
+    "change_me",
+)
+
+
+def is_placeholder_url(url: str) -> bool:
+    """Return whether a URL still contains a documented template marker."""
+    lowered = url.lower()
+    return any(marker in lowered for marker in PLACEHOLDER_MARKERS)

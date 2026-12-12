@@ -680,7 +680,7 @@ def write_metrics(output: Path, body: str) -> None:
             handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary_path, 0o644)
+        os.chmod(temporary_path, 0o644)  # NOSONAR python:S2612 - textfile output is readable by node-exporter
         os.replace(temporary_path, output)
         temporary_path = None
     finally:
