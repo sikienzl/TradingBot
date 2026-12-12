@@ -241,6 +241,6 @@ class MetricsHandler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     server = HTTPServer(('0.0.0.0', 9200), MetricsHandler)
-    print('PnL Metrics Exporter running on http://0.0.0.0:9200/metrics', file=sys.stderr)
+    print('PnL Metrics Exporter running on http://0.0.0.0:9200/metrics', file=sys.stderr)  # NOSONAR python:S5332 - local metrics endpoint
     sys.stderr.flush()
     server.serve_forever()

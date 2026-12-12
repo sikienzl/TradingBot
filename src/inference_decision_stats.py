@@ -69,7 +69,7 @@ _DISABLED_VALUES = frozenset({"", "off", "none", "false", "no", "disabled"})
 class BackendStats:
     """Cumulative per-backend decision counters read from disk."""
 
-    #: Decisions per normalised backend name.
+    #: Decisions per normalised backend label.
     counts: dict[str, int] = field(default_factory=dict)
     #: Backend that served the most recent decision, ``None`` when unknown.
     last_backend: str | None = None
@@ -219,7 +219,7 @@ def write_backend_stats(
             handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary, 0o644)
+        os.chmod(temporary, 0o600)
         os.replace(temporary, target)
         temporary = None
     finally:

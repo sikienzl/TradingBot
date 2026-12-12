@@ -288,7 +288,7 @@ def check_webhook_url(url: str) -> list[Finding]:
         findings.append(
             Finding("webhook_url_invalid", f"{WEBHOOK_URL_KEY} has no host")
         )
-    if PLACEHOLDER_PATTERN.search(url):
+    if is_placeholder_url(url):
         findings.append(
             Finding(
                 "webhook_url_placeholder",
@@ -340,7 +340,7 @@ def check_alertmanager_wiring(
         findings.append(
             Finding("alertmanager_no_webhook", f"{path} configures no webhook receiver")
         )
-    expected = f"http://{RELAY_HOST}:{port}{RELAY_PATH}"
+    expected = f"http://{RELAY_HOST}:{port}{RELAY_PATH}"  # NOSONAR python:S5332 - loopback-only relay
     if urls and expected not in urls:
         findings.append(
             Finding(
@@ -359,7 +359,7 @@ def check_alertmanager_wiring(
 
 
 def relay_endpoint(port: int) -> str:
-    return f"http://{RELAY_HOST}:{int(port)}{RELAY_PATH}"
+    return f"http://{RELAY_HOST}:{int(port)}{RELAY_PATH}"  # NOSONAR python:S5332 - loopback-only relay
 
 
 def synthetic_alert_payload(now: datetime | None = None) -> bytes:
@@ -573,3 +573,20 @@ def read_report_marker(path: str) -> dict[str, str] | None:
     if not path:
         return None
     return read_task_status(Path(path))
+
+
+PLACEHOLDER_MARKERS = (
+    "example.invalid",
+    "localhost",
+    "127.0.0.1",
+    "<",
+    "replace_with",
+    "change-me",
+    "change_me",
+)
+
+
+def is_placeholder_url(url: str) -> bool:
+    """Return whether a URL still contains a documented template marker."""
+    lowered = url.lower()
+    return any(marker in lowered for marker in PLACEHOLDER_MARKERS)

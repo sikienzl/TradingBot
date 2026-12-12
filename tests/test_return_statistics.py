@@ -139,9 +139,9 @@ def test_monte_carlo_position_fraction_scales_risk_down():
 
 def test_monte_carlo_is_seeded_and_validates_input():
     data = _noise(50, 0.0, 0.02)
-    assert monte_carlo_drawdown(data, n_paths=100, seed=9) == monte_carlo_drawdown(
-        data, n_paths=100, seed=9
-    )
+    first = monte_carlo_drawdown(data, n_paths=100, seed=9)
+    second = monte_carlo_drawdown(data, n_paths=100, seed=9)
+    assert first == second
     assert monte_carlo_drawdown([0.1]) is None
     with pytest.raises(ValueError, match="n_paths"):
         monte_carlo_drawdown(data, n_paths=0)

@@ -183,10 +183,10 @@ class KrakenWebSocketV2:
 
         # Storage setup
         default_buffer_path: str = os.getenv(
-            "HAILO8_LOCAL_TICK_PATH", "/tmp/trading_ticks"
+            "HAILO8_LOCAL_TICK_PATH", str(Path.home() / ".local" / "state" / "trading" / "trading_ticks")
         )
-        self.buffer_path = Path(buffer_path or default_buffer_path)
-        self.buffer_path.mkdir(parents=True, exist_ok=True)
+        self.buffer_path = Path(buffer_path or default_buffer_path).expanduser()
+        self.buffer_path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db_path = self.buffer_path / "kraken_ticks.db"
         self._init_db()
         self.reconnect_timeout = int(
