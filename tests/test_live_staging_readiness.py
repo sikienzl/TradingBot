@@ -84,6 +84,24 @@ def test_reconciliation_rejects_mismatches(monkeypatch):
     assert check.passed is False
 
 
+def test_exchange_balance_requires_configured_base_currency(monkeypatch):
+    class Exchange:
+        def load_markets(self):
+            return {"BTC/EUR": {}}
+
+        def fetch_balance(self):
+            return {"BTC": {"free": 0.1, "total": 0.1}}
+
+        def fetch_open_orders(self):
+            return []
+
+    monkeypatch.setenv("BASE_CURRENCY", "EUR")
+    checks = {check.name: check for check in readiness.check_exchange(Exchange())}
+
+    assert checks["exchange_balance"].passed is False
+    assert "EUR" in checks["exchange_balance"].detail
+
+
 def test_exchange_checks_do_not_print_secrets(monkeypatch):
     class Exchange:
         def load_markets(self):
@@ -113,6 +131,21 @@ def test_live_configuration_rejects_simulated_market_data(monkeypatch, tmp_path)
 
     checks = {check.name: check for check in readiness.check_configuration()}
     assert checks["simulation_data_disabled"].passed is False
+
+
+def test_live_configuration_rejects_unwritable_risk_state(monkeypatch, tmp_path):
+    risk_state = tmp_path / "risk-state.json"
+    risk_state.write_text('{}', encoding="utf-8")
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(risk_state))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    monkeypatch.setattr(readiness.os, "access", lambda *_args: False)
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["risk_state_writable"].passed is False
 
 
 def test_live_configuration_rejects_unreadable_risk_state(monkeypatch, tmp_path):

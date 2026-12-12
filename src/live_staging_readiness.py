@@ -96,6 +96,20 @@ def check_configuration() -> list[ReadinessCheck]:
         else f"risk state is unreadable or invalid: {risk_state_path}",
     ))
 
+    risk_path = Path(risk_state_path)
+    if risk_path.exists():
+        risk_writable = risk_path.is_file() and os.access(risk_path, os.R_OK | os.W_OK)
+    else:
+        risk_writable = risk_path.parent.exists() and os.access(
+            risk_path.parent, os.W_OK | os.X_OK
+        )
+    checks.append(ReadinessCheck(
+        "risk_state_writable",
+        risk_writable,
+        f"risk state can be updated: {risk_state_path}" if risk_writable
+        else f"risk state cannot be updated: {risk_state_path}",
+    ))
+
     return checks
 
 
@@ -149,6 +163,35 @@ def check_cluster_lease() -> ReadinessCheck:
     )
 
 
+def _check_exchange_balance(exchange: Any) -> ReadinessCheck:
+    try:
+        balance = exchange.fetch_balance()
+        if not isinstance(balance, dict):
+            raise TypeError("unexpected balance response")
+
+        base_currency = os.getenv("BASE_CURRENCY", "EUR").strip().upper()
+        base_balance = balance.get(base_currency)
+        if isinstance(base_balance, dict):
+            value = base_balance.get("free")
+            if value is None:
+                value = base_balance.get("total")
+        else:
+            free_balance = balance.get("free")
+            value = free_balance.get(base_currency) if isinstance(free_balance, dict) else None
+
+        if not isinstance(value, (int, float)):
+            raise TypeError(f"base-currency balance missing or invalid: {base_currency}")
+        if value < 0:
+            raise ValueError(f"base-currency balance is negative: {base_currency}")
+        return ReadinessCheck(
+            "exchange_balance",
+            True,
+            f"private balance query succeeded ({base_currency} balance available)",
+        )
+    except Exception as exc:  # noqa: BLE001 - readiness checks fail closed
+        return ReadinessCheck("exchange_balance", False, f"balance query failed: {exc}")
+
+
 def check_exchange(exchange: Any | None = None) -> list[ReadinessCheck]:
     checks: list[ReadinessCheck] = []
     if exchange is None:
@@ -171,13 +214,7 @@ def check_exchange(exchange: Any | None = None) -> list[ReadinessCheck]:
     except Exception as exc:  # noqa: BLE001 - readiness checks fail closed
         checks.append(ReadinessCheck("exchange_markets", False, f"market load failed: {exc}"))
 
-    try:
-        balance = exchange.fetch_balance()
-        if not isinstance(balance, dict):
-            raise TypeError("unexpected balance response")
-        checks.append(ReadinessCheck("exchange_balance", True, "private balance query succeeded"))
-    except Exception as exc:  # noqa: BLE001 - readiness checks fail closed
-        checks.append(ReadinessCheck("exchange_balance", False, f"balance query failed: {exc}"))
+    checks.append(_check_exchange_balance(exchange))
 
     try:
         open_orders = exchange.fetch_open_orders()
