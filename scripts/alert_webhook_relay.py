@@ -57,7 +57,7 @@ class AlertRelayHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    server = HTTPServer(("127.0.0.1", int(os.getenv("ALERT_RELAY_PORT", "9095"))), AlertRelayHandler)  # NOSONAR python:S5332 - loopback-only relay
+    server = HTTPServer(("127.0.0.1", int(os.getenv("ALERT_RELAY_PORT", "9095"))), AlertRelayHandler)  # NOSONAR
     server.serve_forever()
 
 

@@ -68,11 +68,6 @@ EXIT_DELIVERY_FAILED = 2
 
 # ``KEY=value`` lines, tolerating the ``export`` prefix systemd accepts.
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
-# A URL that still contains the template marker is not a configured receiver.
-PLACEHOLDER_PATTERN = re.compile(
-    r"example\.invalid|localhost|127\.0\.0\.1|<[^>]*>|\bREPLACE_WITH|\bchange[-_]?me",
-    re.IGNORECASE,
-)
 # Minimal Alertmanager config reader: the webhook receiver URL and whether
 # resolved notifications are enabled. No YAML dependency, same style as
 # ``tests/test_alert_rules.py``. MULTILINE because the whole file is scanned.
