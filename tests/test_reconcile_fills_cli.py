@@ -26,7 +26,11 @@ from scripts.reconcile_fills import (
     config_from_args,
     main,
 )
-from src.fill_reconciliation import marker_int, read_report_marker
+from src.fill_reconciliation import (
+    marker_int,
+    read_report_marker,
+    reconcile_journal_fills,
+)
 from src.fill_reconciliation_history import (
     HISTORY_PATH_ENV,
     read_pass_history,
@@ -280,6 +284,10 @@ def test_cli_appends_the_pass_to_the_history(live_env, monkeypatch, capsys) -> N
 
 def test_cli_history_records_the_same_pass_twice_as_duplicate(live_env, monkeypatch) -> None:
     """Re-running the same pass must not inflate the streak the alerts count."""
+    def fixed_reconcile(config: Any, **kwargs: Any) -> Any:
+        return reconcile_journal_fills(config, now=STAMP, **kwargs)
+
+    monkeypatch.setattr("scripts.reconcile_fills.reconcile_journal_fills", fixed_reconcile)
     _journal(live_env, [_row()])
     _use_exchange(monkeypatch, FakeExchange([_exchange_order("cid-1", filled=0.2)]))
 
