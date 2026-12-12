@@ -66,8 +66,6 @@ EXIT_CLEAN = 0
 EXIT_FINDINGS = 1
 EXIT_DELIVERY_FAILED = 2
 
-# ``KEY=value`` lines, tolerating the ``export`` prefix systemd accepts.
-ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 # Minimal Alertmanager config reader: the webhook receiver URL and whether
 # resolved notifications are enabled. No YAML dependency, same style as
 # ``tests/test_alert_rules.py``. MULTILINE because the whole file is scanned.
@@ -213,6 +211,20 @@ def _account_group(gid: int) -> str:
         return str(gid)
 
 
+def parse_env_line(line: str) -> tuple[str, str] | None:
+    """Parse one KEY=value line without regular-expression backtracking."""
+    stripped = line.strip()
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    if "=" not in stripped:
+        return None
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    if not key or not key[0].isalpha() or not all(ch.isalnum() or ch == "_" for ch in key):
+        return None
+    return key, value.strip().strip('"').strip("'")
+
+
 def read_env_file(path: Path) -> dict[str, str]:
     """Parse a relay environment file. An unreadable file yields no values."""
     try:
@@ -223,10 +235,11 @@ def read_env_file(path: Path) -> dict[str, str]:
     for line in text.splitlines():
         if line.lstrip().startswith("#"):
             continue
-        match = ENV_LINE.match(line)
-        if not match:
+        result = parse_env_line(line)
+        if result is None:
             continue
-        values[match.group(1)] = match.group(2).strip('"').strip("'")
+        key, value = result
+        values[key] = value
     return values
 
 
