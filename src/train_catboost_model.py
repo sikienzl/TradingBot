@@ -479,6 +479,7 @@ def train_model(
             digest.update(block)
     training_data_sha256 = digest.hexdigest()
     df = load_data(data_path)
+    df = validate_training_data(df)
     df = add_features(df)
     present_research_features = set(RESEARCH_FEATURE_COLUMNS).intersection(
         df.columns
@@ -644,6 +645,78 @@ def train_model(
         print(f"Walk-Forward Report gespeichert: {walk_forward_path}")
 
     print(f"\nModell gespeichert: {model_path}")
+
+
+def _validate_training_timestamps(df: pd.DataFrame) -> pd.DataFrame:
+    if "timestamp" not in df.columns:
+        return df
+    timestamps = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+    if timestamps.isna().any():
+        invalid_count = int(timestamps.isna().sum())
+        raise ValueError(
+            f"Training data contains {invalid_count} invalid timestamp value(s)"
+        )
+    out = df.copy()
+    out["timestamp"] = timestamps.dt.tz_convert("UTC").dt.tz_localize(None)
+    return out
+
+
+def _validate_training_coins(df: pd.DataFrame) -> pd.DataFrame:
+    if "coin" not in df.columns:
+        return df
+    coins = df["coin"].astype("string").str.strip()
+    if coins.isna().any() or coins.eq("").any():
+        raise ValueError("Training data contains empty coin symbols")
+    invalid_coins = coins.map(
+        lambda coin: bool("/" in coin and not coin.endswith("/EUR"))
+    )
+    if invalid_coins.any():
+        raise ValueError("Training data contains invalid coin symbol(s)")
+    out = df.copy()
+    out["coin"] = coins
+    return out
+
+
+def _validate_training_close(df: pd.DataFrame) -> pd.DataFrame:
+    if "close" not in df.columns:
+        return df
+    close = pd.to_numeric(df["close"], errors="coerce")
+    if close.isna().any():
+        invalid_count = int(close.isna().sum())
+        raise ValueError(
+            f"Training data contains {invalid_count} invalid close value(s)"
+        )
+    if not np.isfinite(close.to_numpy()).all():
+        raise ValueError("Training data contains non-finite close values")
+    negative_count = int((close < 0).sum())
+    if negative_count:
+        raise ValueError(
+            f"close price must be non-negative; found {negative_count} value(s)"
+        )
+    zero_count = int((close == 0).sum())
+    if zero_count:
+        raise ValueError(
+            f"Training data contains {zero_count} non-positive close value(s)"
+        )
+    out = df.copy()
+    out["close"] = close
+    return out
+
+
+def validate_training_data(df: pd.DataFrame) -> pd.DataFrame:
+    """Validate market rows before feature engineering or label generation."""
+    if df.empty:
+        raise ValueError("Training data is empty")
+    out = _validate_training_timestamps(df)
+    out = _validate_training_coins(out)
+    out = _validate_training_close(out)
+    if "coin" in out.columns and "timestamp" in out.columns:
+        duplicate_count = int(out.duplicated(["coin", "timestamp"], keep=False).sum())
+        if duplicate_count:
+            raise ValueError(
+                f"Training data contains {duplicate_count} duplicate coin/timestamp row(s)"
+            )
+    return out
 
 
 def main() -> None:

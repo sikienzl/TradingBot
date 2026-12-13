@@ -14,6 +14,7 @@ from src.train_catboost_model import (
     probability_metrics,
     run_walk_forward_evaluation,
     train_val_split_time,
+    validate_training_data,
 )
 
 
@@ -320,3 +321,100 @@ def test_train_val_split_purges_per_coin_without_timestamps():
 
     assert len(validation) == 6
     assert train["coin"].tolist() == ["BTC", "ETH"] * 2
+
+
+def test_validate_training_data_rejects_negative_prices():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC"] * 3,
+            "timestamp": pd.date_range("2024-01-01", periods=3, freq="1h"),
+            "close": [100.0, -101.0, 102.0],
+        }
+    )
+
+    with pytest.raises(ValueError, match="close price must be non-negative"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_rejects_duplicate_market_rows():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC"] * 3,
+            "timestamp": [
+                "2024-01-01 00:00:00",
+                "2024-01-01 00:00:00",
+                "2024-01-01 02:00:00",
+            ],
+            "close": [100.0, 101.0, 102.0],
+        }
+    )
+
+    with pytest.raises(ValueError, match="duplicate coin/timestamp"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_rejects_invalid_coin_symbols():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC/USD", "ETH/EUR"] * 3,
+            "timestamp": pd.date_range("2024-01-01", periods=6, freq="1h"),
+            "close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+        }
+    )
+
+    with pytest.raises(ValueError, match="invalid coin symbol"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_rejects_invalid_close_values():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC/EUR", "ETH/EUR"],
+            "timestamp": ["2026-12-13 12:00:00", "2026-12-13 13:00:00"],
+            "close": [100.0, "not-a-number"],
+        }
+    )
+
+    with pytest.raises(ValueError, match="1 invalid close value"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_rejects_non_positive_close():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC/EUR"],
+            "timestamp": ["2026-12-13 12:00:00"],
+            "close": [0.0],
+        }
+    )
+
+    with pytest.raises(ValueError, match="1 non-positive close value"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_rejects_duplicate_coin_timestamp_rows():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC/EUR", "BTC/EUR"],
+            "timestamp": ["2026-12-13 12:00:00", "2026-12-13 12:00:00"],
+            "close": [100.0, 101.0],
+        }
+    )
+
+    with pytest.raises(ValueError, match="duplicate coin/timestamp"):
+        validate_training_data(df)
+
+
+def test_validate_training_data_normalizes_and_accepts_valid_rows():
+    df = pd.DataFrame(
+        {
+            "coin": [" BTC/EUR ", "ETH/EUR"],
+            "timestamp": ["2026-12-13T12:00:00Z", "2026-12-13T13:00:00+01:00"],
+            "close": [100.0, 200.0],
+        }
+    )
+
+    out = validate_training_data(df)
+
+    assert out["coin"].tolist() == ["BTC/EUR", "ETH/EUR"]
+    assert out["timestamp"].dt.tz is None
