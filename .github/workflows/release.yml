@@ -88,6 +88,8 @@ jobs:
              scripts/check_alert_relay_config.py \
              scripts/daily_dryrun_review.py \
              scripts/run_daily_dryrun_review.sh \
+             scripts/daily_readiness_report.py \
+             scripts/run_daily_readiness_report.sh \
              "${PKG}/scripts/"
           cp deploy/trading-bot.service \
              deploy/pnl-exporter.service \
@@ -125,6 +127,8 @@ jobs:
              deploy/research-signal.timer \
              deploy/daily-dryrun-review.service \
              deploy/daily-dryrun-review.timer \
+             deploy/daily-readiness.service \
+             deploy/daily-readiness.timer \
              "${PKG}/deploy/"
 
           # Release metadata inside package
