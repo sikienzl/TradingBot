@@ -53,6 +53,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "coin_analysis",
         "data_preparation",
         "data_staleness",
+        "daily_readiness",
         "dry_run_execution",
         "dry_run_safety_store",
         "entry_selection",

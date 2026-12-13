@@ -1,0 +1,14 @@
+[Unit]
+Description=Trading Bot - Daily Readiness Report
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=trading
+Group=trading
+WorkingDirectory=/opt/trading_2
+EnvironmentFile=/opt/trading_2/.env
+ExecStart=/bin/bash /opt/trading_2/scripts/run_daily_readiness_report.sh
+StandardOutput=append:/opt/trading_2/logs/daily_readiness.log
+StandardError=append:/opt/trading_2/logs/daily_readiness.log

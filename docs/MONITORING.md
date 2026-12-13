@@ -252,6 +252,16 @@ writes the same marker to `$PUBLIC_PAPER_REPORT_DIR/latest_status.env`
 own units out of the Pi package, so that marker is only exported on a host that
 also runs the health exporter.
 
+## Daily market and cluster readiness
+
+The Pi/cluster package may run `deploy/daily-readiness.service` from
+`deploy/daily-readiness.timer`. `scripts/daily_readiness_report.py` is read-only:
+it checks `TRADING_MARKET_DATA_DIR`, candle freshness and gaps, the 16 December
+collection target, `DRY_RUN=true`, and an optional `HAILO_HEALTH_URL`. It writes
+`results/daily_readiness/latest_readiness.{json,txt}` and a `latest_status.env`
+marker using the generic scheduled-task exit-code contract. It does not place
+orders, modify risk state, or enable live trading.
+
 ## Runtime health and alert delivery
 
 The Pi monitoring installer installs a 30-second operational-health timer. It
