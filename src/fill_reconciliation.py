@@ -326,7 +326,6 @@ def _compare(journal: JournalOrder, order: ExchangeOrder) -> tuple[str, str, boo
         and order.fee_base is not None
         and not _close(journal.fee_base, order.fee_base)
     )
-
     if expected is None or filled is None:
         reason = "fill quantity is not reported on both sides"
         if fee_mismatch:
@@ -335,21 +334,13 @@ def _compare(journal: JournalOrder, order: ExchangeOrder) -> tuple[str, str, boo
 
     if not _close(expected, filled):
         status = STATUS_PARTIAL if filled < expected else STATUS_UNMATCHED
-        reason = (
-            f"journal booked {expected:.8f} {journal.coin}, "
-            f"exchange filled {filled:.8f}"
-        )
+        reason = f"journal booked {expected:.8f} {journal.coin}, exchange filled {filled:.8f}"
         if fee_mismatch:
             reason += "; the journalled fee differs from the exchange fee record"
         return status, reason, True, fee_mismatch
 
     if fee_mismatch:
-        return (
-            STATUS_MATCHED,
-            "fill matches; the journalled fee differs from the exchange fee record",
-            False,
-            True,
-        )
+        return STATUS_MATCHED, "fill matches; the journalled fee differs from the exchange fee record", False, True
     return STATUS_MATCHED, "fill matches the exchange order", False, False
 
 
