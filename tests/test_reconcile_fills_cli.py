@@ -237,7 +237,7 @@ def test_cli_findings_filter_hides_other_statuses(live_env, monkeypatch, capsys)
     _journal(live_env, [_row(client_order_id="")])
     _use_exchange(monkeypatch, FakeExchange([]))
 
-    assert main(["--findings", "unmatched"]) == EXIT_CLEAN
+    assert main(["--findings", "unmatched"]) == EXIT_INCOMPLETE
     out = capsys.readouterr().out
     assert "not checkable:       1" in out
     assert "findings (" not in out

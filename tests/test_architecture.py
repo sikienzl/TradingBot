@@ -77,6 +77,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "fill_reconciliation",
         "fill_reconciliation_history",
         "fill_reconciliation_report",
+        "fill_reconciliation_validation",
         "get_account_balance",
         "get_data",
         "go_no_go_scorecard",
