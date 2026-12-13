@@ -9,6 +9,7 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _ROOT not in sys.path:
@@ -25,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _text(report: dict[str, object]) -> str:
+def _text(report: dict[str, Any]) -> str:
     lines = [
         "Daily Trading Readiness",
         f"Generated: {report['generated_at_utc']}",
