@@ -153,6 +153,7 @@ class _Pass:
     exchange_quantity: float = 0.0
     journal_fees: float = 0.0
     exchange_fees: float = 0.0
+    unverified: int = 0
 
     def record(
         self,
@@ -163,6 +164,8 @@ class _Pass:
     ) -> None:
         self.counts[status] = self.counts.get(status, 0) + 1
         self.findings.append(_finding(journal, order, status, reason))
+        if status == STATUS_NOT_CHECKABLE:
+            self.unverified += 1
 
     def add_totals(
         self, journal: JournalOrder, order: ExchangeOrder, include_exchange: bool
@@ -305,9 +308,11 @@ def _compare(journal: JournalOrder, order: ExchangeOrder) -> tuple[str, str, boo
         booked_coin = journal.amount_coin
         if booked_coin is None and journal.amount_base is not None and journal.price:
             booked_coin = journal.amount_base / journal.price
-        if (booked_coin or 0.0) > 0:
-            return STATUS_UNMATCHED, f"exchange order is {order.status} but the journal booked a fill", True, False
-        return STATUS_MATCHED, f"exchange order is {order.status}, journal booked no fill", False, False
+        exchange_filled = order.filled if order.filled is not None else order.amount
+        disagree = ((booked_coin or 0.0) > 0) != ((exchange_filled or 0.0) > 0)
+        if disagree:
+            return STATUS_UNMATCHED, f"exchange order is {order.status} but fill sides disagree", True, False
+        return STATUS_MATCHED, f"exchange order is {order.status}, fill sides agree", False, False
 
     expected = _expected_coin(journal)
     filled = order.filled
@@ -488,8 +493,8 @@ def reconcile_journal_fills(  # noqa: C901
         else:
             _apply_missing_id(journal, state)
 
-    complete = state.errors == 0
-    reason = "reconciled" if complete else f"{state.errors} exchange order lookup(s) failed"
+    complete = state.errors == 0 and state.unverified == 0
+    reason = "reconciled" if complete else (f"{state.errors} exchange order lookup(s) failed" if state.errors else f"{state.unverified} journal row(s) not checkable")
     return _report(complete, reason, checked_at, config, state, len(journal_orders))
 
 

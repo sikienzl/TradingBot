@@ -459,7 +459,8 @@ def test_rows_without_client_order_id_are_not_checkable(tmp_path: Path) -> None:
         live_row("", run_id="legacy"),
         live_row("", coin="BTC", run_id="run-2"),
     ])
-    assert report.complete is True
+    assert report.complete is False
+    assert report.reason == "2 journal row(s) not checkable"
     assert report.counts[STATUS_NOT_CHECKABLE] == 2
     reasons = {finding.reason for finding in report.findings}
     assert reasons == {"journal row predates client order ids", "journal row has no client order id"}
@@ -707,3 +708,18 @@ def test_partial_fill_and_fee_mismatch_are_both_reported(tmp_path: Path) -> None
     assert report.has_mismatches is True
     assert "exchange filled" in report.findings[0].reason
     assert "fee differs" in report.findings[0].reason
+
+
+def test_cancelled_order_with_exchange_fill_is_a_mismatch(tmp_path: Path) -> None:
+    exchange = FakeExchange(
+        closed=[exchange_order("cid-1", status="canceled", filled=0.2, cost=400.0)]
+    )
+    report = reconcile(
+        tmp_path,
+        exchange,
+        [live_row("cid-1", amount_coin=0.0, amount_base=0.0)],
+    )
+    assert report.complete is True
+    assert report.counts[STATUS_UNMATCHED] == 1
+    assert report.quantity_mismatch == 1
+    assert "fill sides disagree" in report.findings[0].reason
