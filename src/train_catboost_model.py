@@ -184,10 +184,16 @@ def probability_metrics(
     }
 
 
-def load_data(path: str = "training_data.csv") -> pd.DataFrame:
-    df = pd.read_csv(path)
+def load_data(path: str | pd.DataFrame = "training_data.csv") -> pd.DataFrame:
+    df = pd.read_csv(path) if isinstance(path, (str, os.PathLike)) else path.copy()
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        timestamps = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        if timestamps.isna().any():
+            invalid_count = int(timestamps.isna().sum())
+            raise ValueError(
+                f"Training data contains {invalid_count} invalid timestamp value(s)"
+            )
+        df["timestamp"] = timestamps.dt.tz_convert("UTC").dt.tz_localize(None)
     return df
 
 
