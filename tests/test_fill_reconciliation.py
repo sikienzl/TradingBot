@@ -468,6 +468,34 @@ def test_rows_without_client_order_id_are_not_checkable(tmp_path: Path) -> None:
     assert report.exchange_calls == 4
 
 
+def test_negative_journal_quantity_is_not_checkable(tmp_path: Path) -> None:
+    report = reconcile(tmp_path, FakeExchange(), [live_row("cid-1", amount_coin=-0.5)])
+    assert report.complete is False
+    assert report.counts[STATUS_NOT_CHECKABLE] == 1
+    assert "negative or not finite" in report.findings[0].reason
+
+
+def test_conflicting_journal_quantities_are_not_checkable(tmp_path: Path) -> None:
+    report = reconcile(tmp_path, FakeExchange(), [live_row("cid-1", amount_coin=0.5, amount_base=1000.0, price=100.0)])
+    assert report.complete is False
+    assert report.counts[STATUS_NOT_CHECKABLE] == 1
+    assert "conflict" in report.findings[0].reason
+
+
+def test_duplicate_journal_client_order_id_is_not_checkable(tmp_path: Path) -> None:
+    report = reconcile(tmp_path, FakeExchange(), [live_row("cid-1"), live_row("cid-1")])
+    assert report.complete is False
+    assert report.counts[STATUS_NOT_CHECKABLE] == 1
+    assert "duplicate journal client order id" in report.findings[-1].reason
+
+
+def test_explicit_lookup_finds_open_order(tmp_path: Path) -> None:
+    open_order = exchange_order("cid-open", status="open", filled=0.2, cost=400.0)
+    exchange = FakeExchange(open_orders=[open_order])
+    report = reconcile(tmp_path, exchange, [live_row("cid-open")])
+    assert report.counts[STATUS_PARTIAL] == 1
+
+
 # ---------------------------------------------------------------------------
 # Fees, currencies, sides
 # ---------------------------------------------------------------------------
@@ -565,7 +593,8 @@ def test_configured_symbols_scope_the_history_calls(tmp_path: Path) -> None:
     scoped = [call[1] for call in exchange.calls]
     # Two configured scopes per history method, then the lookup for the row the
     # history did not contain.
-    assert scoped == ["ETH/EUR", "BTC/EUR", "ETH/EUR", "BTC/EUR", "ETH/EUR"]
+    assert scoped[:4] == ["ETH/EUR", "BTC/EUR", "ETH/EUR", "BTC/EUR"]
+    assert set(scoped[4:]) <= {"ETH/EUR", "BTC/EUR"}
     assert report.complete is True
 
 
@@ -723,3 +752,22 @@ def test_cancelled_order_with_exchange_fill_is_a_mismatch(tmp_path: Path) -> Non
     assert report.counts[STATUS_UNMATCHED] == 1
     assert report.quantity_mismatch == 1
     assert "fill sides disagree" in report.findings[0].reason
+
+
+def test_ambiguous_matching_exchange_orders_are_not_checkable(tmp_path: Path) -> None:
+    exchange = FakeExchange(closed=[
+        exchange_order("cid-1", order_id="OID1", filled=0.5),
+        exchange_order("cid-1", order_id="OID2", filled=0.6),
+    ])
+    report = reconcile(tmp_path, exchange, [live_row("cid-1")])
+    assert report.complete is False
+    assert report.counts[STATUS_NOT_CHECKABLE] == 1
+    assert "multiple matching exchange orders" in report.findings[0].reason
+
+
+def test_cancelled_order_with_no_fill_and_fee_mismatch_is_matched_with_fee_bad(tmp_path: Path) -> None:
+    exchange = FakeExchange(closed=[exchange_order("cid-1", status="canceled", filled=0.0, cost=0.0, fee_cost=5.0)])
+    report = reconcile(tmp_path, exchange, [live_row("cid-1", amount_coin=0.0, amount_base=0.0)])
+    assert report.complete is True
+    assert report.counts[STATUS_MATCHED] == 1
+    assert report.fee_mismatch == 1

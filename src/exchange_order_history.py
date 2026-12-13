@@ -70,12 +70,15 @@ def build_exchange(
     exchange_class = getattr(ccxt, exchange_name, None)
     if exchange_class is None:
         return None
-    return exchange_class({
-        "apiKey": api_key,
-        "secret": api_secret,
-        "enableRateLimit": True,
-        "options": {"adjustForTimeDifference": True, "verbose": False},
-    })
+    try:
+        return exchange_class({
+            "apiKey": api_key,
+            "secret": api_secret,
+            "enableRateLimit": True,
+            "options": {"adjustForTimeDifference": True, "verbose": False},
+        })
+    except Exception:
+        return None
 
 
 def currency_matches(currency: str, coin: str) -> bool:
@@ -165,7 +168,13 @@ def fetch_page(
         except (ccxt.BaseError, OSError, ValueError) as exc:
             errors.append(f"{method_name}: {exc}")
             return []
+        except Exception as exc:
+            errors.append(f"{method_name}: {exc}")
+            return []
     except (ccxt.BaseError, OSError, ValueError) as exc:
+        errors.append(f"{method_name}: {exc}")
+        return []
+    except Exception as exc:
         errors.append(f"{method_name}: {exc}")
         return []
     if not isinstance(orders, list):
@@ -226,38 +235,40 @@ def lookup_order_by_id(
     base_currency: str,
     log: logging.Logger,
 ) -> tuple[ExchangeOrder | None, str]:
-    """Resolve one id with an explicit Kraken ``cl_ord_id`` filter.
-
-    Returns ``(order, error)``. A genuine "not found" is not an error; a failing
-    endpoint is, because the caller must not report an unverified row as a
-    mismatch it can act on. Kraken supports the server-side filter, which keeps
-    this to one small request instead of paging the whole history again.
-    """
     symbol = f"{journal.coin}/{base_currency.upper()}"
-    method = getattr(exchange, "fetch_closed_orders", None)
-    if callable(method):
+    endpoint_error = ""
+    for method_name in ("fetch_closed_orders", "fetch_open_orders"):
+        method = getattr(exchange, method_name, None)
+        if not callable(method):
+            continue
         try:
             orders = method(symbol, None, 1, {"clientOrderId": journal.client_order_id})
-        except (ccxt.BaseError, OSError, ValueError) as exc:
-            return None, str(exc)
+        except (ccxt.BaseError, OSError, ValueError, RuntimeError) as exc:
+            endpoint_error = str(exc)
+            continue
         except TypeError:
-            pass  # client without params support: fall through to the generic search
-        else:
-            for raw in orders if isinstance(orders, list) else []:
-                if not isinstance(raw, Mapping):
-                    continue
-                if str(raw.get("clientOrderId") or "").strip() != journal.client_order_id:
-                    continue
-                parsed = parse_exchange_order(
-                    raw, base_currency=base_currency, traded_asset=journal.coin,
-                )
-                if parsed is not None:
-                    return parsed, ""
-            return None, ""
+            continue
+        except Exception as exc:
+            endpoint_error = str(exc)
+            continue
+        if not isinstance(orders, list):
+            endpoint_error = f"{method_name}: unexpected payload"
+            continue
+        for raw in orders:
+            if not isinstance(raw, Mapping):
+                continue
+            if str(raw.get("clientOrderId") or "").strip() != journal.client_order_id:
+                continue
+            parsed = parse_exchange_order(raw, base_currency=base_currency, traded_asset=journal.coin)
+            if parsed is not None:
+                return parsed, ""
+    if endpoint_error:
+        return None, endpoint_error
     found = find_order_by_client_order_id(exchange, symbol, journal.client_order_id, logger=log)
     if found is None:
         return None, ""
-    return parse_exchange_order(found, base_currency=base_currency, traded_asset=journal.coin), ""
+    parsed = parse_exchange_order(found, base_currency=base_currency, traded_asset=journal.coin)
+    return parsed, ""
 
 
 __all__ = [

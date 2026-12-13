@@ -82,6 +82,7 @@ from src.fill_reconciliation_report import (
     write_report_json,
     write_report_marker,
 )
+from src.fill_reconciliation_validation import journal_quantity_issue
 from src.journal_order_reader import (
     DEFAULT_JOURNAL_LOOKBACK_DAYS,
     DEFAULT_JOURNAL_READ_LIMIT,
@@ -154,6 +155,7 @@ class _Pass:
     journal_fees: float = 0.0
     exchange_fees: float = 0.0
     unverified: int = 0
+    seen_ids: set[str] = field(default_factory=set)
 
     def record(
         self,
@@ -305,25 +307,20 @@ def _compare(journal: JournalOrder, order: ExchangeOrder) -> tuple[str, str, boo
     signal should look like, and is reported as matched.
     """
     if order.status in ("canceled", "cancelled", "expired", "rejected"):
-        booked_coin = journal.amount_coin
-        if booked_coin is None and journal.amount_base is not None and journal.price:
-            booked_coin = journal.amount_base / journal.price
-        exchange_filled = order.filled if order.filled is not None else order.amount
-        disagree = ((booked_coin or 0.0) > 0) != ((exchange_filled or 0.0) > 0)
-        if disagree:
-            return STATUS_UNMATCHED, f"exchange order is {order.status} but fill sides disagree", True, False
-        return STATUS_MATCHED, f"exchange order is {order.status}, fill sides agree", False, False
+        booked = journal.amount_coin
+        if booked is None and journal.amount_base is not None and journal.price:
+            booked = journal.amount_base / journal.price
+        filled = order.filled if order.filled is not None else order.amount
+        disagree = ((booked or 0.0) > 0) != ((filled or 0.0) > 0)
+        fee_bad = journal.fee_base is not None and order.fee_base is not None and not _close(journal.fee_base, order.fee_base)
+        return STATUS_UNMATCHED if disagree else STATUS_MATCHED, f"exchange order is {order.status}" + (" but fill sides disagree" if disagree else "; fill sides agree" + ("; the journalled fee differs from the exchange fee record" if fee_bad else "")), disagree, fee_bad
 
     expected = _expected_coin(journal)
     filled = order.filled
     if filled is None and order.status in ("closed", "filled"):
         filled = order.amount
 
-    fee_mismatch = (
-        journal.fee_base is not None
-        and order.fee_base is not None
-        and not _close(journal.fee_base, order.fee_base)
-    )
+    fee_mismatch = journal.fee_base is not None and order.fee_base is not None and not _close(journal.fee_base, order.fee_base)
     if expected is None or filled is None:
         reason = "fill quantity is not reported on both sides"
         if fee_mismatch:
@@ -367,17 +364,17 @@ def _resolve_order(
         )
         if parsed is not None
     ]
-    order = next(
-        (
-            parsed
-            for parsed in candidates
-            if order_currency_matches(parsed, journal.coin)
-            and order_side_matches(parsed, journal.action)
-        ),
-        candidates[0] if candidates else None,
-    )
-    if order is not None:
-        return order
+    matching = [
+        parsed for parsed in candidates
+        if order_currency_matches(parsed, journal.coin)
+        and order_side_matches(parsed, journal.action)
+    ]
+    unique = {(item.order_id, item.status, item.filled, item.average): item for item in matching}
+    if len(unique) == 1:
+        return next(iter(unique.values()))
+    if len(unique) > 1:
+        state.record(journal, None, STATUS_NOT_CHECKABLE, "multiple matching exchange orders are ambiguous")
+        return None
 
     state.calls += 1
     order, lookup_error = lookup_order_by_id(exchange, journal, config.base_currency, log)
@@ -486,12 +483,18 @@ def reconcile_journal_fills(  # noqa: C901
             by_id.setdefault(client_order_id, []).append(raw)
 
     for journal in journal_orders:
-        if journal.client_order_id:
+        issue = journal_quantity_issue(journal)
+        if issue:
+            state.record(journal, None, STATUS_NOT_CHECKABLE, issue)
+        elif not journal.client_order_id:
+            _apply_missing_id(journal, state)
+        elif journal.client_order_id in state.seen_ids:
+            state.record(journal, None, STATUS_NOT_CHECKABLE, "duplicate journal client order id")
+        else:
+            state.seen_ids.add(journal.client_order_id)
             order = _resolve_order(config, exchange, journal, by_id, state, log)
             if order is not None:
                 _apply_verdict(journal, order, state)
-        else:
-            _apply_missing_id(journal, state)
 
     complete = state.errors == 0 and state.unverified == 0
     reason = "reconciled" if complete else (f"{state.errors} exchange order lookup(s) failed" if state.errors else f"{state.unverified} journal row(s) not checkable")
