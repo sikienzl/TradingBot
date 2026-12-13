@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import src.live_staging_readiness as readiness
@@ -160,3 +161,118 @@ def test_live_configuration_rejects_unreadable_risk_state(monkeypatch, tmp_path)
 
     checks = {check.name: check for check in readiness.check_configuration()}
     assert checks["risk_state_readable"].passed is False
+
+
+def test_fresh_state_is_recognized(monkeypatch, tmp_path):
+    state_file = tmp_path / "state.json"
+    state_file.write_text('{"last_recorded_fill_id": "abc123"}', encoding="utf-8")
+
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(state_file))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["risk_state_age"].passed is True
+
+
+def test_stale_state_is_detected(monkeypatch, tmp_path):
+    state_file = tmp_path / "state.json"
+    # State file with an old timestamp
+    state_file.write_text(
+        '{"last_recorded_fill_id": "abc123", "last_update": "2020-01-01T00:00:00Z"}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(state_file))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["risk_state_age"].passed is False
+    assert checks["risk_state_age"].detail == "Risk state is stale"
+
+
+def test_missing_state_file_is_detected(monkeypatch, tmp_path):
+    state_file = tmp_path / "missing-state.json"
+
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(state_file))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["risk_state_file_exists"].passed is False
+    assert checks["risk_state_file_exists"].detail == "Risk state file is missing"
+
+
+def test_recorder_marker_is_respected(monkeypatch, tmp_path):
+    state_file = tmp_path / "state.json"
+    state_file.write_text('{"last_recorded_fill_id": "abc123"}', encoding="utf-8")
+
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(state_file))
+    monkeypatch.setenv("RECORDING_ENABLED", "true")
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+    assert checks["recorder_marker"].passed is True
+
+
+def test_market_data_requires_configuration(monkeypatch):
+    monkeypatch.delenv("TRADING_MARKET_DATA_DIR", raising=False)
+
+    checks = {check.name: check for check in readiness.check_market_data()}
+
+    assert checks["market_data_configured"].passed is False
+    assert checks["market_data_fresh"].passed is False
+
+
+def test_market_data_rejects_stale_files(monkeypatch, tmp_path):
+    (tmp_path / "tickers.csv").write_text(
+        "observed_at_utc,symbol\n2026-12-13T10:00:00+00:00,ADA/EUR\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "candles_1m.csv").write_text(
+        "timestamp_utc,symbol\n2026-12-13T10:00:00+00:00,ADA/EUR\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRADING_MARKET_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_MARKET_DATA_MAX_AGE_SECONDS", "900")
+
+    checks = {check.name: check for check in readiness.check_market_data(
+        datetime(2026, 12, 13, 11, 0, tzinfo=UTC)
+    )}
+
+    assert checks["market_data_configured"].passed is True
+    assert checks["market_data_fresh"].passed is False
+
+
+def test_market_data_accepts_fresh_files(monkeypatch, tmp_path):
+    (tmp_path / "tickers.csv").write_text(
+        "observed_at_utc,symbol\n2026-12-13T10:59:30+00:00,ADA/EUR\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "candles_1m.csv").write_text(
+        "timestamp_utc,symbol\n2026-12-13T10:59:00+00:00,ADA/EUR\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRADING_MARKET_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_MARKET_DATA_MAX_AGE_SECONDS", "900")
+
+    checks = {check.name: check for check in readiness.check_market_data(
+        datetime(2026, 12, 13, 11, 0, tzinfo=UTC)
+    )}
+
+    assert checks["market_data_configured"].passed is True
+    assert checks["market_data_fresh"].passed is True

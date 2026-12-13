@@ -118,6 +118,7 @@ class PublicMarketRecorder:
         self.ticker_path = data_dir / "tickers.csv"
         self.candle_path = data_dir / "candles_1m.csv"
         self.metadata_path = data_dir / "metadata.json"
+        self.status_path = data_dir / "latest_status.env"
         self.lock_file: Any = None
         self.last_candle_ms: dict[str, int] = {}
 
@@ -299,6 +300,32 @@ class PublicMarketRecorder:
         self.last_candle_ms.update(next_cursors)
         return len(rows_to_write)
 
+    def _write_status(
+        self,
+        observed_at: datetime,
+        ticker_count: int,
+        candle_count: int,
+    ) -> None:
+        exit_code = 0 if ticker_count > 0 or candle_count > 0 else 1
+        temp_path = self.status_path.with_name(
+            f"{self.status_path.name}.tmp.{os.getpid()}"
+        )
+        try:
+            with temp_path.open("w", encoding="utf-8") as output:
+                output.write(f"exit_code={exit_code}\n")
+                output.write(f"finished_unixtime={observed_at.timestamp():.6f}\n")
+                output.write(f"ticker_rows={ticker_count}\n")
+                output.write(f"candle_rows={candle_count}\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp_path, self.status_path)
+        except OSError:
+            LOGGER.exception("Could not write market recorder status marker")
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def poll_once(self, now: datetime | None = None) -> tuple[int, int]:
         observed_at = now or datetime.now(UTC)
         if observed_at.tzinfo is None:
@@ -306,6 +333,7 @@ class PublicMarketRecorder:
         observed_at = observed_at.astimezone(UTC)
         tickers = self._record_tickers(observed_at)
         candles = self._record_candles(observed_at)
+        self._write_status(observed_at, tickers, candles)
         return tickers, candles
 
     def run(self, stop_event: threading.Event) -> None:
@@ -320,16 +348,22 @@ class PublicMarketRecorder:
         next_candle = next_ticker
         while not stop_event.is_set():
             cycle_started = time.monotonic()
-            if cycle_started >= next_ticker:
-                tickers = self._record_tickers(datetime.now(UTC))
+            ticker_count = 0
+            candle_count = 0
+            ticker_due = cycle_started >= next_ticker
+            candle_due = cycle_started >= next_candle
+            if ticker_due:
+                ticker_count = self._record_tickers(datetime.now(UTC))
                 next_ticker = cycle_started + self.interval_seconds
-                if tickers:
-                    LOGGER.info("Recorded ticker snapshots for %d/%d markets", tickers, len(self.symbols))
-            if cycle_started >= next_candle:
-                candles = self._record_candles(datetime.now(UTC))
+                if ticker_count:
+                    LOGGER.info("Recorded ticker snapshots for %d/%d markets", ticker_count, len(self.symbols))
+            if candle_due:
+                candle_count = self._record_candles(datetime.now(UTC))
                 next_candle = cycle_started + CANDLE_TIMEFRAME_MS / 1000
-                if candles:
-                    LOGGER.info("Recorded %d completed 1m candles", candles)
+                if candle_count:
+                    LOGGER.info("Recorded %d completed 1m candles", candle_count)
+            if ticker_due or candle_due:
+                self._write_status(datetime.now(UTC), ticker_count, candle_count)
             next_run = min(next_ticker, next_candle)
             stop_event.wait(max(0.0, next_run - time.monotonic()))
 

@@ -7,11 +7,14 @@ that must pass before a live-trading rollout can be attempted.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.data_staleness import latest_market_timestamp
 from src.fill_reconciliation import (
     reconcile_journal_fills,
     resolve_reconciliation_config,
@@ -108,6 +111,46 @@ def check_configuration() -> list[ReadinessCheck]:
         risk_writable,
         f"risk state can be updated: {risk_state_path}" if risk_writable
         else f"risk state cannot be updated: {risk_state_path}",
+    ))
+
+    checks.append(ReadinessCheck(
+        "risk_state_file_exists",
+        risk_path.is_file(),
+        f"Risk state file exists: {risk_path}" if risk_path.is_file()
+        else "Risk state file is missing",
+    ))
+
+    risk_age_fresh = False
+    if risk_path.is_file():
+        try:
+            payload = json.loads(risk_path.read_text(encoding="utf-8"))
+            stamp = payload.get("last_update") if isinstance(payload, dict) else None
+            if isinstance(stamp, str):
+                parsed = datetime.fromisoformat(stamp)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                age = max(0.0, (datetime.now(UTC) - parsed.astimezone(UTC)).total_seconds())
+            else:
+                age = max(0.0, datetime.now(UTC).timestamp() - risk_path.stat().st_mtime)
+            try:
+                max_age = float(os.getenv("TRADING_RISK_STATE_MAX_AGE_SECONDS", "86400"))
+            except ValueError:
+                max_age = 86400.0
+            risk_age_fresh = age <= max(0.0, max_age)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            risk_age_fresh = False
+    checks.append(ReadinessCheck(
+        "risk_state_age",
+        risk_age_fresh,
+        "Risk state is fresh" if risk_age_fresh else "Risk state is stale",
+    ))
+
+    recording_enabled = _env_bool("RECORDING_ENABLED", False)
+    checks.append(ReadinessCheck(
+        "recorder_marker",
+        recording_enabled,
+        "market recorder is enabled" if recording_enabled
+        else "RECORDING_ENABLED is not true",
     ))
 
     return checks
@@ -260,8 +303,92 @@ def check_reconciliation(exchange: Any | None = None) -> ReadinessCheck:
     )
 
 
+def check_market_data(now: datetime | None = None) -> list[ReadinessCheck]:
+    """Require a configured, present and fresh public market recorder dataset."""
+    checks: list[ReadinessCheck] = []
+    raw_dir = os.getenv("TRADING_MARKET_DATA_DIR", "").strip()
+    if not raw_dir:
+        checks.append(ReadinessCheck(
+            "market_data_configured",
+            False,
+            "TRADING_MARKET_DATA_DIR is not configured",
+        ))
+        checks.append(ReadinessCheck(
+            "market_data_fresh",
+            False,
+            "market data freshness cannot be checked",
+        ))
+        return checks
+
+    market_dir = Path(raw_dir).resolve()
+    if not market_dir.is_dir():
+        checks.append(ReadinessCheck(
+            "market_data_configured",
+            False,
+            f"market data directory is missing: {market_dir}",
+        ))
+        checks.append(ReadinessCheck(
+            "market_data_fresh",
+            False,
+            "market data freshness cannot be checked",
+        ))
+        return checks
+
+    ticker_path = market_dir / "tickers.csv"
+    candle_path = market_dir / "candles_1m.csv"
+    present = ticker_path.is_file() and candle_path.is_file()
+    checks.append(ReadinessCheck(
+        "market_data_configured",
+        present,
+        f"market recorder files present: {market_dir}" if present
+        else f"market recorder files missing in: {market_dir}",
+    ))
+
+    if not present:
+        checks.append(ReadinessCheck(
+            "market_data_fresh",
+            False,
+            "market data freshness cannot be checked",
+        ))
+        return checks
+
+    latest = latest_market_timestamp(market_dir)
+    if latest is None:
+        checks.append(ReadinessCheck(
+            "market_data_fresh",
+            False,
+            "market recorder files have no parseable timestamp",
+        ))
+        return checks
+
+    reference = now or datetime.now(UTC)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=UTC)
+    reference = reference.astimezone(UTC)
+    age_seconds = max(0.0, (reference - latest).total_seconds())
+    try:
+        max_age = float(os.getenv(
+            "TRADING_MARKET_DATA_MAX_AGE_SECONDS",
+            "900",
+        ))
+    except ValueError:
+        max_age = 900.0
+    if max_age < 0:
+        max_age = 900.0
+
+    checks.append(ReadinessCheck(
+        "market_data_fresh",
+        age_seconds <= max_age,
+        f"latest market data is {age_seconds:.0f}s old"
+        if age_seconds <= max_age
+        else f"latest market data is stale: {age_seconds:.0f}s old",
+    ))
+    return checks
+
+
 def run_staging_readiness(exchange: Any | None = None) -> list[ReadinessCheck]:
     checks = check_configuration()
+    checks.extend(check_market_data())
     checks.append(check_scorecard())
     checks.append(check_cluster_lease())
 

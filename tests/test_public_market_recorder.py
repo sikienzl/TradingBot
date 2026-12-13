@@ -148,3 +148,30 @@ def test_recorder_logs_exchange_errors_without_stopping(tmp_path, caplog):
         recorder.close()
     assert "Ticker request failed (NetworkError)" in caplog.text
     assert "OHLCV request failed for ADA/EUR (NetworkError)" in caplog.text
+
+
+def test_recorder_writes_status_marker(tmp_path):
+    exchange = FakeExchange(
+        tickers={
+            "ADA/EUR": {
+                "timestamp": 120_000,
+                "bid": 0.49,
+                "ask": 0.51,
+                "last": 0.50,
+                "baseVolume": 100.0,
+                "quoteVolume": 50.0,
+            }
+        },
+        candles={"initial": [[0, 1, 2, 0.5, 1.5, 10]]},
+    )
+    recorder = _recorder(tmp_path, exchange)
+    try:
+        recorder.poll_once(datetime.fromtimestamp(180, UTC))
+    finally:
+        recorder.close()
+
+    status = (tmp_path / "latest_status.env").read_text(encoding="utf-8")
+    assert "exit_code=0" in status
+    assert "finished_unixtime=180.000000" in status
+    assert "ticker_rows=1" in status
+    assert "candle_rows=1" in status
