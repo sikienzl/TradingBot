@@ -337,6 +337,20 @@ def test_cancelled_order_with_a_booked_fill_is_a_mismatch(tmp_path: Path) -> Non
     assert report.exchange_calls == 2
 
 
+def test_cancelled_order_with_fill_only_in_amount_base_is_a_mismatch(tmp_path: Path) -> None:
+    exchange = FakeExchange(
+        closed=[exchange_order("cid-1", status="canceled", filled=0.0, cost=0.0)]
+    )
+    report = reconcile(
+        tmp_path,
+        exchange,
+        [live_row("cid-1", amount_coin=None, requested_amount_coin=None)],
+    )
+    assert report.complete is True
+    assert report.counts[STATUS_UNMATCHED] == 1
+    assert report.quantity_mismatch == 1
+
+
 def test_cancelled_order_without_fill_matches(tmp_path: Path) -> None:
     exchange = FakeExchange(closed=[exchange_order("cid-1", status="canceled", filled=0.0, cost=0.0)])
     report = reconcile(tmp_path, exchange, [live_row("cid-1", amount_coin=0.0, amount_base=0.0)])

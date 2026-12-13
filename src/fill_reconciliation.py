@@ -31,7 +31,7 @@ Design rules taken from the repository constraints:
   bot from starting.
 * Match on the journalled ``client_order_id``. :mod:`src.order_submission`
   builds it from ``run_id`` + ``config_hash`` + iteration, and ``run_id`` is a
-  random uuid per process, so the id is only reconstructible when
+  random uuid per process, so the id is only reconstructable when
   ``TRADING_RUN_ID`` is pinned. The journal is the source of truth for the id;
   it is never recomputed here.
 * Bound the exchange calls. Kraken's order endpoints are paginated and rate
@@ -302,19 +302,12 @@ def _compare(journal: JournalOrder, order: ExchangeOrder) -> tuple[str, str, boo
     signal should look like, and is reported as matched.
     """
     if order.status in ("canceled", "cancelled", "expired", "rejected"):
-        if (journal.amount_coin or 0.0) > 0:
-            return (
-                STATUS_UNMATCHED,
-                f"exchange order is {order.status} but the journal booked a fill",
-                True,
-                False,
-            )
-        return (
-            STATUS_MATCHED,
-            f"exchange order is {order.status}, journal booked no fill",
-            False,
-            False,
-        )
+        booked_coin = journal.amount_coin
+        if booked_coin is None and journal.amount_base is not None and journal.price:
+            booked_coin = journal.amount_base / journal.price
+        if (booked_coin or 0.0) > 0:
+            return STATUS_UNMATCHED, f"exchange order is {order.status} but the journal booked a fill", True, False
+        return STATUS_MATCHED, f"exchange order is {order.status}, journal booked no fill", False, False
 
     expected = _expected_coin(journal)
     filled = order.filled
@@ -354,7 +347,7 @@ def _resolve_order(
 ) -> ExchangeOrder | None:
     """Find the exchange order for one journal row, or ``None``.
 
-    A lookup error is counted on ``state`` and recorded as ``not_checkable``;
+    A lookup error is counted on ``state`` and recorded as ``not_checkable`;
     only a confirmed absence counts as a mismatch.
     """
     candidates = [
