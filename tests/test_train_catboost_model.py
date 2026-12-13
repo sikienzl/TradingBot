@@ -276,7 +276,8 @@ def test_load_data_normalizes_naive_timestamps_to_utc(tmp_path):
 
     df = load_data(str(data_path))
 
-    assert str(df["timestamp"].dtype) == "datetime64[ns]"
+    assert np.issubdtype(df["timestamp"].dtype, np.datetime64)
+    assert df["timestamp"].dt.tz is None
     assert df.loc[0, "timestamp"] == pd.Timestamp("2026-12-13 12:00:00")
 
 
