@@ -40,7 +40,7 @@ def _per_coin_stats(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
     stats: dict[str, dict[str, Any]] = {}
     for coin, rows in df.groupby("coin", sort=True):
         stats[str(coin)] = {
-            "rows": int(len(rows)),
+            "rows": len(rows),
             "first_timestamp": (
                 rows["timestamp"].min().isoformat()
                 if "timestamp" in rows.columns
@@ -97,7 +97,7 @@ def audit_training_data(
         labelled = create_profit_labels(add_features(df), horizon=horizon)
         labelled = labelled.dropna(subset=["future_net_return", "label"])
         label_counts = {
-            str(label): int(count)
+            str(label): count
             for label, count in labelled["label"].value_counts().sort_index().items()
         }
 
@@ -107,7 +107,7 @@ def audit_training_data(
         "data_path": str(data_path),
         "source_sha256": source_sha256,
         "cutoff": cutoff_timestamp.isoformat() if cutoff_timestamp is not None else None,
-        "rows": int(len(df)),
+        "rows": len(df),
         "horizon": horizon,
         "per_coin": _per_coin_stats(df),
         "label_counts": label_counts,
