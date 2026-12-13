@@ -35,3 +35,30 @@ def journal_quantity_issue(order: JournalOrder) -> str:
 
 def _close(left: float, right: float) -> bool:
     return abs(left - right) <= max(1e-8, abs(left) * REL_TOLERANCE)
+
+
+def prepare_journal_rows(
+    orders: list[JournalOrder],
+    *,
+    legacy_run_id: str = "legacy",
+) -> list[tuple[JournalOrder, str, bool]]:
+    """Return journal rows with validation issues and missing-ID status."""
+    seen: set[str] = set()
+    prepared: list[tuple[JournalOrder, str, bool]] = []
+    for order in orders:
+        issue = journal_quantity_issue(order)
+        if issue:
+            prepared.append((order, issue, False))
+        elif not order.client_order_id:
+            reason = (
+                "journal row predates client order ids"
+                if order.run_id in ("", legacy_run_id)
+                else "journal row has no client order id"
+            )
+            prepared.append((order, reason, True))
+        elif order.client_order_id in seen:
+            prepared.append((order, "duplicate journal client order id", False))
+        else:
+            seen.add(order.client_order_id)
+            prepared.append((order, "", False))
+    return prepared

@@ -238,30 +238,14 @@ def lookup_order_by_id(
     symbol = f"{journal.coin}/{base_currency.upper()}"
     endpoint_error = ""
     for method_name in ("fetch_closed_orders", "fetch_open_orders"):
-        method = getattr(exchange, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            orders = method(symbol, None, 1, {"clientOrderId": journal.client_order_id})
-        except (ccxt.BaseError, OSError, ValueError, RuntimeError) as exc:
-            endpoint_error = str(exc)
-            continue
-        except TypeError:
-            continue
-        except Exception as exc:
-            endpoint_error = str(exc)
-            continue
-        if not isinstance(orders, list):
-            endpoint_error = f"{method_name}: unexpected payload"
-            continue
-        for raw in orders:
-            if not isinstance(raw, Mapping):
-                continue
-            if str(raw.get("clientOrderId") or "").strip() != journal.client_order_id:
-                continue
-            parsed = parse_exchange_order(raw, base_currency=base_currency, traded_asset=journal.coin)
-            if parsed is not None:
-                return parsed, ""
+        order, error = _lookup_one_endpoint(
+            exchange, method_name, symbol, journal.client_order_id,
+            base_currency, journal.coin,
+        )
+        if order is not None:
+            return order, ""
+        if error:
+            endpoint_error = error
     if endpoint_error:
         return None, endpoint_error
     found = find_order_by_client_order_id(exchange, symbol, journal.client_order_id, logger=log)
@@ -269,6 +253,38 @@ def lookup_order_by_id(
         return None, ""
     parsed = parse_exchange_order(found, base_currency=base_currency, traded_asset=journal.coin)
     return parsed, ""
+
+
+def _lookup_one_endpoint(
+    exchange: Any,
+    method_name: str,
+    symbol: str,
+    client_order_id: str,
+    base_currency: str,
+    traded_asset: str,
+) -> tuple[ExchangeOrder | None, str]:
+    method = getattr(exchange, method_name, None)
+    if not callable(method):
+        return None, ""
+    try:
+        orders = method(symbol, None, 1, {"clientOrderId": client_order_id})
+    except (ccxt.BaseError, OSError, ValueError, RuntimeError) as exc:
+        return None, str(exc)
+    except TypeError:
+        return None, ""
+    except Exception as exc:
+        return None, str(exc)
+    if not isinstance(orders, list):
+        return None, f"{method_name}: unexpected payload"
+    for raw in orders:
+        if not isinstance(raw, Mapping):
+            continue
+        if str(raw.get("clientOrderId") or "").strip() != client_order_id:
+            continue
+        parsed = parse_exchange_order(raw, base_currency=base_currency, traded_asset=traded_asset)
+        if parsed is not None:
+            return parsed, ""
+    return None, ""
 
 
 __all__ = [

@@ -1,44 +1,21 @@
 """Reconcile journalled live orders against Kraken order history.
 
-The bot journals every order it submits, including the deterministic
-``client_order_id`` it passed to Kraken. Nothing used to compare those rows with
-what Kraken actually filled: the startup checks in
-:mod:`src.portfolio_bootstrap` only compare the persisted portfolio against
-``fetch_balance`` and refuse to start with open orders, so a journal row that
-never filled, or filled for a different quantity, stayed invisible and an
-operator had to diff the CSV against the exchange by hand.
+This module compares journal rows with exchange history and publishes a
+fail-closed report. It never mutates the journal, portfolio, or exchange.
 
-This module performs that comparison and reports it. It never mutates the
-journal, the portfolio, or the exchange - the journal is an append-only audit
-trail, and rewriting it would destroy the very evidence the reconciliation is
-meant to protect. The result is a machine-readable report that the bot logs,
-the operator CLI prints, and the health exporter turns into gauges.
-
-The three collaborators are deliberately separate layer-1 modules:
+Collaborators are separated into:
 
 * :mod:`src.journal_order_reader` - the read-only journal tail.
-* :mod:`src.exchange_order_history` - everything that talks to the exchange.
-* :mod:`src.fill_reconciliation_report` - report shape, markers, and logging.
+* :mod:`src.exchange_order_history` - exchange transport and matching.
+* :mod:`src.fill_reconciliation_report` - report shape and markers.
 
-What stays here is the configuration, the per-row comparison, and the
-orchestration, so the whole fail-closed policy is readable in one place.
+Design rules:
 
-Design rules taken from the repository constraints:
-
-* Fail closed. Missing credentials, an unsupported or failing exchange call, or
-  an unreadable journal produce ``complete=False`` plus a reason. An incomplete
-  pass must never be read as "everything matches", and it must never stop the
-  bot from starting.
-* Match on the journalled ``client_order_id``. :mod:`src.order_submission`
-  builds it from ``run_id`` + ``config_hash`` + iteration, and ``run_id`` is a
-  random uuid per process, so the id is only reconstructable when
-  ``TRADING_RUN_ID`` is pinned. The journal is the source of truth for the id;
-  it is never recomputed here.
-* Bound the exchange calls. Kraken's order endpoints are paginated and rate
-  limited, so the reconciliation asks for one page per scope and resolves the
-  remaining ids with an explicit ``params={"clientOrderId": ...}`` filter.
-* Currency keys are Kraken's (``XBT``, ``XXBT``, ``ZUSD``) while the journal
-  stores the bot's coin names, so both sides are normalised with
+* Missing credentials, unreadable data, or exchange failures produce
+  ``complete=False``. A reconciliation problem must not stop the bot.
+* Match on the journalled ``client_order_id``. The journal is the source of
+  truth; this module does not recompute it.
+* Currency keys are normalised with
   :func:`src.portfolio_bootstrap.currency_aliases`.
 """
 
@@ -82,7 +59,7 @@ from src.fill_reconciliation_report import (
     write_report_json,
     write_report_marker,
 )
-from src.fill_reconciliation_validation import journal_quantity_issue
+from src.fill_reconciliation_validation import journal_quantity_issue, prepare_journal_rows
 from src.journal_order_reader import (
     DEFAULT_JOURNAL_LOOKBACK_DAYS,
     DEFAULT_JOURNAL_READ_LIMIT,
@@ -155,7 +132,6 @@ class _Pass:
     journal_fees: float = 0.0
     exchange_fees: float = 0.0
     unverified: int = 0
-    seen_ids: set[str] = field(default_factory=set)
 
     def record(
         self,
@@ -421,7 +397,27 @@ def _apply_verdict(journal: JournalOrder, order: ExchangeOrder, state: _Pass) ->
     state.add_totals(journal, order, include_exchange=status != STATUS_UNMATCHED)
 
 
-def reconcile_journal_fills(  # noqa: C901
+def _apply_prepared_rows(
+    config: ReconciliationConfig,
+    exchange: Any,
+    by_id: Mapping[str, list[Mapping[str, Any]]],
+    state: _Pass,
+    prepared: list[tuple[JournalOrder, str, bool]],
+    log: logging.Logger,
+) -> None:
+    for journal, issue, missing_id in prepared:
+        if issue:
+            state.record(journal, None, STATUS_NOT_CHECKABLE, issue)
+            if missing_id:
+                state.journal_quantity += _journal_base(journal) or 0.0
+                state.journal_fees += journal.fee_base or 0.0
+            continue
+        order = _resolve_order(config, exchange, journal, by_id, state, log)
+        if order is not None:
+            _apply_verdict(journal, order, state)
+
+
+def reconcile_journal_fills(
     config: ReconciliationConfig,
     *,
     exchange: Any = None,
@@ -482,19 +478,8 @@ def reconcile_journal_fills(  # noqa: C901
         if client_order_id:
             by_id.setdefault(client_order_id, []).append(raw)
 
-    for journal in journal_orders:
-        issue = journal_quantity_issue(journal)
-        if issue:
-            state.record(journal, None, STATUS_NOT_CHECKABLE, issue)
-        elif not journal.client_order_id:
-            _apply_missing_id(journal, state)
-        elif journal.client_order_id in state.seen_ids:
-            state.record(journal, None, STATUS_NOT_CHECKABLE, "duplicate journal client order id")
-        else:
-            state.seen_ids.add(journal.client_order_id)
-            order = _resolve_order(config, exchange, journal, by_id, state, log)
-            if order is not None:
-                _apply_verdict(journal, order, state)
+    prepared = prepare_journal_rows(journal_orders, legacy_run_id=LEGACY_RUN_ID)
+    _apply_prepared_rows(config, exchange, by_id, state, prepared, log)
 
     complete = state.errors == 0 and state.unverified == 0
     reason = "reconciled" if complete else (f"{state.errors} exchange order lookup(s) failed" if state.errors else f"{state.unverified} journal row(s) not checkable")
