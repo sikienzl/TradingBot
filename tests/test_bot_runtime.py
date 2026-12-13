@@ -128,11 +128,17 @@ def test_trading_bot_run_delegates_to_runtime(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _report(*, complete: bool = True, quantity: int = 0, fee: int = 0) -> ReconciliationReport:
+def _report(
+    *,
+    complete: bool = True,
+    quantity: int = 0,
+    fee: int = 0,
+    checked_at: datetime | None = None,
+) -> ReconciliationReport:
     return ReconciliationReport(
         complete=complete,
         reason="reconciled" if complete else "journal unreadable",
-        checked_at=datetime.now(UTC),
+        checked_at=checked_at or datetime.now(UTC),
         lookback_days=30,
         base_currency="EUR",
         journal_rows=2,
@@ -266,9 +272,11 @@ def test_startup_pass_is_recorded_in_the_history(tmp_path, monkeypatch) -> None:
 
 def test_history_records_the_startup_pass_once_per_pass(tmp_path, monkeypatch) -> None:
     """Two startups in the same second must not count as a two-pass streak."""
+    fixed_checked_at = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
     monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
     monkeypatch.setattr(
-        "src.bot_runtime.reconcile_and_report", lambda *a, **k: _report(quantity=1)
+        "src.bot_runtime.reconcile_and_report",
+        lambda *a, **k: _report(quantity=1, checked_at=fixed_checked_at),
     )
     bot = _Bot("", _Config(False))
     run_fill_reconciliation(bot, logging.getLogger("t"))
@@ -333,3 +341,22 @@ def test_skipped_reconciliation_writes_no_history(tmp_path, monkeypatch) -> None
     run_fill_reconciliation(_Bot("", _Config(False)), logging.getLogger("t"))
 
     assert read_pass_history(_history_path(tmp_path)) == []
+
+
+def test_history_records_separate_startup_passes_in_different_seconds(tmp_path, monkeypatch) -> None:
+    """A later reconciliation pass must remain distinct when it is in another second."""
+    checked_times = iter((
+        datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 13, 12, 0, 1, tzinfo=UTC),
+    ))
+    monkeypatch.setattr("src.bot_runtime.resolve_reconciliation_config", lambda: _config())
+    monkeypatch.setattr(
+        "src.bot_runtime.reconcile_and_report",
+        lambda *a, **k: _report(quantity=1, checked_at=next(checked_times)),
+    )
+
+    bot = _Bot("", _Config(False))
+    run_fill_reconciliation(bot, logging.getLogger("t"))
+    run_fill_reconciliation(bot, logging.getLogger("t"))
+
+    assert len(read_pass_history(_history_path(tmp_path))) == 2
