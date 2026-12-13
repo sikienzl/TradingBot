@@ -10,6 +10,7 @@ from src.train_catboost_model import (
     align_class_probabilities,
     create_profit_labels,
     generate_walk_forward_splits,
+    load_data,
     probability_metrics,
     run_walk_forward_evaluation,
     train_val_split_time,
@@ -242,6 +243,55 @@ def test_walk_forward_uses_inner_early_stop_and_outer_test_fold(monkeypatch):
     assert (folds["early_stop_size"] < folds["val_size"]).all()
     assert folds["multiclass_brier"].notna().all()
     assert folds["buy_ece"].notna().all()
+
+
+def test_load_data_normalizes_utc_timestamps():
+    df = pd.DataFrame(
+        {
+            "coin": ["BTC"] * 3,
+            "timestamp": [
+                "2024-01-01T00:00:00Z",
+                "2024-01-01T01:00:00+00:00",
+                "2024-01-01T02:00:00+01:00",
+            ],
+            "close": [100.0, 101.0, 102.0],
+        }
+    )
+
+    out = load_data(df)
+
+    assert out["timestamp"].dt.tz is None
+    assert out["timestamp"].iloc[0] == pd.Timestamp("2024-01-01 00:00:00")
+    assert out["timestamp"].iloc[1] == pd.Timestamp("2024-01-01 01:00:00")
+    assert out["timestamp"].iloc[2] == pd.Timestamp("2024-01-01 01:00:00")
+
+
+def test_load_data_normalizes_naive_timestamps_to_utc(tmp_path):
+    data_path = tmp_path / "training.csv"
+    data_path.write_text(
+        "timestamp,coin,close\n"
+        "2026-12-13 12:00:00,BTC/EUR,100.0\n",
+        encoding="utf-8",
+    )
+
+    df = load_data(str(data_path))
+
+    assert np.issubdtype(df["timestamp"].dtype, np.datetime64)
+    assert df["timestamp"].dt.tz is None
+    assert df.loc[0, "timestamp"] == pd.Timestamp("2026-12-13 12:00:00")
+
+
+def test_load_data_rejects_invalid_timestamps(tmp_path):
+    data_path = tmp_path / "training.csv"
+    data_path.write_text(
+        "timestamp,coin,close\n"
+        "2026-12-13 12:00:00,BTC/EUR,100.0\n"
+        "not-a-timestamp,ETH/EUR,200.0\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="1 invalid timestamp"):
+        load_data(str(data_path))
 
 
 @pytest.mark.parametrize(
