@@ -679,3 +679,17 @@ def test_iter_findings_filters_by_status(tmp_path: Path) -> None:
     partial = iter_findings(report, [STATUS_PARTIAL])
     assert [finding.client_order_id for finding in partial] == ["cid-2"]
     assert iter_findings(report, [STATUS_UNMATCHED]) == []
+
+
+def test_partial_fill_and_fee_mismatch_are_both_reported(tmp_path: Path) -> None:
+    exchange = FakeExchange(
+        closed=[exchange_order("cid-1", filled=0.3, cost=600.0, fee_cost=5.0)]
+    )
+    report = reconcile(tmp_path, exchange, [live_row("cid-1")])
+
+    assert report.counts[STATUS_PARTIAL] == 1
+    assert report.quantity_mismatch == 1
+    assert report.fee_mismatch == 1
+    assert report.has_mismatches is True
+    assert "exchange filled" in report.findings[0].reason
+    assert "fee differs" in report.findings[0].reason
