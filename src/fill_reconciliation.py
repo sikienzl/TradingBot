@@ -59,7 +59,7 @@ from src.fill_reconciliation_report import (
     write_report_json,
     write_report_marker,
 )
-from src.fill_reconciliation_validation import journal_quantity_issue, prepare_journal_rows
+from src.fill_reconciliation_validation import prepare_journal_rows
 from src.journal_order_reader import (
     DEFAULT_JOURNAL_LOOKBACK_DAYS,
     DEFAULT_JOURNAL_READ_LIMIT,

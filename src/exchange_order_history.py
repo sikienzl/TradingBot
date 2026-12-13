@@ -77,7 +77,7 @@ def build_exchange(
             "enableRateLimit": True,
             "options": {"adjustForTimeDifference": True, "verbose": False},
         })
-    except Exception:
+    except (ccxt.BaseError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
@@ -162,19 +162,12 @@ def fetch_page(
     try:
         orders = method(symbol, since_ms, limit)
     except TypeError:
-        # A minimal stub (or an older client) may not accept since/limit.
         try:
             orders = method(symbol)
-        except (ccxt.BaseError, OSError, ValueError) as exc:
+        except (ccxt.BaseError, OSError, RuntimeError, ValueError) as exc:
             errors.append(f"{method_name}: {exc}")
             return []
-        except Exception as exc:
-            errors.append(f"{method_name}: {exc}")
-            return []
-    except (ccxt.BaseError, OSError, ValueError) as exc:
-        errors.append(f"{method_name}: {exc}")
-        return []
-    except Exception as exc:
+    except (ccxt.BaseError, OSError, RuntimeError, ValueError) as exc:
         errors.append(f"{method_name}: {exc}")
         return []
     if not isinstance(orders, list):
@@ -268,11 +261,9 @@ def _lookup_one_endpoint(
         return None, ""
     try:
         orders = method(symbol, None, 1, {"clientOrderId": client_order_id})
-    except (ccxt.BaseError, OSError, ValueError, RuntimeError) as exc:
-        return None, str(exc)
     except TypeError:
         return None, ""
-    except Exception as exc:
+    except (ccxt.BaseError, OSError, RuntimeError, ValueError) as exc:
         return None, str(exc)
     if not isinstance(orders, list):
         return None, f"{method_name}: unexpected payload"
