@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -11,29 +10,17 @@ from typing import Any
 
 import pandas as pd
 
-from src.train_catboost_model import (
-    add_features,
-    create_profit_labels,
-    load_data,
-    validate_training_data,
+from src.train_catboost_model import add_features, create_profit_labels
+from src.training_data_io import (
+    apply_inclusive_cutoff,
+    load_validated_training_data,
+    parse_utc_cutoff,
+    sha256_file,
 )
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _cutoff_timestamp(value: str | None) -> pd.Timestamp | None:
-    if value is None:
-        return None
-    parsed = pd.to_datetime(value, utc=True, errors="coerce")
-    if pd.isna(parsed):
-        raise ValueError("cutoff must be a valid ISO-8601 timestamp")
-    return pd.Timestamp(parsed)
+    return None if value is None else parse_utc_cutoff(value)
 
 
 def _per_coin_stats(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
@@ -73,13 +60,11 @@ def audit_training_data(
     if horizon <= 0:
         raise ValueError("horizon must be positive")
 
-    source_sha256 = _sha256_file(data_path)
-    df = validate_training_data(load_data(str(data_path)))
+    source_sha256 = sha256_file(data_path)
+    df = load_validated_training_data(str(data_path))
     cutoff_timestamp = _cutoff_timestamp(cutoff)
     if cutoff_timestamp is not None:
-        if "timestamp" not in df.columns:
-            raise ValueError("cutoff requires a timestamp column")
-        df = df.loc[df["timestamp"] <= cutoff_timestamp.tz_localize(None)].copy()
+        df = apply_inclusive_cutoff(df, cutoff_timestamp)
 
     if df.empty:
         raise ValueError("training data is empty after applying the cutoff")

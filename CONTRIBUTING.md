@@ -38,14 +38,18 @@ report is generated locally and is not committed.
 
 ### Quality Gates
 
-CI blocks on the following, so check them before opening a pull request:
+CI blocks on the following, so check them before opening a pull request.
+Use uv for the reproducible local environment:
 
 ```sh
-.venv/bin/ruff check .          # lint, including cyclomatic complexity
-.venv/bin/mypy                  # src and scripts, see [tool.mypy] in pyproject.toml
-.venv/bin/python -m pytest tests/ --cov=src --cov=scripts --cov-branch \
-  --cov-report=term             # coverage total must stay at or above the floor
+uv sync --group dev
+uv run ruff check .
+uv run mypy
+uv run pytest tests/ --cov=src --cov=scripts --cov-branch --cov-report=term
 ```
+
+The committed `uv.lock` pins the resolved environment. The pip/virtualenv
+commands remain available for environments that do not use uv.
 
 The coverage floor is `[tool.coverage.report] fail_under` in `pyproject.toml`
 and the same value is passed to CI as `--cov-fail-under`; `tests/test_ci_quality_gates.py`

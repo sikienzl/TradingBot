@@ -36,24 +36,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Check deployment configuration
-        run: python scripts/check_deployment_config.py
-
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgomp1
 
-      - name: Install quality tools
+      - name: Sync locked development environment
+        run: uv sync --locked --group dev
+
+      - name: Check deployment configuration
+        run: uv run --locked python scripts/check_deployment_config.py
+
+      - name: Audit locked dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install ruff
+          uv export --locked --no-emit-project --no-hashes --format requirements-txt --group dev > /tmp/tradingbot-requirements.txt
+          uv run --locked pip-audit -r /tmp/tradingbot-requirements.txt --progress-spinner off
 
       - name: Syntax check (py_compile)
         shell: bash
@@ -64,13 +68,13 @@ jobs:
             echo "No Python files found."
             exit 0
           fi
-          python -m py_compile "${files[@]}"
+          uv run --locked python -m py_compile "${files[@]}"
 
       - name: Release tooling tests
-        run: python -m unittest discover -s .github/scripts/tests -v
+        run: uv run --locked python -m unittest discover -s .github/scripts/tests -v
 
       - name: Cluster starter tests
-        run: python -m unittest discover -s cluster-starter/tests -v
+        run: uv run --locked python -m unittest discover -s cluster-starter/tests -v
 
       - name: Lint check (ruff)
         id: ruff
@@ -79,7 +83,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          ruff check . --output-format=github | tee ruff-report.txt
+          uv run --locked ruff check . --output-format=github | tee ruff-report.txt
           echo "ruff_exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Ruff summary
@@ -121,16 +125,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-          cache: pip
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
-      - name: Install mypy
-        run: |
-          python -m pip install --upgrade pip
-          pip install "mypy>=1.13"
+      - name: Sync locked development environment
+        run: uv sync --locked --group dev
 
       - name: Run mypy
         id: mypy
@@ -139,7 +142,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          mypy | tee mypy-report.txt
+          uv run --locked mypy | tee mypy-report.txt
           echo "mypy_exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Mypy summary
@@ -183,35 +186,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgomp1
 
-      - name: Install test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          # psycopg is pinned to the version requirements.txt declares. It is not
-          # a Raspberry Pi dependency (requirements-pi.txt omits it), but the two
-          # PostgreSQL safety stores in src/ and their tests import it at module
-          # level, so the test job needs it to keep those tests and their coverage
-          # instead of skipping the files.
-          # websockets is pinned the same way: it is only imported by
-          # src/kraken_websocket_v2.py and its tests, and is deliberately absent
-          # from requirements-pi.txt.
-          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx "psycopg[binary]==3.2.9" "websockets==16.0"
+      - name: Sync locked development environment
+        run: uv sync --locked --group dev
 
       - name: Verify module imports
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
         run: |
-          python -c "from src.predict_catboost import CatBoostTradingPredictor; print('import_ok')"
+          uv run --locked python -c "from src.predict_catboost import CatBoostTradingPredictor; print('import_ok')"
 
       - name: Run tests
         id: pytest
@@ -222,7 +216,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          pytest tests/ -v --junitxml=pytest-report.xml \
+          uv run --locked pytest tests/ -v --junitxml=pytest-report.xml \
             --cov=src --cov=scripts --cov-branch \
             --cov-report=term-missing --cov-report=xml \
             --cov-fail-under=77 | tee pytest-output.txt
@@ -288,22 +282,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-
-      - name: Install minimal dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest numpy pandas ccxt
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
       - name: Verify no backend package is importable
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
         run: |
-          python - <<'PY'
+          uv run --no-project python - <<'PY'
           blocked = ("hailo_platform", "catboost", "sklearn")
           for name in blocked:
               try:
@@ -318,7 +308,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
         run: |
-          pytest tests/test_inference_backend.py \
+          uv run --no-project --with pytest --with numpy --with pandas --with 'ccxt==4.5.30' pytest tests/test_inference_backend.py \
             tests/test_inference_decision_stats.py \
             tests/test_decision_pyramid_ordering.py -v
 
@@ -338,28 +328,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgomp1
 
-      - name: Install test dependencies with hailo-export extra
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest pytest-cov numpy pandas scikit-learn catboost ccxt python-dotenv pydantic fastapi uvicorn httpx
-          pip install "torch==2.9.1" "onnx>=1.16"
+      - name: Sync locked Hailo export environment
+        run: uv sync --locked --group dev --extra hailo-export
 
       - name: Run Hailo export tests
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
-        run: |
-          pytest tests/test_hailo_experiment.py -v
+        run: uv run --locked pytest tests/test_hailo_experiment.py -v
 
   build-wheel:
     name: Build wheel (py3.12)
@@ -373,16 +360,16 @@ jobs:
           fetch-depth: 0   # hatch-vcs needs full history for version tags
           fetch-tags: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-          cache: pip
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
 
       - name: Build wheel & sdist
         run: |
-          python -m pip install --upgrade pip build hatchling hatch-vcs
-          python -m build --wheel --sdist --outdir dist/
+          uv build --wheel --sdist --out-dir dist/
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v6

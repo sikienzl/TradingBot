@@ -1,4 +1,5 @@
 import json
+import logging
 
 import numpy as np
 import pandas as pd
@@ -139,3 +140,10 @@ def test_calibration_refuses_overwrite_unless_requested(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError, match="calibration.npy"):
         prepare.prepare(data, tmp_path)
     assert prepare.prepare(data, tmp_path, overwrite=True)["calibration"] == 50
+
+
+def test_build_capture_bot_does_not_change_process_logging():
+    manager = logging.Logger.manager
+    previous = manager.disable
+    collect.build_capture_bot()
+    assert manager.disable == previous

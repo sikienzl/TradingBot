@@ -4,13 +4,13 @@ Read-only: only public OHLCV endpoints are used. No credentials, orders or balan
 """
 
 import argparse
-import logging
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 import pandas as pd
+
+from src.training_data_io import write_atomic_csv
 
 DEFAULT_COINS = ("BTC", "ETH", "SOL", "XRP", "ADA", "LINK", "DOGE", "AVAX", "DOT", "LTC")
 MAX_KRAKEN_CANDLES = 720
@@ -48,7 +48,6 @@ def build_capture_bot():
     os.environ.update(SAFE_ENVIRONMENT)
     from src.trading_bot import BotConfig, CryptoTradingBot
 
-    logging.disable(logging.CRITICAL)
     bot = CryptoTradingBot(BotConfig())
     capture = CapturePredictor()
     bot.tabular_predictor = capture
@@ -97,16 +96,7 @@ def write_csv(rows: list[dict], output: Path, overwrite: bool) -> None:
         raise RuntimeError("No training rows collected")
     if output.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite {output.name}; use --overwrite")
-    with tempfile.NamedTemporaryFile(
-        "w", dir=output.parent, suffix=".tmp", delete=False, encoding="utf-8", newline=""
-    ) as handle:
-        temporary = Path(handle.name)
-    try:
-        pd.DataFrame(rows).to_csv(temporary, index=False)
-        os.replace(temporary, output)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+    write_atomic_csv(output, pd.DataFrame(rows))
 
 
 def parse_args(argv=None) -> argparse.Namespace:

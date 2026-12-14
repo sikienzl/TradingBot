@@ -12,6 +12,11 @@
   <a href="https://github.com/sikienzl/TradingBot/actions/workflows/ci.yml">
     <img src="https://github.com/sikienzl/TradingBot/actions/workflows/ci.yml/badge.svg" alt="CI status">
   </a>
+  <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13-blue" alt="Python 3.12 and 3.13">
+  <img src="https://img.shields.io/badge/package%20manager-uv-DE5FE9" alt="Managed with uv">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-BSD_3--Clause-green" alt="BSD 3-Clause license">
+  </a>
 </p>
 
 A modular crypto-trading research pipeline for Kraken: collect market data,

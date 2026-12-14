@@ -99,7 +99,15 @@ def _shell_invocations(script: str, executable: str) -> list[list[str]]:
             tokens = shlex.split(line, comments=True)
         except ValueError as error:
             raise AssertionError(f"could not parse shell command {line!r}") from error
-        if not tokens or tokens[0] != executable:
+        if not tokens:
+            continue
+        if tokens[0] == "uv":
+            try:
+                executable_index = tokens.index(executable, 1)
+            except ValueError:
+                continue
+            tokens = [executable, *tokens[executable_index + 1 :]]
+        elif tokens[0] != executable:
             continue
         if "|" in tokens:
             tokens = tokens[: tokens.index("|")]
@@ -295,3 +303,18 @@ def test_ci_jobs_fail_when_tests_mypy_or_ruff_fail() -> None:
     _assert_exit_code_is_enforced("Enforce test gate", "pytest")
     _assert_exit_code_is_enforced("Enforce type check gate", "mypy")
     _assert_exit_code_is_enforced("Enforce lint gate", "ruff")
+
+
+def test_dependency_versions_remain_pinned_and_audited() -> None:
+    config = _pyproject()
+    dependencies = config["project"]["dependencies"]
+    assert "ccxt==4.5.30" in dependencies, (
+        "ccxt must stay pinned to 4.5.30 until orjson-free release facts change"
+    )
+    dev = config["dependency-groups"]["dev"]
+    assert any(dependency.startswith("pip-audit") for dependency in dev), (
+        "pip-audit must remain in the locked development environment"
+    )
+
+    audit_step = _step_block("Audit locked dependencies")
+    assert "pip-audit" in audit_step
