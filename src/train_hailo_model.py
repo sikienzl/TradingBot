@@ -11,13 +11,13 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 
+from src.file_integrity import sha256_file
 from src.hailo_contract import (
     HAILO_FEATURES,
     HAILO_INPUT_NAME,
     HAILO_LABEL_MAP,
     HAILO_OUTPUT_NAME,
 )
-from src.training_data_io import sha256_file
 
 TRAIN_FRACTION = 0.8
 file_sha256 = sha256_file

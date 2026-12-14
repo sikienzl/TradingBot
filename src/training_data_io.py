@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -11,14 +10,9 @@ from typing import Any
 
 import pandas as pd
 
+from src.file_integrity import sha256_file
 
-def sha256_file(path: str | Path) -> str:
-    """Return the SHA-256 checksum of a file without loading it into memory."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+__all__ = ["sha256_file"]
 
 
 def parse_utc_cutoff(value: str) -> pd.Timestamp:
