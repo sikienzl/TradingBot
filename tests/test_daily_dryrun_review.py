@@ -159,3 +159,38 @@ def test_scheduled_wrapper_records_failed_run_status(tmp_path: Path) -> None:
     assert status is not None
     assert task_exit_code(status) == 2
     assert task_last_run_age_seconds(status) is not None
+
+
+def test_parse_ts_handles_z_suffix_and_naive_timestamp():
+    parsed_z = daily_dryrun_review._parse_ts("2026-06-06T11:00:00Z")
+    parsed_naive = daily_dryrun_review._parse_ts("2026-06-06 11:00:00")
+
+    assert parsed_z == datetime(2026, 6, 6, 11, 0, tzinfo=UTC)
+    assert parsed_naive == datetime(2026, 6, 6, 11, 0, tzinfo=UTC)
+
+
+def test_parse_ts_rejects_malformed_value():
+    assert daily_dryrun_review._parse_ts("not-a-timestamp") is None
+
+
+def test_to_float_uses_default_for_missing_and_invalid_values():
+    assert daily_dryrun_review._to_float(None, 4.5) == 4.5
+    assert daily_dryrun_review._to_float("", 4.5) == 4.5
+    assert daily_dryrun_review._to_float("invalid", 4.5) == 4.5
+    assert daily_dryrun_review._to_float("3.25", 4.5) == 3.25
+
+
+def test_review_trades_filters_by_cutoff():
+    cutoff = datetime(2026, 6, 6, 10, 0, tzinfo=UTC)
+    rows = [
+        {"action": "buy", "timestamp": "2026-06-06T09:59:00Z", "pnl_base": "100"},
+        {"action": "buy", "timestamp": "2026-06-06T11:00:00Z", "pnl_base": "100"},
+        {"action": "sell", "timestamp": "2026-06-06T12:00:00Z", "pnl_base": "-2.5"},
+        {"action": "sell", "timestamp": "malformed", "pnl_base": "50"},
+    ]
+
+    report = daily_dryrun_review._review_trades(rows, cutoff)
+
+    assert report["buys"] == 1
+    assert report["closed_trades"] == 1
+    assert report["realized_pnl"] == -2.5

@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .tail_reader import read_tail_lines as _shared_read_tail_lines
+
 # Only live rows have an exchange side to reconcile against; dry-run and
 # simulation rows are skipped through the ``dry_run`` column, not guessed at.
 RECONCILABLE_ACTIONS = frozenset({"BUY", "SELL"})
@@ -85,32 +87,6 @@ def within_window(timestamp: str, cutoff: datetime) -> bool:
     return stamp.astimezone(UTC) >= cutoff
 
 
-def read_tail_lines(path: str, read_limit: int) -> list[str]:
-    """Return the complete lines in the last ``read_limit`` bytes of a file.
-
-    The journal grows continuously and a reconciliation must not read it all
-    into memory, so only the tail is parsed. A torn final line is dropped: the
-    journal writer appends one row at a time, but a tail read can still land
-    between a partial write and its completion.
-    """
-    with open(path, "rb") as source:
-        size = os.fstat(source.fileno()).st_size
-        if size > read_limit:
-            source.seek(-read_limit, os.SEEK_END)
-            content = source.read(read_limit)
-            first_newline = content.find(b"\n")
-            if first_newline < 0:
-                return []
-            content = content[first_newline + 1:]
-        else:
-            source.seek(0)
-            content = source.read(read_limit)
-    if content and not content.endswith(b"\n"):
-        last_newline = content.rfind(b"\n")
-        content = content[:last_newline + 1] if last_newline >= 0 else b""
-    return content.decode("utf-8", errors="replace").splitlines()
-
-
 def read_journal_orders(
     path: str,
     *,
@@ -127,7 +103,7 @@ def read_journal_orders(
     if not os.path.exists(path):
         return []
     cutoff = (now or datetime.now(UTC)) - timedelta(days=lookback_days)
-    lines = read_tail_lines(path, read_limit)
+    lines = _shared_read_tail_lines(path, read_limit)
     if not lines:
         return []
     header = next(csv.reader([lines[0]]), [])
@@ -165,7 +141,6 @@ __all__ = [
     "RECONCILABLE_ACTIONS",
     "JournalOrder",
     "read_journal_orders",
-    "read_tail_lines",
     "to_bool",
     "to_float",
     "within_window",

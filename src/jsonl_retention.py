@@ -36,7 +36,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,7 +45,7 @@ from typing import Any
 from .fill_reconciliation_history import parse_pass_timestamp
 from .news_item_store import parse_store_timestamp
 from .scorecard_verdict_history import parse_history_timestamp
-from .task_status import read_task_status
+from .task_status import marker_lines, read_task_status, write_marker_file
 
 RETENTION_SCHEMA_VERSION = 1
 
@@ -458,42 +457,13 @@ def prune_jsonl_store(
 
 def report_marker_lines(values: Mapping[str, Any]) -> list[str]:
     """Shell-readable ``KEY=value`` summary in the src.task_status format."""
-    lines = [f"schema_version={RETENTION_SCHEMA_VERSION}"]
-    for key in MARKER_KEYS:
-        if key == "schema_version" or key not in values:
-            continue
-        value = values[key]
-        if value is None:
-            continue
-        lines.append(f"{key}={value}")
-    return lines
+    return marker_lines(RETENTION_SCHEMA_VERSION, MARKER_KEYS, dict(values))
 
 
 def write_report_marker(path: str, values: Mapping[str, Any]) -> bool:
     """Atomically write the run summary. Returns ``False`` when it cannot be written."""
-    if not path:
-        return False
-    body = "\n".join(report_marker_lines(values)) + "\n"
-    directory = os.path.dirname(os.path.abspath(path))
-    temporary_path = None
-    try:
-        os.makedirs(directory, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory,
-            prefix=".jsonl-retention-", suffix=".tmp", delete=False,
-        ) as handle:
-            temporary_path = handle.name
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-        temporary_path = None
-    except OSError:
-        return False
-    finally:
-        if temporary_path is not None and os.path.exists(temporary_path):
-            os.unlink(temporary_path)
-    return True
+    body = "\n".join(report_marker_lines(values))
+    return write_marker_file(path, body, ".jsonl-retention-")
 
 
 def read_report_marker(path: str) -> dict[str, str] | None:

@@ -19,7 +19,9 @@ health export down.
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -83,3 +85,47 @@ def parse_task_status_files(raw: str) -> dict[str, Path]:
             continue
         tasks[name] = Path(path)
     return tasks
+
+
+def marker_lines(
+    schema_version: int,
+    marker_keys: tuple[str, ...],
+    values: dict | None = None,
+) -> list[str]:
+    """Build canonical shell-readable task marker lines."""
+    lines = [f"schema_version={schema_version}"]
+    data = values or {}
+    for key in marker_keys:
+        if key == "schema_version" or key not in data:
+            continue
+        value = data[key]
+        if value is not None:
+            lines.append(f"{key}={value}")
+    return lines
+
+
+def write_marker_file(path: str, body: str, prefix: str) -> bool:
+    """Atomically write one shell-readable status marker."""
+    if not path:
+        return False
+    directory = os.path.dirname(os.path.abspath(path))
+    temporary_path: str | None = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory,
+            prefix=prefix, suffix=".tmp", delete=False,
+        ) as handle:
+            temporary_path = handle.name
+            handle.write(body)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError:
+        return False
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+    return True
