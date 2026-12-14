@@ -206,3 +206,29 @@ def test_http_exporter_imports_as_src_package_module():
         cwd=repo_root,
         check=True,
     )
+
+
+def test_ai_spend_cache_without_api_key(monkeypatch):
+    monkeypatch.setattr(pnl_exporter.time, "time", lambda: 100.0)
+    monkeypatch.setattr(pnl_exporter, "AI_SPEND_CACHE", {"value": None, "expires_at": 0.0})
+    handler = object.__new__(MetricsHandler)
+    monkeypatch.setattr(handler, "_read_env_value", lambda _key: "")
+
+    assert handler._read_ai_spend_from_api() is None
+    assert pnl_exporter.AI_SPEND_CACHE["expires_at"] == 400.0
+
+
+def test_ai_spend_cache_returns_cached_value(monkeypatch):
+    cached = {"ai_copilot_budget_used_usd": 1.25}
+    monkeypatch.setattr(pnl_exporter.time, "time", lambda: 100.0)
+    monkeypatch.setattr(pnl_exporter, "AI_SPEND_CACHE", {"value": cached, "expires_at": 200.0})
+    handler = object.__new__(MetricsHandler)
+
+    assert handler._read_ai_spend_from_api() == cached
+
+
+def test_http_exporter_extract_timestamp_accepts_valid_and_invalid():
+    handler = object.__new__(MetricsHandler)
+    valid = handler._extract_log_line_timestamp("2025-01-02 03:04:05,123 - Portfolio value")
+    assert valid == datetime(2025, 1, 2, 3, 4, 5, 123000)
+    assert handler._extract_log_line_timestamp("invalid") is None

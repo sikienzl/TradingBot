@@ -165,44 +165,32 @@ def report_exit_excursions(sells: pd.DataFrame) -> None:
     print(grouped.to_string(float_format=lambda value: f"{value:.3f}"))
 
 
-def report_hold_time_bands(sells: pd.DataFrame, base_currency: str) -> None:
-    if sells.empty or "hold_seconds" not in sells.columns:
-        return
-
-    print("\n--- By Hold Time ---")
-    bins = [-0.1, 30, 60, 120, 240, 420, 720, 1200, np.inf]
-    labels = ["<=30s", "31-60s", "61-120s", "121-240s",
-              "241-420s", "421-720s", "721-1200s", ">1200s"]
-    work = sells.copy()
-    work["hold_bin"] = pd.cut(work["hold_seconds"], bins=bins, labels=labels)
-    grouped = work.groupby("hold_bin", dropna=False, observed=True).agg(
-        trades=("pnl_base", "size"),
-        pnl=("pnl_base", "sum"),
-        win_rate=("pnl_base", lambda x: float((x > 0).mean() * 100.0)),
-        break_even=("pnl_base", lambda x: int((x == 0).sum())),
-        avg_pnl=("pnl_base", "mean"),
-    ).reset_index()
-    print(grouped.to_string(index=False, float_format=lambda v: f"{v:.6f}"))
-
-
-def report_confidence_bands(sells: pd.DataFrame, base_currency: str) -> None:
-    if sells.empty or "signal_confidence" not in sells.columns:
+def _report_numeric_bands(
+    sells: pd.DataFrame,
+    column: str,
+    title: str,
+    bins: list[float],
+    labels: list[str],
+    *,
+    include_lowest: bool = False,
+    right: bool = True,
+) -> None:
+    if sells.empty or column not in sells.columns:
         return
 
     work = sells.copy()
-    work["signal_confidence"] = pd.to_numeric(
-        work["signal_confidence"], errors="coerce")
-    work = work[work["signal_confidence"].notna()].copy()
+    work[column] = pd.to_numeric(work[column], errors="coerce")
+    work = work[work[column].notna()].copy()
     if work.empty:
         return
 
-    print("\n--- By Signal Confidence ---")
-    bins = [0.0, 0.25, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0]
-    labels = ["0.00-0.25", "0.25-0.40", "0.40-0.50",
-              "0.50-0.60", "0.60-0.70", "0.70-0.80", "0.80-1.00"]
-    work["conf_bin"] = pd.cut(work["signal_confidence"], bins=bins,
-                              labels=labels, include_lowest=True, right=False)
-    grouped = work.groupby("conf_bin", dropna=False, observed=True).agg(
+    print(f"\n--- {title} ---")
+    bin_column = f"{column}_bin"
+    work[bin_column] = pd.cut(
+        work[column], bins=bins, labels=labels,
+        include_lowest=include_lowest, right=right,
+    )
+    grouped = work.groupby(bin_column, dropna=False, observed=True).agg(
         trades=("pnl_base", "size"),
         pnl=("pnl_base", "sum"),
         win_rate=("pnl_base", lambda x: float((x > 0).mean() * 100.0)),
@@ -210,6 +198,30 @@ def report_confidence_bands(sells: pd.DataFrame, base_currency: str) -> None:
         avg_pnl=("pnl_base", "mean"),
     ).reset_index()
     print(grouped.to_string(index=False, float_format=lambda v: f"{v:.6f}"))
+
+
+def report_hold_time_bands(sells: pd.DataFrame, base_currency: str) -> None:
+    _report_numeric_bands(
+        sells,
+        column="hold_seconds",
+        title="By Hold Time",
+        bins=[-0.1, 30, 60, 120, 240, 420, 720, 1200, np.inf],
+        labels=["<=30s", "31-60s", "61-120s", "121-240s",
+                "241-420s", "421-720s", "721-1200s", ">1200s"],
+    )
+
+
+def report_confidence_bands(sells: pd.DataFrame, base_currency: str) -> None:
+    _report_numeric_bands(
+        sells,
+        column="signal_confidence",
+        title="By Signal Confidence",
+        bins=[0.0, 0.25, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0],
+        labels=["0.00-0.25", "0.25-0.40", "0.40-0.50",
+                "0.50-0.60", "0.60-0.70", "0.70-0.80", "0.80-1.00"],
+        include_lowest=True,
+        right=False,
+    )
 
 
 def report_recent_windows(sells: pd.DataFrame, base_currency: str, windows: tuple[int, ...] = (50, 100)) -> None:

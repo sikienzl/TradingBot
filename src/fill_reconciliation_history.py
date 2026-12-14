@@ -28,11 +28,9 @@ must treat "no evidence" as "unknown", never as "everything matched".
 
 from __future__ import annotations
 
-import fcntl
-import json
 import math
 import os
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -42,6 +40,7 @@ from .fill_reconciliation_report import (
     STATUS_PARTIAL,
     STATUS_UNMATCHED,
 )
+from .jsonl_history import append_jsonl_record, iter_records, iter_tail_lines
 
 FILL_HISTORY_SCHEMA_VERSION = 1
 
@@ -199,66 +198,6 @@ def to_pass_record(report: Any) -> dict[str, Any] | None:
     return record
 
 
-def _iter_tail_lines(path: str, limit: int) -> list[bytes]:
-    """Read at most ``limit`` trailing lines without loading the whole file."""
-    if limit <= 0:
-        return []
-    try:
-        with open(path, "rb") as raw:
-            raw.seek(0, os.SEEK_END)
-            position = raw.tell()
-            if position == 0:
-                return []
-            collected: list[bytes] = []
-            partial = b""
-            scanned = 0
-            while position > 0 and len(collected) < limit and scanned < _MAX_TAIL_BYTES:
-                step = min(_TAIL_CHUNK_BYTES, position)
-                position -= step
-                raw.seek(position)
-                block = raw.read(step) + partial
-                scanned += step
-                parts = block.split(b"\n")
-                partial = parts[0]
-                collected[0:0] = [part for part in parts[1:] if part.strip()]
-            if position == 0 and partial:
-                collected.insert(0, partial)
-            return collected[-limit:]
-    except OSError:
-        return []
-
-
-def _iter_records(lines: Iterable[bytes | str]) -> Iterator[dict[str, Any]]:
-    for line in lines:
-        if isinstance(line, bytes):
-            line = line.decode("utf-8", errors="replace")
-        if not line or not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and record.get("record_id"):
-            yield record
-
-
-def _ensure_trailing_newline(path: str) -> bool:
-    """Repair a torn final line before appending. Returns True when repaired."""
-    try:
-        with open(path, "rb") as raw:
-            raw.seek(0, os.SEEK_END)
-            if raw.tell() == 0:
-                return False
-            raw.seek(-1, os.SEEK_END)
-            if raw.read(1) == b"\n":
-                return False
-    except OSError:
-        return False
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write("\n")
-    return True
-
-
 def append_pass_record(
     path: str,
     report: Any,
@@ -276,29 +215,7 @@ def append_pass_record(
         return "invalid"
     if not path:
         return "disabled"
-    try:
-        directory = os.path.dirname(os.path.abspath(path))
-        os.makedirs(directory, exist_ok=True)
-        with open(path, "a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                _ensure_trailing_newline(path)
-                known = {
-                    str(existing.get("record_id"))
-                    for existing in _iter_records(_iter_tail_lines(path, dedupe_window))
-                }
-                record_id = str(record["record_id"])
-                if record_id in known:
-                    return "duplicate"
-                handle.write(json.dumps(record, sort_keys=True, ensure_ascii=True))
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        return "error"
-    return "appended"
+    return append_jsonl_record(path, record, dedupe_window=dedupe_window)
 
 
 def append_pass_from_env(
@@ -325,8 +242,8 @@ def read_pass_history(
     """Return the most recent records, oldest first, skipping unreadable lines."""
     if not path or not os.path.exists(path):
         return []
-    lines = _iter_tail_lines(path, limit if limit > 0 else DEFAULT_READ_LIMIT)
-    return list(_iter_records(lines))
+    lines = iter_tail_lines(path, limit if limit > 0 else DEFAULT_READ_LIMIT)
+    return list(iter_records(lines))
 
 
 def latest_pass_record(path: str) -> dict[str, Any] | None:

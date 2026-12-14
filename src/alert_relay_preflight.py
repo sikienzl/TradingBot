@@ -29,7 +29,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -39,7 +38,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from .task_status import read_task_status
+from .task_status import marker_lines, read_task_status, write_marker_file
 
 PREFLIGHT_SCHEMA_VERSION = 1
 
@@ -538,42 +537,13 @@ def marker_values(result: PreflightResult) -> dict[str, Any]:
 
 
 def report_marker_lines(values: Mapping[str, Any]) -> list[str]:
-    lines = [f"schema_version={PREFLIGHT_SCHEMA_VERSION}"]
-    for key in MARKER_KEYS:
-        if key == "schema_version" or key not in values:
-            continue
-        value = values[key]
-        if value is None:
-            continue
-        lines.append(f"{key}={value}")
-    return lines
+    return marker_lines(PREFLIGHT_SCHEMA_VERSION, MARKER_KEYS, dict(values))
 
 
 def write_report_marker(path: str, values: Mapping[str, Any]) -> bool:
     """Atomically write the run summary. ``False`` when it cannot be written."""
-    if not path:
-        return False
-    body = "\n".join(report_marker_lines(values)) + "\n"
-    directory = os.path.dirname(os.path.abspath(path))
-    temporary_path = None
-    try:
-        os.makedirs(directory, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory,
-            prefix=".alert-relay-preflight-", suffix=".tmp", delete=False,
-        ) as handle:
-            temporary_path = handle.name
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-        temporary_path = None
-    except OSError:
-        return False
-    finally:
-        if temporary_path is not None and os.path.exists(temporary_path):
-            os.unlink(temporary_path)
-    return True
+    body = "\n".join(report_marker_lines(values))
+    return write_marker_file(path, body, ".alert-relay-preflight-")
 
 
 def read_report_marker(path: str) -> dict[str, str] | None:

@@ -50,6 +50,26 @@ def test_metadata_requires_exact_feature_contract(tmp_path):
         HailoModelMetadata.load(metadata_path)
 
 
+def test_metadata_rejects_invalid_normalization(tmp_path):
+    metadata_path = tmp_path / "metadata.json"
+    payload = _metadata_payload()
+    payload["scales"] = [0.0] * len(HAILO_FEATURES)
+    metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="scales positive"):
+        HailoModelMetadata.load(metadata_path)
+
+
+def test_metadata_rejects_unusable_threshold(tmp_path):
+    metadata_path = tmp_path / "metadata.json"
+    payload = _metadata_payload()
+    payload["confidence_threshold"] = 2.0
+    metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        HailoModelMetadata.load(metadata_path)
+
+
 def test_prediction_maps_logits_to_trading_decision():
     metadata_payload = _metadata_payload()
     metadata = HailoModelMetadata(
@@ -64,6 +84,21 @@ def test_prediction_maps_logits_to_trading_decision():
 
     assert result["decision"] == "kaufen"
     assert result["proba"]["kaufen"] > result["proba"]["halten"]
+
+
+def test_prediction_from_logits_rejects_invalid_shape_and_threshold():
+    metadata = HailoModelMetadata(
+        model_id="test",
+        means=np.zeros(len(HAILO_FEATURES)),
+        scales=np.ones(len(HAILO_FEATURES)),
+        confidence_threshold=0.5,
+        margin_threshold=0.03,
+    )
+
+    with pytest.raises(ValueError, match="three finite logits"):
+        prediction_from_logits(np.array([1.0, np.nan, 1.0]), metadata)
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        prediction_from_logits(np.array([1.0, 2.0, 3.0]), metadata, 1.5)
 
 
 def test_runtime_normalizes_features_before_inference():
@@ -91,6 +126,19 @@ def test_runtime_normalizes_features_before_inference():
     result = runtime.predict({name: 2.0 for name in HAILO_FEATURES})
 
     assert result["decision"] == "halten"
+
+
+def test_runtime_requires_loaded_metadata_and_pipeline():
+    runtime = HailoRuntime("unused.hef", "unused.json")
+    with pytest.raises(RuntimeError, match="not loaded"):
+        runtime.predict({})
+
+
+def test_runtime_from_environment_requires_paths(monkeypatch):
+    monkeypatch.delenv("HAILO_HEF_PATH", raising=False)
+    monkeypatch.delenv("HAILO_METADATA_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="required"):
+        HailoRuntime.from_environment()
 
 
 def test_remote_predictor_sends_features_and_validates_response(monkeypatch):
@@ -334,3 +382,95 @@ def test_bot_startup_does_not_log_hailo_token(monkeypatch, caplog):
 
     assert "test-token-must-not-appear-in-logs" not in caplog.text
     assert "[REDACTED]" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("epochs", "patience", "learning_rate", "model_id"),
+    [(0, 20, 0.001, "test"), (150, 0, 0.001, "test"), (150, 20, 0.0, "test"), (150, 20, 0.001, "  ")],
+)
+def test_train_export_rejects_invalid_parameters(tmp_path, epochs, patience, learning_rate, model_id):
+    from src.train_hailo_model import train_and_export
+
+    with pytest.raises(ValueError):
+        train_and_export(
+            str(tmp_path / "missing.csv"),
+            str(tmp_path / "model"),
+            epochs=epochs,
+            patience=patience,
+            learning_rate=learning_rate,
+            model_id=model_id,
+        )
+
+
+def test_runtime_close_is_safe_and_idempotent():
+    runtime = HailoRuntime("unused.hef", "unused.json")
+
+    class Activation:
+        def __init__(self):
+            self.exited = False
+
+        def __exit__(self, *_args):
+            self.exited = True
+
+    class Pipeline:
+        def __exit__(self, *_args):
+            return True
+
+    class VDevice:
+        def release(self):
+            self.released = True
+
+    runtime._activation = Activation()
+    runtime._infer_pipeline = Pipeline()
+    runtime._vdevice = VDevice()
+
+    runtime.close()
+    runtime.close()
+
+    assert runtime.metadata is None
+    assert runtime._infer_pipeline is None
+
+
+def test_prediction_margin_gate_overrides_high_confidence():
+    metadata = HailoModelMetadata(
+        model_id="test",
+        means=np.zeros(len(HAILO_FEATURES)),
+        scales=np.ones(len(HAILO_FEATURES)),
+        confidence_threshold=0.5,
+        margin_threshold=0.5,
+    )
+
+    result = prediction_from_logits(np.array([1.0, 1.0, 1.0]), metadata)
+
+    assert result["decision"] == "halten"
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        ({"coin": ["BTC"], "close": [100.0]}, "missing columns"),
+        ({"timestamp": ["2026-01-01T00:00:00Z"], "coin": [""], "close": [100.0]}, "empty coin"),
+        ({"timestamp": ["2026-01-01T00:00:00Z"], "coin": ["BTC"], "close": [0.0]}, "non-positive"),
+    ],
+)
+def test_prepare_hailo_data_rejects_invalid_rows(tmp_path, frame, message):
+    data_path = tmp_path / "invalid.csv"
+    pd.DataFrame(frame).to_csv(data_path, index=False)
+
+    with pytest.raises(ValueError, match=message):
+        prepare_hailo_data(str(data_path))
+
+
+def test_prepare_hailo_data_rejects_insufficient_rows(tmp_path):
+    rows = []
+    for index in range(100):
+        rows.append({
+            "timestamp": f"2026-01-{(index // 24) + 1:02d}T{index % 24:02d}:00:00Z",
+            "coin": "BTC",
+            "close": 100.0 + index,
+        })
+    data_path = tmp_path / "short.csv"
+    pd.DataFrame(rows).to_csv(data_path, index=False)
+
+    with pytest.raises(ValueError, match="missing columns|200 chronologically"):
+        prepare_hailo_data(str(data_path))

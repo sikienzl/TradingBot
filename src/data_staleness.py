@@ -12,11 +12,12 @@ on a missing, unreadable, or unparseable file rather than raising.
 from __future__ import annotations
 
 import csv
-import os
 import re
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .tail_reader import read_tail_lines as _shared_read_tail_lines
 
 # A staleness probe only needs the newest rows, so it reads far less than the
 # dashboard's market loader (``market_observations.MARKET_DATA_READ_LIMIT``).
@@ -79,22 +80,7 @@ def _parse_log_timestamp(value: str, zone: tzinfo) -> datetime | None:
 
 def _read_tail_lines(path: Path, read_limit: int) -> list[str]:
     """Return the complete lines in the last ``read_limit`` bytes."""
-    with path.open("rb") as source:
-        size = os.fstat(source.fileno()).st_size
-        if size > read_limit:
-            source.seek(-read_limit, os.SEEK_END)
-            content = source.read(read_limit)
-            first_newline = content.find(b"\n")
-            if first_newline < 0:
-                return []
-            content = content[first_newline + 1:]
-        else:
-            source.seek(0)
-            content = source.read(read_limit)
-    if content and not content.endswith(b"\n"):
-        last_newline = content.rfind(b"\n")
-        content = content[:last_newline + 1] if last_newline >= 0 else b""
-    return content.decode("utf-8", errors="replace").splitlines()
+    return _shared_read_tail_lines(path, read_limit)
 
 
 def _latest_csv_timestamp(
