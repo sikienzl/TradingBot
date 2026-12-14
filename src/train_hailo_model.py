@@ -2,7 +2,6 @@
 
 import argparse
 import copy
-import hashlib
 import importlib.util
 import json
 import os
@@ -18,16 +17,10 @@ from src.hailo_contract import (
     HAILO_LABEL_MAP,
     HAILO_OUTPUT_NAME,
 )
+from src.training_data_io import sha256_file
 
 TRAIN_FRACTION = 0.8
-
-
-def file_sha256(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+file_sha256 = sha256_file
 
 
 def prepare_hailo_data(data_path: str) -> tuple[np.ndarray, ...]:  # noqa: C901
@@ -235,7 +228,7 @@ def train_and_export(  # noqa: C901
         "confidence_threshold": confidence_threshold,
         "margin_threshold": 0.03,
         "data_provenance": {
-            "training_data_sha256": file_sha256(data_path),
+            "training_data_sha256": sha256_file(data_path),
             "label_map": HAILO_LABEL_MAP,
             "label_horizon": LABEL_HORIZON,
             "train_fraction": TRAIN_FRACTION,

@@ -116,6 +116,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "trade_journal",
         "trading_safety_store",
         "train_catboost_model",
+        "training_data_io",
         "train_hailo_model",
         "train_trading_model",
     ),

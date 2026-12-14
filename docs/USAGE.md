@@ -115,6 +115,28 @@ python3 -m src.data_preparation
 ```
 Outputs `full_crypto_data.csv` and `training_data.csv`.
 
+Before freezing an immutable training dataset, run the read-only audits and
+then build one checksummed snapshot:
+
+```sh
+python3 -m scripts.audit_training_data \
+  --data-path training_data.csv
+python3 -m scripts.audit_public_market_data \
+  --data-dir "$PUBLIC_MARKET_RECORDER_DIR"
+python3 -m scripts.build_training_snapshot \
+  --data-path training_data.csv \
+  --output-dir results/training-snapshots/2026-12-16 \
+  --cutoff 2026-12-16T23:59:59Z \
+  --market-data-dir "$PUBLIC_MARKET_RECORDER_DIR"
+```
+
+The snapshot workflow creates `training_data.csv` and
+`snapshot_manifest.json`, then audits the newly written snapshot. The cutoff is
+inclusive and UTC-normalized. Existing snapshot outputs are protected unless
+`--allow-overwrite` is explicit. Public recorder audit errors block snapshot
+creation by default; use `--allow-market-audit-error` only for a deliberate
+and documented exception.
+
 ### 2. Model training (optional)
 
 Train the CatBoost model:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -13,57 +12,24 @@ from typing import Any
 
 import pandas as pd
 
-from src.train_catboost_model import load_data, validate_training_data
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _parse_cutoff(value: str) -> pd.Timestamp:
-    parsed = pd.to_datetime(value, utc=True, errors="coerce")
-    if pd.isna(parsed):
-        raise ValueError("cutoff must be a valid ISO-8601 timestamp")
-    return pd.Timestamp(parsed).tz_convert("UTC").tz_localize(None)
-
-
-def _write_atomic_csv(path: Path, df: pd.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
-            df.to_csv(output, index=False)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def _write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(payload, output, indent=2, sort_keys=True, allow_nan=False)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+from src.training_data_io import (
+    apply_inclusive_cutoff,
+    load_validated_training_data,
+    parse_utc_cutoff,
+    sha256_file,
+    write_atomic_csv,
+    write_atomic_json,
+)
 
 
 def _snapshot_bounds(df: pd.DataFrame) -> dict[str, Any]:
     bounds: dict[str, Any] = {
         "rows": len(df),
-        "coins": sorted(df["coin"].astype(str).unique().tolist()),
+        "coins": (
+            sorted(df["coin"].astype(str).unique().tolist())
+            if "coin" in df.columns
+            else []
+        ),
         "first_timestamp": None,
         "last_timestamp": None,
     }
@@ -88,12 +54,12 @@ def create_training_snapshot(
     if not allow_overwrite and (snapshot_csv.exists() or manifest_path.exists()):
         raise FileExistsError(f"snapshot already exists: {output_dir}")
 
-    cutoff_timestamp = _parse_cutoff(cutoff)
-    df = validate_training_data(load_data(str(data_path)))
+    cutoff_timestamp = parse_utc_cutoff(cutoff)
+    df = load_validated_training_data(str(data_path))
     if "timestamp" not in df.columns:
         raise ValueError("training data requires a timestamp column")
 
-    df = df.loc[df["timestamp"] <= cutoff_timestamp].copy()
+    df = apply_inclusive_cutoff(df, cutoff_timestamp)
     if df.empty:
         raise ValueError("training data is empty after applying the cutoff")
 
@@ -102,20 +68,63 @@ def create_training_snapshot(
     else:
         df = df.sort_values(["timestamp"]).reset_index(drop=True)
 
-    source_sha256 = _sha256_file(data_path)
+    source_sha256 = sha256_file(data_path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    _write_atomic_csv(snapshot_csv, df)
 
     manifest: dict[str, Any] = {
         "cutoff": cutoff_timestamp.isoformat(),
         "source_path": str(data_path),
         "source_sha256": source_sha256,
-        "snapshot_sha256": _sha256_file(snapshot_csv),
+        "snapshot_sha256": "",
         "snapshot_path": str(snapshot_csv),
         **_snapshot_bounds(df),
     }
-    _write_atomic_json(manifest_path, manifest)
+
+    _write_snapshot_pair(snapshot_csv, df, manifest_path, manifest)
+
     return manifest
+
+
+def _write_snapshot_pair(
+    snapshot_csv: Path,
+    df: pd.DataFrame,
+    manifest_path: Path,
+    manifest: dict[str, Any],
+) -> None:
+    csv_backup: Path | None = None
+    manifest_backup: Path | None = None
+    try:
+        csv_backup = _backup_target(snapshot_csv)
+        manifest_backup = _backup_target(manifest_path)
+        write_atomic_csv(snapshot_csv, df)
+        manifest["snapshot_sha256"] = sha256_file(snapshot_csv)
+        write_atomic_json(manifest_path, manifest)
+    except BaseException:
+        snapshot_csv.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
+        if csv_backup is not None:
+            os.replace(csv_backup, snapshot_csv)
+        if manifest_backup is not None:
+            os.replace(manifest_backup, manifest_path)
+        raise
+    finally:
+        if csv_backup is not None:
+            csv_backup.unlink(missing_ok=True)
+        if manifest_backup is not None:
+            manifest_backup.unlink(missing_ok=True)
+
+
+def _backup_target(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    descriptor, backup_name = tempfile.mkstemp(
+        prefix=f".{path.name}.backup.", dir=path.parent
+    )
+    os.close(descriptor)
+    backup = Path(backup_name)
+    backup.unlink()
+    os.replace(path, backup)
+    return backup
 
 
 def build_parser() -> argparse.ArgumentParser:

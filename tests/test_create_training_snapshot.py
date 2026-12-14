@@ -131,3 +131,112 @@ def test_snapshot_cli_prints_manifest(tmp_path, capsys):
 
     assert exit_code == 0
     assert '"snapshot_sha256"' in capsys.readouterr().out
+
+
+def test_snapshot_rolls_back_partial_pair(tmp_path, monkeypatch):
+    source = tmp_path / "source.csv"
+    output_dir = tmp_path / "snapshot"
+    _write_training_csv(source)
+
+    import scripts.create_training_snapshot as snapshot_module
+
+    def fail_manifest(_path, _payload):
+        raise OSError("manifest write failed")
+
+    monkeypatch.setattr(snapshot_module, "write_atomic_json", fail_manifest)
+
+    with pytest.raises(OSError, match="manifest write failed"):
+        snapshot_module.create_training_snapshot(
+            source,
+            output_dir,
+            cutoff="2026-12-13T12:00:00Z",
+        )
+
+    assert not (output_dir / "training_data.csv").exists()
+    assert not (output_dir / "snapshot_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("writer_name", "error_message"),
+    [
+        ("write_atomic_csv", "csv write failed"),
+        ("write_atomic_json", "manifest write failed"),
+    ],
+)
+def test_snapshot_rolls_back_existing_pair_on_write_failure(
+    tmp_path,
+    monkeypatch,
+    writer_name,
+    error_message,
+):
+    source = tmp_path / "source.csv"
+    output_dir = tmp_path / "snapshot"
+    _write_training_csv(source)
+
+    create_training_snapshot(source, output_dir, cutoff="2026-12-13T12:00:00Z")
+    old_csv = (output_dir / "training_data.csv").read_bytes()
+    old_manifest = (output_dir / "snapshot_manifest.json").read_bytes()
+
+    import scripts.create_training_snapshot as snapshot_module
+
+    def fail_writer(*_args, **_kwargs):
+        raise OSError(error_message)
+
+    monkeypatch.setattr(snapshot_module, writer_name, fail_writer)
+
+    with pytest.raises(OSError, match=error_message):
+        create_training_snapshot(
+            source,
+            output_dir,
+            cutoff="2026-12-13T13:00:00Z",
+            allow_overwrite=True,
+        )
+
+    assert (output_dir / "training_data.csv").read_bytes() == old_csv
+    assert (output_dir / "snapshot_manifest.json").read_bytes() == old_manifest
+
+
+def test_snapshot_rejects_missing_source(tmp_path):
+    with pytest.raises(FileNotFoundError, match="training data file"):
+        create_training_snapshot(
+            tmp_path / "missing.csv",
+            tmp_path / "snapshot",
+            cutoff="2026-12-13T12:00:00Z",
+        )
+
+
+def test_snapshot_rejects_missing_timestamp(tmp_path):
+    data_path = tmp_path / "source.csv"
+    pd.DataFrame({"coin": ["BTC/EUR"], "close": [100.0]}).to_csv(
+        data_path, index=False
+    )
+
+    with pytest.raises(ValueError, match="timestamp column"):
+        create_training_snapshot(
+            data_path,
+            tmp_path / "snapshot",
+            cutoff="2026-12-13T12:00:00Z",
+        )
+
+
+def test_snapshot_sorting_without_coin_column(tmp_path):
+    data_path = tmp_path / "source.csv"
+    pd.DataFrame(
+        {
+            "timestamp": ["2026-12-13T12:00:00Z", "2026-12-13T10:00:00Z"],
+            "close": [102.0, 100.0],
+        }
+    ).to_csv(data_path, index=False)
+
+    manifest = create_training_snapshot(
+        data_path,
+        tmp_path / "snapshot",
+        cutoff="2026-12-13T12:00:00Z",
+    )
+
+    saved = pd.read_csv(tmp_path / "snapshot" / "training_data.csv")
+    assert saved["timestamp"].tolist() == [
+        "2026-12-13 10:00:00",
+        "2026-12-13 12:00:00",
+    ]
+    assert manifest["coins"] == []
