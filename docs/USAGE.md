@@ -137,6 +137,24 @@ inclusive and UTC-normalized. Existing snapshot outputs are protected unless
 creation by default; use `--allow-market-audit-error` only for a deliberate
 and documented exception.
 
+For a later collection period, keep the first snapshot and create a separate
+second snapshot. Both remain immutable. Merge them only after the second snapshot
+is complete and verified:
+
+```sh
+python3 -m scripts.merge_training_snapshots \
+  --snapshot results/training-snapshots/2026-12-17 \
+  --snapshot results/training-snapshots/2027-01-17 \
+  --output-dir results/training-snapshots/2026-12-17_to_2027-01-17
+```
+
+The merge verifies every snapshot checksum, rejects conflicting values for the
+same coin/timestamp pair, exact-deduplicates overlapping rows, and writes
+`training_data.csv`, `snapshot_manifest.json`, and `merge_summary.json`. Repeat
+`--snapshot` once per input; at least two snapshot directories are required.
+Neither input snapshot is modified. Existing merge output is protected unless
+`--allow-overwrite` is explicit.
+
 ### 2. Model training (optional)
 
 Train the CatBoost model:
