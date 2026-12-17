@@ -115,6 +115,25 @@ python3 -m src.data_preparation
 ```
 Outputs `full_crypto_data.csv` and `training_data.csv`.
 
+For historical Kraken candles beyond the limit of the live recorder, use the
+paginated public OHLCV downloader. It requires no trading credentials and writes
+UTC-normalized, exact-deduplicated candles plus a checksummed manifest:
+
+```sh
+python3 -m scripts.fetch_historical_ohlcv \
+  --symbol ETH/EUR \
+  --symbol SOL/EUR \
+  --timeframe 1h \
+  --start 2025-01-01T00:00:00Z \
+  --end 2026-12-17T23:59:59Z \
+  --limit 720 \
+  --output-dir /data/trading-snapshot/historical-kraken-1h
+```
+
+Keep this output separate from the public market recorder snapshots. Merge or
+combine historical and live data only after validating timestamps, symbol names,
+timeframes, duplicates, and missing intervals.
+
 Before freezing an immutable training dataset, run the read-only audits and
 then build one checksummed snapshot:
 
@@ -154,6 +173,26 @@ same coin/timestamp pair, exact-deduplicates overlapping rows, and writes
 `--snapshot` once per input; at least two snapshot directories are required.
 Neither input snapshot is modified. Existing merge output is protected unless
 `--allow-overwrite` is explicit.
+
+To resample historical candles and one or more immutable recorder snapshots to
+one common timeframe and merge them into training data:
+
+```sh
+python3 -m scripts.combine_training_data \
+  --historical-csv /data/trading-snapshot/historical-kraken-1d/candles.csv \
+  --snapshot /data/trading-snapshot/2026-12-17 \
+  --snapshot /data/trading-snapshot/2027-01-17 \
+  --timeframe 1d \
+  --prefer-snapshot-overlap \
+  --output-dir /data/trading-snapshot/combined-2026-12-17_to-2027-01-17
+```
+
+The command verifies snapshot checksums, resamples OHLCV to `1h` or `1d`, and
+writes `training_data.csv`, `combined_manifest.json`, and `combined_summary.json`.
+By default, conflicting overlap between any sources fails closed. Use
+`--prefer-snapshot-overlap` only when recorder snapshots are explicitly intended
+to replace the historical source at their boundary. Snapshot-to-snapshot conflicts
+remain an error even when this option is enabled.
 
 ### 2. Model training (optional)
 
