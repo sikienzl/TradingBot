@@ -12,8 +12,10 @@ PR, and the PR must prove that nothing observable changed.
 ## Hard rules
 
 - **No rollout.** Never bump a version, never add a `release_notes/vX.txt`,
-  never tag, never touch the deployment host (`192.168.62.74`) or run
+  never tag, never touch the deployment host (`rasp-clu-01`) or run
   `ansible`. Releases are a separate, explicit decision by the maintainer.
+  Never put a node address in a commit message, PR body or document either -
+  this repository is public.
 - Copy logic **verbatim**: same log messages, same exception order, same
   mutation order, same return values. Refactoring is not the place for
   cosmetic cleanups; note improvements in the PR body instead.

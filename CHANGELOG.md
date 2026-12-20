@@ -143,6 +143,26 @@ a version heading is assigned when a release is prepared.
   `model/`; the bullet now states that no model file ships in any package and
   points at `scripts/fetch_model_release.py`, and the body documents the optional
   model bundle assets.
+- The private-LAN addresses of the two cluster nodes are removed from the
+  repository. `docs/CLUSTER_ARCHITECTURE.md` named both node addresses in its
+  topology table and in both mermaid subgraph labels, and
+  `.github/skills/extract-module-refactor/SKILL.md` named the bot host address in
+  its rollout rule. This repository is public, so an address in prose is the same
+  disclosure as one in a unit file, and it also goes stale whenever DHCP moves a
+  node - the topology now refers to `rasp-clu-01` and `rasp-clu-02` only, and an
+  operator resolves an address from their own hosts file or Ansible inventory.
+  Nothing that talks to a node changed: the watch CLIs already take the host from
+  `--ssh-target` or their environment file, and no deployment file ever contained
+  an address.
+- `scripts/check_deployment_config.py` now address-checks every tracked
+  Markdown file, not only `deploy/`, `scripts/`, `*.service`, `.env*.example` and
+  `SERVER_README.md`, so the scrub cannot silently regress. `0.0.0.0` joins
+  `127.0.0.0/8` as an allowed address because a bind wildcard names no machine,
+  and the `User=`/`Group=` and SSH-target rules stay scoped to deployment files so
+  prose cannot trip them. `tests/test_deployment_config.py` pins a node address in
+  a table cell and in a mermaid label as violations, loopback and `0.0.0.0` as
+  clean, hostname-only topology prose as clean, and `uv.lock`-style dotted
+  versions plus test-fixture networks as out of scope.
 
 ## v1.0.37 - 2026-12-20
 

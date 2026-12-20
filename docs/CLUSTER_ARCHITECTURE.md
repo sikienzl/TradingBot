@@ -17,31 +17,34 @@ dependency for the Pi or the cluster.
 
 The Sipeed NanoCluster carrier hosts two Raspberry Pi Compute Module 5 (CM5)
 modules. During a read-only inspection on 2026-11-25, the nodes reported the
-following hostnames and private-LAN addresses:
+following hostnames:
 
-| Node | Address | Observed role and hardware |
-|---|---|---|
-| `rasp-clu-01` | `192.168.62.74` | Bot/paper host. Runs the restricted Hailo SSH tunnel, paper dashboard, public-market recorder, PostgreSQL and paper/shadow containers. |
-| `rasp-clu-02` | `192.168.62.75` | Hailo inference host. Runs `trading-hailo-dryrun.service` on localhost. `hailortcli scan` detected Hailo device `0001:01:00.0`; PCI enumeration identified a Hailo-8 (`1e60:2864`). |
-| Future x86 worker | Not provisioned | Intended for CatBoost/ONNX training, AutoResearch, and the x86-64 Hailo Dataflow Compiler (DFC). It is not currently part of the deployed topology. |
+| Node | Observed role and hardware |
+|---|---|
+| `rasp-clu-01` | Bot/paper host. Runs the restricted Hailo SSH tunnel, paper dashboard, public-market recorder, PostgreSQL and paper/shadow containers. |
+| `rasp-clu-02` | Hailo inference host. Runs `trading-hailo-dryrun.service` on localhost. `hailortcli scan` detected Hailo device `0001:01:00.0`; PCI enumeration identified a Hailo-8 (`1e60:2864`). |
+| Future x86 worker | Not provisioned. Intended for CatBoost/ONNX training, AutoResearch, and the x86-64 Hailo Dataflow Compiler (DFC). It is not currently part of the deployed topology. |
 
-The IP addresses above describe the inspected private LAN, not portable
-defaults. Do not put credentials, SSH keys, bearer tokens, or production
-inventories in Git. The generic `cluster-starter/` Ansible project has example
-master/worker placeholders; it does not establish that the live nodes are
-configured as K3s master and worker.
+The repository deliberately records hostnames, not the private-LAN addresses
+behind them. This project is published, so a node address in prose is the same
+disclosure as one in a unit file, and `scripts/check_deployment_config.py`
+rejects both. Resolve an address from the operator's own hosts file or Ansible
+inventory instead, and keep it out of Git. Do not put credentials, SSH keys,
+bearer tokens, or production inventories in Git either. The generic
+`cluster-starter/` Ansible project has example master/worker placeholders; it
+does not establish that the live nodes are configured as K3s master and worker.
 
 ```mermaid
 flowchart LR
     Kraken[Kraken public market API]
     X86[Future x86 worker<br/>Training / AutoResearch / Hailo DFC]
     subgraph NanoCluster[Sipeed NanoCluster carrier]
-        subgraph BotNode[CM5 rasp-clu-01 · 192.168.62.74]
+        subgraph BotNode[CM5 rasp-clu-01]
             Bot[Trading bot<br/>paper / shadow]
             Tunnel[Restricted SSH tunnel<br/>localhost:18001]
             Ops[Dashboard · recorder<br/>PostgreSQL / analytics]
         end
-        subgraph HailoNode[CM5 rasp-clu-02 · 192.168.62.75]
+        subgraph HailoNode[CM5 rasp-clu-02]
             API[Hailo inference service<br/>127.0.0.1:18001]
             NPU[Hailo-8 over PCIe]
             API --> NPU
