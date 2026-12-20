@@ -23,6 +23,15 @@ INSTALL_DIR="/opt/trading_2"
 SERVICE_USER="trading"
 LOG_DIR="${INSTALL_DIR}/logs"
 
+# Release Python floor. Kept in sync with "requires-python" in pyproject.toml
+# by .github/scripts/tests/test_pi_package_manifest.py, because the archive
+# does not ship pyproject.toml and the installer must not silently build a
+# virtual environment the runtime cannot satisfy.
+PYTHON_FLOOR_MINOR=12
+# Pinned installer for the uv bootstrap (pinned version URL, no floating tag).
+UV_VERSION="0.13.15"
+UV_BIN=""
+
 die()  { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "INFO:  $*"; }
 ok()   { echo "OK:    $*"; }
@@ -32,12 +41,32 @@ if [[ "$(id -u)" -ne 0 ]]; then
   die "This installer must be run as root or via sudo."
 fi
 
+# ── Architecture guard ────────────────────────────────────────────────────────
+# The Pi release profile is a 64-bit ARM host (Raspberry Pi 4/5, or a Pi 3B+
+# running 64-bit Raspberry Pi OS). Every pinned dependency in
+# requirements-pi.txt publishes an aarch64 wheel; none of them publishes an
+# armv7l (32-bit) wheel, so a 32-bit root filesystem cannot install this
+# profile at all. Fail here with an actionable message instead of letting pip
+# fall back to a source build that dies on a 1 GB board.
+ARCH="$(uname -m)"
+if [[ "$ARCH" != "aarch64" ]]; then
+  die "This Pi installer needs a 64-bit ARM host (aarch64), detected '${ARCH}'.
+     Flash 64-bit Raspberry Pi OS (Bookworm or newer) instead of the 32-bit
+     image; a Pi 3B+ or Pi 4 with 64-bit userland is the supported profile.
+     A 32-bit board has no supported package: pandas, numpy, catboost,
+     scikit-learn and TA-Lib publish no armv7l wheels."
+fi
+
 # ── Version resolution ────────────────────────────────────────────────────────
 VERSION="${1:-}"
 if [[ -z "$VERSION" ]]; then
   info "Fetching latest release tag from GitHub..."
+  # No python3 dependency here: the interpreter that actually runs the bot is
+  # provisioned further down, and the system python3 may predate the release
+  # Python floor.
   VERSION="$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" \
-    | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")"
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  [[ -n "$VERSION" ]] || die "Could not resolve the latest release tag. Pass a version explicitly."
 fi
 VERSION="${VERSION}"  # keep as-is, e.g. v0.1.1
 PACKAGE_NAME="trading-bot-pi-${VERSION}"
@@ -51,11 +80,14 @@ info "Download: ${DOWNLOAD_URL}"
 # ── System dependencies ───────────────────────────────────────────────────────
 info "Installing system packages..."
 apt-get update -q
+# python3 here is only for system tooling. The interpreter that runs the bot is
+# provisioned by uv further down, because the release floor is Python 3.12 and
+# the distribution python3 can be older (Debian Bookworm ships 3.11).
 apt-get install -y -q \
   python3 python3-venv python3-pip \
   python3-dev build-essential pkg-config \
   libgomp1 \
-  curl ca-certificates
+  curl ca-certificates xz-utils
 ok "System packages installed."
 
 # ── Dedicated service user ────────────────────────────────────────────────────
@@ -128,14 +160,51 @@ fi
 
 mkdir -p "$LOG_DIR"
 
+# ── Python provisioning with uv ───────────────────────────────────────────────
+# The release floor is Python 3.12 (requires-python in pyproject.toml), but the
+# distribution interpreter on the supported OS is older: Debian Bookworm ships
+# python3 3.11. Building the venv from the system interpreter therefore produces
+# an install that the package metadata rejects. uv provisions a standalone
+# CPython 3.12 for the target architecture instead, so the interpreter does not
+# depend on what apt happens to provide.
+UV_INSTALL_BIN="/usr/local/bin/uv"
+
+provision_uv() {
+  if command -v uv >/dev/null 2>&1; then
+    UV_BIN="$(command -v uv)"
+    ok "Using existing uv: ${UV_BIN} ($("${UV_BIN}" --version))"
+    return 0
+  fi
+  info "Installing pinned uv ${UV_VERSION} for ${ARCH}..."
+  local asset="uv-${ARCH}-unknown-linux-gnu.tar.gz"
+  local base="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"
+  local work
+  work="$(mktemp -d)"
+  # The sidecar names the upstream asset, so download under that exact name.
+  curl -fsSL --retry 5 "${base}/${asset}.sha256" -o "${work}/${asset}.sha256"
+  curl -fsSL --retry 5 --progress-bar "${base}/${asset}" -o "${work}/${asset}"
+  (cd "$work" && sha256sum -c "${asset}.sha256")
+  tar -xzf "${work}/${asset}" -C "$work"
+  install -m 0755 "${work}/uv-${ARCH}-unknown-linux-gnu/uv" "$UV_INSTALL_BIN"
+  rm -rf "$work"
+  UV_BIN="$UV_INSTALL_BIN"
+  ok "uv installed at ${UV_BIN}"
+}
+
 pip_install_with_retry() {
   local req_file="$1"
   local attempt
   for attempt in 1 2 3; do
-    if "${VENV}/bin/pip" install -r "$req_file" --retries 10 --timeout 120; then
+    # uv has no --retries/--timeout flags; the equivalent knobs are the
+    # UV_HTTP_TIMEOUT/UV_HTTP_CONNECT_TIMEOUT environment variables, and the
+    # bounded loop below keeps the same three-attempt behaviour the installer
+    # had with pip.
+    if UV_HTTP_TIMEOUT=120 UV_HTTP_CONNECT_TIMEOUT=30 \
+        "${UV_BIN}" pip install --python "${VENV}/bin/python" \
+        --no-editable -r "$req_file"; then
       return 0
     fi
-    echo "WARN: pip install failed (attempt ${attempt}/3). Retrying in $((attempt * 5))s ..."
+    echo "WARN: dependency install failed (attempt ${attempt}/3). Retrying in $((attempt * 5))s ..."
     sleep $((attempt * 5))
   done
   return 1
@@ -143,9 +212,17 @@ pip_install_with_retry() {
 
 # ── Python virtual environment ────────────────────────────────────────────────
 VENV="${INSTALL_DIR}/.venv"
-info "Creating Python virtual environment..."
-python3 -m venv "$VENV"
-"${VENV}/bin/pip" install --upgrade pip --retries 10 --timeout 120
+provision_uv
+info "Creating Python ${PYTHON_FLOOR_MINOR}-floor virtual environment with uv..."
+export UV_PYTHON_INSTALL_DIR="/opt/uv-python"
+export UV_CACHE_DIR="/opt/uv-cache"
+mkdir -p "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR"
+"${UV_BIN}" venv --python "3.12" "$VENV"
+VENV_PYTHON_VERSION="$("${VENV}/bin/python" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+case "$VENV_PYTHON_VERSION" in
+  3.12.*|3.13.*) ok "Virtual environment interpreter: Python ${VENV_PYTHON_VERSION}" ;;
+  *) die "Virtual environment interpreter is Python ${VENV_PYTHON_VERSION}, but this release requires >= 3.${PYTHON_FLOOR_MINOR}." ;;
+esac
 
 REQ_PI="${INSTALL_DIR}/requirements-pi.txt"
 REQ_FULL="${INSTALL_DIR}/requirements.txt"
@@ -344,14 +421,17 @@ echo " Crypto Trading Bot ${VERSION} installed successfully!"
 echo "══════════════════════════════════════════════════════"
 echo
 echo " Installation directory : ${INSTALL_DIR}"
-echo " Python environment     : ${VENV}"
+echo " Python environment     : ${VENV} (Python ${VENV_PYTHON_VERSION}, uv)"
 echo " Log directory          : ${LOG_DIR}"
-echo " Tested hardware        : Raspberry Pi 3B+ (1 GB RAM)"
-echo " Future upgrade path    : Raspberry Pi 5 supported as higher-headroom target"
+echo " Release profile        : Raspberry Pi 4 (64-bit OS, aarch64)"
+echo " Validated low-RAM host : Raspberry Pi 3B+ (1 GB RAM, 64-bit OS)"
+echo " Higher-headroom target : Raspberry Pi 5"
 echo
 echo " Notes:"
 echo "  - The bundled low-RAM defaults are validated on Raspberry Pi 3B+."
-echo "  - On a future Raspberry Pi 5, monitoring and model settings can be relaxed."
+echo "  - The README deployment table targets Raspberry Pi 4; both need 64-bit"
+echo "    Raspberry Pi OS, because no pinned dependency publishes an armv7l wheel."
+echo "  - On a Raspberry Pi 5, monitoring and model settings can be relaxed."
 echo
 echo " ⚠️  Next steps:"
 echo "  1. Edit /opt/trading_2/.env – set API keys, DRY_RUN, etc."

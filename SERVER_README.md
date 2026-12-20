@@ -876,7 +876,7 @@ Then unpack new package, reinstall requirements if needed, and restart the servi
 ## Raspberry Pi Deployment (via GitHub Releases)
 
 The easiest way to run the bot on a Raspberry Pi is through the pre-built GitHub Release packages.
-The current Pi deployment profile, including the Grafana memory cap for monitoring, has been tested on a Raspberry Pi 3B+ with 1 GB RAM.
+The current Pi deployment profile, including the Grafana memory cap for monitoring, has been tested on a Raspberry Pi 3B+ with 1 GB RAM running a 64-bit (aarch64) image. The Pi release requires a 64-bit Raspberry Pi OS: none of the pinned dependencies publishes a 32-bit ARM wheel, so `install_pi.sh` stops on a 32-bit host.
 
 ### Quick Install (one-liner)
 
@@ -894,10 +894,12 @@ sudo bash install_pi.sh v0.1.1
 ```
 
 The installer will:
-1. Install system packages (`python3-venv`, compiler/build tools, …)
+1. Install system packages (`python3-venv`, `xz-utils`, compiler/build tools, …)
 2. Create a restricted `trading` system user
 3. Download and verify the release archive from GitHub
-4. Set up `/opt/trading_2` with a Python virtual environment
+4. Set up `/opt/trading_2` with a Python virtual environment built on CPython 3.12,
+   provisioned with `uv` under `/opt/uv-python` when the system Python is older
+   (`uv` itself is installed to `/usr/local/bin/uv`, its cache to `/opt/uv-cache`)
 5. Install and enable systemd units (`trading-bot.service`, `scorecard.timer`)
 
 ### After Install
@@ -1095,9 +1097,18 @@ git tag v0.1.1 && git push origin v0.1.1
 ```
 
 The `.github/workflows/release.yml` workflow publishes one GitHub Release per
-`v*` tag with two deployment packages, because a single Raspberry Pi and the
-two-node CM5 cluster are deployed differently:
+`v*` tag with three deployment packages, because a local x86-64 computer, a
+single Raspberry Pi and the two-node CM5 cluster are deployed differently:
 
+- `trading-bot-x86_64-<version>.tar.gz` - local x86-64 computer (the README
+  "Local computer" row): `src/`, the `docs/` guides, `requirements-x86_64.txt`,
+  the runtime `scripts/` entry points, `model/catboost_trading_model`, `.env.example`
+  and the one-shot `scripts/install_x86_64.sh`. No systemd units, no Hailo units
+  and no LLM/torch dependencies are part of this profile; `version.txt` records
+  the version and commit. The staging list and the required-file check are
+  covered by `.github/scripts/tests/test_x86_64_package_manifest.py`, and CI
+  resolves `requirements-x86_64.txt` and imports the packaged entry points on
+  both supported Python versions in the `x86-profile-install` job.
 - `trading-bot-pi-<version>.tar.gz` - single Raspberry Pi: runtime scripts,
   the `docs/` guides, `requirements-pi.txt`, systemd units (including the
   weekly scorecard, research-signal, auto-tuning, daily dry-run review,
@@ -1121,14 +1132,27 @@ two-node CM5 cluster are deployed differently:
   reproducible. The LLM adapter, Hailo SDK packages and HEF files are excluded
   by design; images are built on the nodes.
 
-Both archives ship with a `.sha256` file. The cluster packaging allowlist and
+All three archives ship with a `.sha256` file. The cluster packaging allowlist and
 the required-file check are covered by
 `.github/scripts/tests/test_cluster_release.py`; the Pi staging list is checked
 against what `scripts/install_pi.sh` and `scripts/install_monitoring_pi.sh`
 actually read from the extracted package by
-`.github/scripts/tests/test_pi_package_manifest.py`.
+`.github/scripts/tests/test_pi_package_manifest.py`, and the x86-64 staging list
+against what `scripts/install_x86_64.sh` reads by
+`.github/scripts/tests/test_x86_64_package_manifest.py`.
 
 ### Download a Specific Release Manually
+
+Local x86-64 computer:
+
+```bash
+VERSION=v0.1.0
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz"
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+sha256sum -c "trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+tar -xzf "trading-bot-x86_64-${VERSION}.tar.gz"
+bash "trading-bot-x86_64-${VERSION}/scripts/install_x86_64.sh" "${VERSION}" ./trading-bot
+```
 
 Single Raspberry Pi:
 

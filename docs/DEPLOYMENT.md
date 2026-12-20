@@ -1,7 +1,10 @@
 # Deployment
 
 Run commands from the repository root unless stated otherwise. The following
-setups are alternatives; none is required to use the others.
+setups are alternatives; none is required to use the others. Each `v*` tag
+publishes one GitHub Release with three packages, one per setup below:
+`trading-bot-x86_64-<version>.tar.gz`, `trading-bot-pi-<version>.tar.gz` and
+`trading-cluster-<version>.tar.gz`.
 
 ## Local computer
 
@@ -11,9 +14,34 @@ LLM are optional. LLM fine-tuning has substantially higher hardware
 requirements. Start with the [local quickstart](../README.md#quickstart) and
 the [usage guide](USAGE.md).
 
+For a runtime-only install on an x86-64 host, the release package
+`trading-bot-x86_64-<version>.tar.gz` and its one-shot installer
+`scripts/install_x86_64.sh` are the packaged path. The installer refuses a
+non-`x86_64` host, provisions CPython 3.12 with `uv` when the system Python is
+older, creates a virtual environment in the install directory, and installs only
+`requirements-x86_64.txt` (rules plus optional CatBoost and the analytics
+PostgreSQL writer). It installs no systemd units and no LLM or Hailo
+dependencies; those stay on the development path (`pip install -e ".[llm]"`) or
+the cluster profile.
+
+```sh
+VERSION=v1.0.35
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz"
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+sha256sum -c "trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+tar -xzf "trading-bot-x86_64-${VERSION}.tar.gz"
+bash "trading-bot-x86_64-${VERSION}/scripts/install_x86_64.sh" "${VERSION}" ./trading-bot
+```
+
 ## Raspberry Pi 4 without Hailo
 
 Run the rule-based bot on a single Raspberry Pi without a Hailo accelerator.
+The release package `trading-bot-pi-<version>.tar.gz` and
+`scripts/install_pi.sh` require a 64-bit Raspberry Pi OS (`aarch64`), which is
+what current Pi 3B+/Pi 4/CM5 images provide; the installer stops on a 32-bit
+host because none of the pinned dependencies publishes a 32-bit ARM wheel. The
+installer provisions CPython 3.12 with `uv` when the system Python is older and
+installs only `requirements-pi.txt`.
 The optional Mammouth.ai API copilot is a separate external service; it is not
 the local LLM or the Hailo backend and needs network access and a private API
 key. Without it, rules can still run. The copilot proposes bounded parameter
@@ -24,8 +52,9 @@ Outside shadow mode, the bot can apply a bounded parameter change.
 Configure credentials only in the private environment, never in the repository. See the
 [Raspberry Pi installation guide](../SERVER_README.md#raspberry-pi-deployment-via-github-releases)
 and [configuration](CONFIGURATION.md). The low-RAM Pi profile described in
-the usage guide was tested on a Pi 3B+; that does not constitute a separate
-Pi 4 performance or live-trading validation.
+the usage guide was tested on a Pi 3B+ running a 64-bit image; that is a
+validated low-RAM host, not a separate Pi 4 performance or live-trading
+validation.
 
 ## Sipeed Nano cluster with two CM5 modules
 

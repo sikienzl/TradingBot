@@ -1,0 +1,32 @@
+# requirements-x86_64.txt
+# x86-64 workstation/server runtime dependencies (README "Local computer" row).
+#
+# This is the dependency set that scripts/install_x86_64.sh provisions in a
+# virtual environment for a normal 64-bit PC: the rules engine, the optional
+# CatBoost decision model and the optional analytics PostgreSQL writer. It is
+# requirements-pi.txt plus psycopg, because the desktop profile is the place
+# where the analytics database and the backtesting/research tooling run.
+#
+# Deliberately NOT included (same policy as the Pi profile, see
+# .github/workflows/release.yml "What's included"):
+#   - torch / transformers / peft  -> pip install -e ".[llm]"
+#   - trl / datasets / accelerate  -> pip install -e ".[train]"
+#   - the Hailo SDK and compiled .hef artifacts (cluster profile only)
+#
+# Install:
+#   python3.12 -m venv .venv && .venv/bin/pip install -r requirements-x86_64.txt
+#
+# Every pin below publishes a manylinux x86_64 wheel for CPython 3.12 and 3.13,
+# so no compiler toolchain is required on a stock Linux desktop. TA-Lib 0.6.8
+# bundles the C library in its manylinux wheels; on macOS/Windows the wheels are
+# published too, and an sdist remains available as a fallback.
+# -----------------------------------------------------------------------
+ccxt==4.5.30
+pandas==2.3.3
+numpy==2.3.3
+TA-Lib==0.6.8
+python-dotenv==1.2.1
+catboost==1.2.8
+scikit-learn==1.6.1
+pydantic==2.12.4
+psycopg[binary]==3.2.9

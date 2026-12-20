@@ -30,9 +30,11 @@ ported; the command below is the form that was used there:
 rtk proxy ssh -o BatchMode=yes -o StrictHostKeyChecking=yes raspi-cm5-node-1.kienzle 'docker logs --tail 100 trading-rules-comparison-52247d45'
 ```
 
-Neither release profile stages `scripts/rules_comparison.py`: the Pi archive and
-the cluster image both copy an explicit `scripts/` list, and this script is not
-in either. It runs from a checkout on the operator host that owns the data
+The Pi archive and the cluster image do not stage `scripts/rules_comparison.py`:
+both copy an explicit `scripts/` list, and this script is not in either. The
+x86-64 release package does stage it, and `requirements-x86_64.txt` provides its
+dependencies, so it can run from the extracted package on a local computer. It
+otherwise runs from a checkout on the operator host that owns the data
 directory.
 
 There is no automatic restart policy. After a failure, only one
