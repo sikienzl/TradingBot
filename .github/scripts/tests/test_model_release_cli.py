@@ -331,6 +331,86 @@ class ModelReleaseCliTest(unittest.TestCase):
         }
         self.assertIn("scripts/manage_model_release.py", tokens)
         self.assertIn("${PKG}/scripts/manage_model_release.py", tokens)
+        # The model distribution channel has to ship with it: a Pi that can
+        # install a published bundle needs the fetch tool and the bundle module.
+        self.assertIn("scripts/fetch_model_release.py", tokens)
+        self.assertIn("${PKG}/scripts/fetch_model_release.py", tokens)
+        self.assertIn("${PKG}/src/model_release_bundle.py", tokens)
+
+    def test_bundle_round_trip_between_two_machines(self) -> None:
+        """pack on the worker, install on the node - stdlib only, as shipped.
+
+        The publishing side runs on the x86-64 worker and the install side on the
+        Pi, and neither may need numpy or CatBoost. This is the same pair of
+        scripts the release archives ship, driven end to end.
+        """
+        from scripts.fetch_model_release import install_local
+        from scripts.pack_model_release import main as pack_main
+        from src.model_release_bundle import (
+            bundle_name,
+            read_bundle,
+            read_bundle_checksum,
+        )
+
+        self.promote("trading-2026-01")
+        dist = self.root / "dist"
+        saved = sys.argv
+        sys.argv = [
+            "pack_model_release.py",
+            "--release-root", str(self.release_root),
+            "--release-id", "trading-2026-01",
+            "--output-dir", str(dist),
+        ]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pack_main(), 0)
+        finally:
+            sys.argv = saved
+
+        archive = dist / bundle_name("trading-2026-01")
+        self.assertTrue(archive.is_file())
+        checksum = read_bundle_checksum(archive, dist / f"{archive.name}.sha256")
+        self.assertEqual(len(checksum), 64)
+
+        # A different machine: a separate release root with nothing in it.
+        node = self.root / "node-models"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(install_local(archive, node, "", False), 0)
+        self.assertIn("Not activated.", out.getvalue())
+        self.assertFalse((node / "active").exists())
+        self.validate("trading-2026-01")
+        report = read_bundle(archive)
+        self.assertEqual(report.manifest["release_id"], "trading-2026-01")
+
+        exit_code, output = self.run_cli(
+            ["rollback", "--release-root", str(node), "--release-id", "trading-2026-01"]
+        )
+        self.assertEqual(exit_code, 0, f"activation failed: {output}")
+        self.assertEqual((node / "active").resolve().name, "trading-2026-01")
+
+    def test_bundle_cannot_install_a_tampered_release(self) -> None:
+        """A swapped artifact on the worker never becomes a bundle."""
+        self.promote("trading-2026-01")
+        stored = self.release_root / "releases" / "trading-2026-01" / "cpu" / "catboost_model.cbm"
+        stored.write_bytes(b"swapped cpu model")
+
+        from scripts.pack_model_release import main as pack_main
+        from src.model_release_bundle import bundle_name
+
+        saved = sys.argv
+        sys.argv = [
+            "pack_model_release.py",
+            "--release-root", str(self.release_root),
+            "--release-id", "trading-2026-01",
+            "--output-dir", str(self.root / "dist"),
+        ]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(pack_main(), 1)
+        finally:
+            sys.argv = saved
+        self.assertIn("cannot be published", err.getvalue())
+        self.assertFalse((self.root / "dist" / bundle_name("trading-2026-01")).exists())
 
     def test_release_cli_stays_importable_without_ml_dependencies(self) -> None:
         """No numpy/pandas/catboost import may appear on the release CLI path."""

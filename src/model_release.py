@@ -211,8 +211,7 @@ def promote_release(
     hailo_hef: str | Path,
     hailo_metadata: str | Path,
 ) -> Path:
-    if not _RELEASE_ID.fullmatch(release_id):
-        raise ValueError("Invalid release ID")
+    validate_release_id(release_id)
     root = Path(release_root).resolve()
     releases = root / "releases"
     releases.mkdir(parents=True, exist_ok=True)
@@ -277,15 +276,28 @@ def promote_release(
         raise
 
 
-def _validate_manifest_release_id(manifest: dict[str, Any], release: Path) -> None:
-    """Reject a manifest whose release ID cannot be trusted to name the release."""
-    release_id = manifest["release_id"]
+def validate_release_id(release_id: str) -> str:
+    """Return ``release_id`` when it is safe to use as a release directory name.
+
+    A release ID becomes part of a path, of a symlink target and of an archive
+    member name, so the shape check has to be reachable from every place that
+    receives an ID from a filename, a CLI argument or a downloaded manifest -
+    not only from the promote path.
+    """
     if not isinstance(release_id, str) or not _RELEASE_ID.fullmatch(release_id):
+        raise ValueError("Invalid release ID")
+    return release_id
+
+
+def _validate_manifest_release_id(manifest: dict[str, Any], release_id: str) -> None:
+    """Reject a manifest whose release ID cannot be trusted to name the release."""
+    manifest_id = manifest["release_id"]
+    if not isinstance(manifest_id, str) or not _RELEASE_ID.fullmatch(manifest_id):
         raise ValueError("Model release manifest has an invalid release ID")
-    if release_id != release.name:
+    if manifest_id != release_id:
         raise ValueError(
-            f"Model release manifest ID {release_id} does not match the "
-            f"release directory {release.name}"
+            f"Model release manifest ID {manifest_id} does not match "
+            f"the release directory {release_id}"
         )
 
 
@@ -403,7 +415,7 @@ def _validate_manifest_artifacts(manifest: dict[str, Any]) -> None:
         _validate_manifest_artifact(name, artifact)
 
 
-def _validate_manifest_shape(manifest: Any, release: Path) -> dict[str, Any]:
+def validate_manifest(manifest: Any, release_id: str) -> dict[str, Any]:
     """Reject a manifest that does not describe a paired release.
 
     ``validate_release`` is the check an operator runs before trusting a release
@@ -425,7 +437,7 @@ def _validate_manifest_shape(manifest: Any, release: Path) -> dict[str, Any]:
             f"Model release manifest is missing: {', '.join(missing)}"
         )
 
-    _validate_manifest_release_id(manifest, release)
+    _validate_manifest_release_id(manifest, release_id)
     features, label_map, training_hash = _validate_manifest_contract(manifest)
 
     for side_name in ("cpu", "hailo"):
@@ -444,9 +456,7 @@ def release_directory(release_root: str | Path, release_id: str) -> Path:
     checked here too - otherwise a mistyped ``--release-id`` would let an
     operator point a read-only command at an arbitrary directory.
     """
-    if not _RELEASE_ID.fullmatch(release_id):
-        raise ValueError("Invalid release ID")
-    return Path(release_root).resolve() / "releases" / release_id
+    return Path(release_root).resolve() / "releases" / validate_release_id(release_id)
 
 
 def validate_release(release_path: str | Path) -> dict[str, Any]:
@@ -458,7 +468,7 @@ def validate_release(release_path: str | Path) -> dict[str, Any]:
     release = candidate.resolve(strict=True)
     with (release / "manifest.json").open("r", encoding="utf-8") as manifest_file:
         manifest = json.load(manifest_file)
-    manifest = _validate_manifest_shape(manifest, release)
+    manifest = validate_manifest(manifest, release.name)
     for artifact in manifest["artifacts"].values():
         relative = Path(artifact["path"])
         path = (release / relative).resolve(strict=True)
@@ -575,7 +585,7 @@ def read_active_release(release_root: str | Path | None) -> ActiveRelease | None
     try:
         with manifest_path.open("r", encoding="utf-8") as manifest_file:
             manifest = json.load(manifest_file)
-        manifest = _validate_manifest_shape(manifest, release)
+        manifest = validate_manifest(manifest, release_id)
         manifest_updated = datetime.fromtimestamp(
             manifest_path.stat().st_mtime, UTC)
     except (OSError, TypeError, ValueError):

@@ -11,7 +11,7 @@ stays **[⚠️ Partial]**.
 
 | # | Core area | Single Raspberry Pi | CM5 cluster |
 |---|---|---|---|
-| 1 | Data basis and model lifecycle | **[⚠️ Partial]** Paired contract/checksum manifest, full per-side validation reports and training provenance stored in the manifest, a read-only `validate` inspection command, atomic activation/rollback and a fail-closed read of which release is live are implemented, and the release CLI is exercised end to end by deployment CI. Candidate training and DFC compilation remain separate operator steps. | **[⚠️ Partial]** Same paired release tooling, manifest reports, validation command and active-release reader; DFC and target-device validation remain external, and no x86 worker is deployed. |
+| 1 | Data basis and model lifecycle | **[⚠️ Partial]** Paired contract/checksum manifest, full per-side validation reports and training provenance stored in the manifest, a read-only `validate` inspection command, atomic activation/rollback, a fail-closed read of which release is live and a checksummed bundle channel to install a promoted release on another host are implemented, and the release CLI plus a pack/install round trip are exercised end to end by deployment CI. Candidate training and DFC compilation remain separate operator steps. | **[⚠️ Partial]** Same paired release tooling, manifest reports, validation command, active-release reader and bundle install path; DFC and target-device validation remain external, and no x86 worker is deployed. |
 | 2 | Decision pyramid and hardware fallback | **[✅ Implemented]** Volume, spread, and ATR gates run before any model or paid call, and the paid news veto runs after the pre-trade cost budget; the order is asserted end to end. Backend selection sits behind `src.inference_backend` with injected backends, and a dedicated CI job runs the Hailo→CPU→rules-only matrix with no Hailo package, device or model files installed. The backend that served each decision is counted on disk and exported as Prometheus gauges. | **[⚠️ Partial]** Same cascade, gates and per-decision backend counters; target-cluster service/device availability is not continuously exercised by CI, so a cluster fallback is detected from the exported backend mix rather than a readiness probe. |
 | 3 | News integration | **[✅ Implemented]** RSS items retain `published_at`/`fetched_at`, are deduplicated, and are additionally appended to an immutable per-item JSONL store (`src/news_item_store.py`) with a point-in-time replay helper; the opt-in structured final veto reads that store and fails closed when it has no fresh item. The store is bounded by the shared retention policy (`src/jsonl_retention.py`, `deploy/jsonl-retention.timer`). | **[⚠️ Partial]** Same code is available, but the inspected cluster has no configured paid provider/credentials and no retention unit installed; Hailo features do not consume news. |
 | 4 | Hard risk and kill switch | **[✅ Implemented]** The daily anchor, loss-streak pause, hourly BUY budget and re-entry cooldowns are persisted in `TRADING_RISK_STATE_FILE` and restored at startup; unreadable or unwritable risk state blocks new entries and latches the persistent kill switch in live mode. | **[⚠️ Partial]** Same persisted state per node, but the file and the stop marker are host-local; no cluster-wide shared switch or distributed state store is implemented. |
@@ -78,6 +78,24 @@ the artifact checksums without touching the active release.
 ships inside the Pi package, and `.github/scripts/tests/test_model_release_cli.py`
 drives a full promote/validate/rollback cycle in the release tooling job, which
 also proves the CLI stays importable without numpy, pandas or CatBoost.
+A promoted release can now be moved between machines as one unit. Because no
+archive ships a model, `src.model_release_bundle` packs a validated release
+directory into a deterministic `trading-model-<release-id>.tar.gz` plus a
+`sha256sum` sidecar (`scripts/pack_model_release.py`, x86-64 worker side) and
+installs such an archive on another host (`scripts/fetch_model_release.py`,
+shipped in the Pi, x86-64 and cluster packages). Both ends are standard library
+only and fail closed: packing re-validates the release first, and reading an
+archive rejects an unexpected member, a traversal or non-normalized path, a
+symlink or non-regular member, world-writable permissions, a missing artifact, a
+manifest that is not a paired release or a manifest ID that disagrees with its
+directory - all before a byte is written. Install stages inside `releases/`,
+re-checks every checksum on disk and only then moves the directory into place, so
+a tampered bundle never becomes a rollback target, and it never touches `active`:
+activation stays the explicit `rollback`/`--activate` step. Bundles are published
+as extra assets of the normal `v*` bot release, not a separate tag namespace,
+because the bot version is derived from the `v*` tag and the release workflow
+only triggers on it; `release.yml` says so in its body and stages both scripts
+and the module in both package manifests.
 Which release is live is now readable without a shell command.
 `src.model_release.read_active_release` resolves `TRADING_MODEL_RELEASE_ROOT`,
 follows only an `active` symlink that points at a directory directly under
@@ -118,7 +136,10 @@ state: no deployment has a model directory yet; the gate is proven by
 **Next:** Automate candidate training, DFC compilation, target-Hailo validation,
 and explicit promotion on the planned x86 worker. Set
 `TRADING_MODEL_RELEASE_ROOT` on a deployment that has promoted a paired release
-and confirm the release gauges and both new alerts on the live receiver.
+and confirm the release gauges and both new alerts on the live receiver. Publish
+a bundle for a real promoted release and install it on a live node with
+`scripts/fetch_model_release.py`; the channel is implemented and covered by CI,
+but no published bundle exists yet, so no deployment has installed one.
 
 ### 2. Decision pyramid and hardware agnosticism
 

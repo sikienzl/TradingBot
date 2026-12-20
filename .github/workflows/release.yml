@@ -84,6 +84,7 @@ jobs:
              scripts/reconcile_fills.py \
              scripts/prune_jsonl_stores.py \
              scripts/manage_model_release.py \
+             scripts/fetch_model_release.py \
              scripts/alert_webhook_relay.py \
              scripts/check_alert_relay_config.py \
              scripts/daily_dryrun_review.py \
@@ -194,7 +195,9 @@ jobs:
             "${PKG}/scripts/reconcile_fills.py"
             "${PKG}/src/fill_reconciliation.py"
             "${PKG}/scripts/manage_model_release.py"
+            "${PKG}/scripts/fetch_model_release.py"
             "${PKG}/src/model_release.py"
+            "${PKG}/src/model_release_bundle.py"
             "${PKG}/deploy/trading-health.env.example"
             "${PKG}/deploy/trading-alert-relay.service"
             "${PKG}/deploy/trading-alert-relay.env.example"
@@ -249,6 +252,8 @@ jobs:
              scripts/recommend_tuning_change.py \
              scripts/apply_tuning_recommendation.py \
              scripts/manage_model_release.py \
+             scripts/pack_model_release.py \
+             scripts/fetch_model_release.py \
              scripts/reconcile_fills.py \
              scripts/prune_jsonl_stores.py \
              scripts/export_operational_health.py \
@@ -302,8 +307,11 @@ jobs:
             "${X86_PKG}/src/trading_bot.py"
             "${X86_PKG}/src/predict_catboost.py"
             "${X86_PKG}/src/model_release.py"
+            "${X86_PKG}/src/model_release_bundle.py"
             "${X86_PKG}/scripts/install_x86_64.sh"
             "${X86_PKG}/scripts/manage_model_release.py"
+            "${X86_PKG}/scripts/pack_model_release.py"
+            "${X86_PKG}/scripts/fetch_model_release.py"
             "${X86_PKG}/scripts/walk_forward_backtest.py"
             "${X86_PKG}/scripts/model_benchmark.py"
             "${X86_PKG}/scripts/check_deployment_config.py"
@@ -521,7 +529,28 @@ jobs:
             inventory and vault templates only)
           - \`requirements-hailo-server.txt\`, \`requirements-hailo-shadow.txt\`
             and \`requirements-dashboard.txt\`
-          - CatBoost decision model; the LLM adapter and Hailo SDK/HEF artifacts are excluded
+          - No model files: no CatBoost model, LLM adapter, Hailo SDK package or
+            compiled HEF ships in any archive. Install a model with
+            \`scripts/fetch_model_release.py\` from the model bundle assets below
+
+          ### Optional model bundles
+
+          No release archive contains a decision model. A validated paired
+          CPU/Hailo release is published here as a separate asset, built on the
+          x86-64 worker with \`scripts/pack_model_release.py\`:
+
+          \`\`\`bash
+          # Verify and install without switching the running model
+          python3 scripts/fetch_model_release.py \\
+            --repo ${{ github.repository }} --tag ${VERSION} \\
+            --release-id <release-id> --release-root /opt/trading_models
+          # Or install and activate in one step (validate-then-activate, the same
+          # primitive as a rollback): add --activate to the command above
+          \`\`\`
+
+          \`trading-model-<release-id>.tar.gz\` and its \`.sha256\` sidecar appear
+          in this release only when an operator has published a model bundle; a
+          release without one is normal and the bot runs \`rules_only\`.
 
           EOF
 

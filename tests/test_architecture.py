@@ -74,6 +74,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "news_item_store",
         "news_veto",
         "model_release",
+        "model_release_bundle",
         "exit_policy",
         "export_pnl_metrics",
         "exporter_paths",

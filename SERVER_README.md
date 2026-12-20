@@ -650,6 +650,30 @@ a HEF. The compiler does not need to be installed on the Hailo host: compile on
 an x86-64 SDK host, then place the resulting `trading_mlp.hef` and its matching
 metadata on the Hailo host.
 
+#### Move a promoted release to the Pi or cluster node
+
+Release archives never contain a model, so the transfer is an explicit operator
+step. After `scripts/manage_model_release.py promote` accepted the pair on the
+x86-64 worker, publish that release as one bundle and install it on the target
+host instead of copying four loose files:
+
+```sh
+# x86-64 worker
+python3 scripts/pack_model_release.py --release-root /opt/trading-models \
+  --release-id trading-2026-01 --output-dir dist
+gh release upload v1.0.38 dist/trading-model-trading-2026-01.tar.gz*
+
+# Pi or cluster node
+TRADING_GITHUB_REPO=sikienzl/TradingBot python3 scripts/fetch_model_release.py \
+  --release-root /opt/trading-models --tag v1.0.38 --release-id trading-2026-01
+```
+
+The bundle is verified against its SHA-256 sidecar, its member set, paths and
+manifest before anything is written, and installing does not change the active
+release - activation stays the separate `manage_model_release.py rollback` (or
+`--activate`) step. See
+[Publishing and installing a model bundle](docs/USAGE.md#publishing-and-installing-a-model-bundle).
+
 The local development host has a `trading-hailo-compiler:3.34.0` Docker image
 with DFC 3.34.0 and HailoRT CLI 4.24.0. Its
 `/opt/hailo/hailo_compile_onnx.py` wrapper runs parsing, calibration and HEF
