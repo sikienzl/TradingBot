@@ -546,6 +546,39 @@ observations of public quotes/candles, not proof of executable fills. The
 recorder's host deployment and isolated replay procedure are in the
 [server runbook](../SERVER_README.md).
 
+Two read-only research reports describe a snapshot without touching the order
+path. Neither is staged into the Pi archive and neither writes to the input:
+
+```sh
+python3 -m scripts.market_structure_report \
+  /data/trading-snapshot/combined-2026-12-17/training_data.csv --window 120
+python3 -m scripts.model_benchmark \
+  /data/trading-snapshot/combined-2026-12-17/training_data.csv --splits 3
+```
+
+`market_structure_report.py` reports EWMA, Parkinson and Garman-Klass
+volatility, the Hurst exponent, the variance ratio, a regime label and the
+entropy of the return and up/down sequences per coin, over the full history
+and over the most recent window. The rescaled-range Hurst estimate is biased
+upward on short samples, so compare it against a random walk of the same
+length and not against 0.5. A regime label is a descriptor: it never enables,
+sizes or vetoes a trade, and a missing column or non-finite series is reported
+as `unknown` rather than as a value.
+
+`model_benchmark.py` runs a research-only comparison of classifiers on the
+same purged expanding-window folds, label horizon and metric set the
+production walk-forward evaluation uses, so the candidates stay comparable.
+It also prints which of the model contract columns are real and which are
+constant zeros, because a snapshot without indicator columns is silently
+zero-filled during feature preparation; on such a snapshot the result measures
+the feature set, not the learner. It prints the label mix and the majority-class
+share, because accuracy is only meaningful above that share: on the 1-minute
+recorder snapshot 97.1 % of the labels are `halten`, so a high accuracy there is
+not evidence of skill. Judge a candidate on macro-F1, BUY support and calibration
+rather than accuracy. No candidate from this script can be promoted: a release
+requires a paired CPU and Hailo artifact produced by the training path with
+`--feature-contract hailo`.
+
 Trade-journal confidence-threshold analysis selects a candidate on the first
 70% of chronological trades and reports its result on the final 30% holdout.
 The report also warns when journal events are older than 24 hours, since stale

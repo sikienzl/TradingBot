@@ -35,6 +35,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "hailo_contract",
         "hybrid_decision_gate",
         "hybrid_monitoring",
+        "information_measures",
         "return_statistics",
         "strategy_rules",
         "volatility_estimators",
