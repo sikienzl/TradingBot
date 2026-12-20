@@ -7,6 +7,65 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Research tooling comparing this repo against the reference implementation in
+  *High Performance Algorithmic Trading using Machine Learning* (BPB Online,
+  `bpbpublications/High-performance-Algorithmic-Trading-using-Machine-Learning`,
+  MIT License, Copyright (c) 2025 BPB Online). That repository is MIT licensed
+  and MIT is compatible with this project's BSD 3-Clause license, so reusing
+  its code with attribution would have been permitted; every rejection below
+  is technical, not legal. It was cloned and reviewed chapter by chapter, and
+  no code, text or dependency was taken from it. The additions are independent
+  implementations of published statistical measures (Shannon 1948, Hurst 1951,
+  Lo and MacKinlay 1988, Parkinson 1980, Garman-Klass 1980): the line-level
+  similarity of each new file to every chapter snippet is below 15 %,
+  `src/volatility_estimators.py` predates this comparison (commit `05e47b7`),
+  and no new third-party dependency was introduced. The book reaches entropy
+  and Hurst through `pyinform` and `hurst`, so its code shape is not reusable
+  here anyway. Its backtrader replay (chapter 4) and its
+  BeautifulSoup/feedparser/TextBlob/sentence-transformers news stack
+  (chapter 11) were checked and rejected as incompatible with the existing
+  Kraken recorder and news pipeline; chapter 4 also pulls in `backtrader`,
+  which is GPL-3 and would have been the one genuine licensing hazard for a
+  BSD 3-Clause project. UMAP, leaf-index features, online learning and
+  FLAML/H2O were evaluated and rejected: the frozen 22-name `HAILO_FEATURES`
+  contract means a new feature forces a retrain, an ONNX-to-`.hef` recompile
+  and re-pairing, and FLAML cannot produce a paired CPU/Hailo artifact.
+  What was implemented instead:
+  - `src/information_measures.py` (chapter 6/7 entropy, stdlib-only layer 0):
+    `shannon_entropy`, `binned_entropy` normalised to `[0, 1]` and
+    `sign_entropy` over the up/down sequence. Descriptors only - they never
+    decide, size or veto an order, and they return `None` rather than a number
+    when the input is degenerate.
+  - `scripts/market_structure_report.py` (chapter 10) wires the previously
+    unused `src/volatility_estimators.py` into a read-only report: EWMA,
+    Parkinson and Garman-Klass volatility, Hurst exponent, variance ratio,
+    regime label and the entropy measures, per coin over the full history and
+    a recent window. It never writes, and a missing column or a non-finite
+    series yields `unknown`/`None` instead of a regime.
+  - `scripts/model_benchmark.py` (chapter 8) is a research-only bake-off that
+    reuses the production purged expanding-window folds, the same label
+    horizon and the same metric set, swapping only the classifier. It also
+    prints a feature-contract audit, because `prepare_xy` zero-fills a missing
+    column instead of failing.
+  On the combined 1-day snapshot (4 260 labelled rows, six coins, labels
+  2 384 SELL / 1 424 BUY / 452 HOLD) the audit showed only five of the 28
+  contract features are real and 23 are constant zeros, so the earlier
+  69.74 % accuracy pilot measured the feature set, not the learner. On those
+  folds CatBoost is best on macro-F1 (0.322) while logistic regression wins
+  accuracy (0.540) with far worse calibration, which is the expected trap on
+  an imbalanced label mix. On the 269 147-row 1-minute snapshot the majority
+  class is 97.1 % HOLD, so accuracy is close to meaningless: Extra Trees and
+  HistGradientBoosting report 0.968 accuracy - barely under the majority share
+  - for macro-F1 0.329 and 0.336, and the production CatBoost settings score
+  0.697 accuracy and 0.306 macro-F1, i.e. worse than the trivial majority
+  guess. No candidate beats the majority baseline on the class that matters.
+  On market structure, the 1-minute recent window reads mildly mean-reverting
+  (Hurst 0.47-0.54 with a variance ratio below 1) while the 1-day bars read as
+  a random walk, so a regime filter would have to run on intraday bars.
+  All three additions are research only, are not staged into the Pi archive,
+  and change nothing in the order path, risk guardrails, decision-pyramid
+  ordering or the `HAILO_FEATURES` contract.
+
 - Research tooling, all read-only and outside the order path (affects neither
   release profile at runtime): `src/return_statistics.py` (Probabilistic Sharpe
   Ratio, minimum track record length, circular block-bootstrap intervals, Wilson
