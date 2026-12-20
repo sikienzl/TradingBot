@@ -1,0 +1,16 @@
+[Unit]
+Description=Trading Bot - Market recorder watch timer (operator workstation)
+
+[Timer]
+# Hourly. The recorder writes one candle row per market per minute, so a dead
+# recorder is invisible for at most one hour before this watch reports it, and
+# one hour of missing candles is 0.07 % of a 30-day snapshot. Persistent=true
+# catches up after the laptop was suspended, which is the normal way a
+# workstation timer goes quiet.
+OnCalendar=*-*-* *:20:00
+AccuracySec=120s
+Persistent=true
+Unit=recorder-watch.service
+
+[Install]
+WantedBy=timers.target

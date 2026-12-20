@@ -34,3 +34,16 @@ The audit only reads CSV files and writes its JSON report to stdout. It does
 not acquire or change the recorder lock, call the exchange, or restart a
 service. When checking a live directory, the recorder may append rows during
 the scan; use a read-only snapshot for a repeatable archival audit.
+
+## Recurring freshness watch
+
+The audit above is an archival gate: it streams whole files and asserts strict
+per-minute continuity, which is the right check on a frozen copy at snapshot
+time and the wrong shape for a recurring alarm. For "is the recorder still
+recording right now" use `scripts/check_recorder_health.py`, documented in
+`docs/MONITORING.md`. It reads only bounded tails, accepts a much older newest
+row (900 s marker, 3600 s candle), counts per-UTC-day candle rows instead of
+walking every gap, and can probe a live directory over read-only SSH without
+installing anything on the recorder host. A clean watch result is not an
+archival verdict, and a clean audit does not mean the recorder is still writing
+today - run the audit before building a snapshot and the watch every hour.

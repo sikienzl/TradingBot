@@ -510,6 +510,78 @@ never restarts the relay and never contacts anything except the loopback relay.
 and prints the findings, so a broken receiver configuration is visible the moment
 monitoring is installed rather than at the first real incident.
 
+## Market recorder watch
+
+The public-market recorder is the only data source for the dated training
+snapshots, and it is the one data source in this system with no operator-visible
+health signal: the node it runs on carries no exporter, no Prometheus and no
+trading timer, so the `trading_market_data_present` /
+`trading_market_data_age_seconds` gauges and their alert rules are never
+evaluated there. The precedent for what that costs is in this document already -
+the public-paper container died on 2026-11-16 and stayed dead for four weeks
+while its own daily report kept exiting 0.
+
+`scripts/check_recorder_health.py` (implemented in `src/recorder_watch.py`)
+closes that gap from the **outside**: an operator workstation probes the recorder
+data directory over read-only SSH, or against a read-only local copy. Nothing is
+installed on the recorder host. The probe is one POSIX shell payload fed to
+`sh -s`, built only from `date`, `sed`, `tail`, `awk`, `stat` and `df`, and every
+file read is bounded by `tail`, so a probe never streams a multi-hundred-megabyte
+CSV on the node. It never writes to the data directory, never restarts a unit and
+never contacts the exchange.
+
+```sh
+# workstation, one-off
+TRADING_RECORDER_SSH_TARGET=<recorder host> \
+  .venv/bin/python -m scripts.check_recorder_health --json
+# against a read-only copy of the data directory
+.venv/bin/python -m scripts.check_recorder_health --data-dir /path/to/copy
+systemctl --user status recorder-watch.timer
+cat results/recorder_watch/latest_status.env
+```
+
+Each pass answers four questions, and every one of them fails closed - a watch
+that cannot see the data must not report it as healthy:
+
+- **Is the recorder process writing?** `latest_status.env` in the recorder data
+  directory must exist, carry a usable `finished_unixtime`, be no older than
+  900 s, and report `exit_code=0`.
+- **Are the candles fresh?** `candles_1m.csv` must exist, its newest row must be
+  no older than 3600 s, and every configured market must appear in a bounded tail
+  with a recent row. A market that produced no candle at all is named.
+- **Is a whole UTC day covered?** Per-day candle rows for the current and the
+  previous UTC day are counted from a bounded byte window; a previous day with no
+  rows means the recorder was down for a full day, and a day below the floor
+  (90 % of `symbols x 1440`, so 7 776 rows for six markets) is a partial gap.
+- **Can the disk hold the next snapshot?** Free space under the data directory
+  must be at least 5 GiB; an unreadable mount is a finding, not a zero.
+
+The thresholds are deliberately looser than `scripts/audit_public_market_data.py`
+(60 s / 180 s): that audit is an archival gate run on a frozen copy, this watch is
+a recurring alarm that has to survive a sleeping laptop, a VPN hop and a recorder
+restart. `--max-status-age-seconds`, `--max-candle-age-seconds`,
+`--min-rows-per-day`, `--min-disk-free-bytes` and `--symbol` adjust them.
+
+Exit codes are stable: `0` recording as expected, `1` at least one finding, `2`
+the probe itself failed so the recorder could not be inspected. Each run writes
+`results/recorder_watch/latest_status.env` in the scheduled-task marker format
+(`exit_code`/`started_unixtime`/`finished_unixtime` plus the probe measurements,
+`codes` and a label-safe `reason`), so a host that does run the health exporter
+can publish it through `TRADING_TASK_STATUS_FILES=recorder_watch=...`. On the
+workstation the schedule is a **user** unit pair,
+`deploy/recorder-watch.service` and `deploy/recorder-watch.timer` (hourly at :20
+UTC, `Persistent=true`), and `--notify` raises a local desktop notification
+through `notify-send` for any non-clean result. The SSH host is never
+hard-coded - it comes from `--ssh-target` or `$TRADING_RECORDER_SSH_TARGET`,
+because `scripts/check_deployment_config.py` rejects a hard-coded address in
+repository content, and a target with a user other than the `trading` service
+account is refused rather than guessed at.
+
+One hour of missed recording costs about 8 640 candle rows, roughly 0.07 % of a
+30-day snapshot, which the hourly timer bounds. A gap that is discovered only at
+snapshot time cannot be repaired: the recorder can backfill only inside Kraken's
+available OHLCV history.
+
 ## JSONL store retention
 
 All three append-only JSONL stores - the news store, the verdict history and the

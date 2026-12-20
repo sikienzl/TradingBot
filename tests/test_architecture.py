@@ -110,6 +110,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "predict_catboost",
         "predict_hailo_remote",
         "recent_pnl_guard",
+        "recorder_watch",
         "research_signal",
         "risk_guardrails",
         "risk_state",
