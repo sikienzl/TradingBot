@@ -111,6 +111,12 @@ HA, or a trading-bot deployment. Docker and K3s containerd are separate runtimes
 - The `.74` CPU path uses CatBoost and its matching metadata under
   `/opt/trading-models/active/cpu/` when following a paired release. Rules-only
   operation must remain possible without either artifact.
+- The cluster source archive bundles no trained model: `model/` is not tracked in
+  the repository, so a node starts on rules-only signals until an operator places
+  artifacts. If a model directory is ever tracked again,
+  `.github/scripts/cluster_release.py` builds it only after
+  `src.model_provenance` accepts its `metadata.json`, so a model that
+  `scripts.manage_model_release` could never promote cannot reach a node.
 - The Hailo trainer exports ONNX and metadata; compatible x86-64 DFC compilation
   to `.hef` remains a separate operator step. Train CatBoost with
   `--feature-contract hailo` from the exact same input data to produce the CPU

@@ -139,10 +139,16 @@ jobs:
           git_commit=${GITHUB_SHA}
           EOF
 
-          # CatBoost model – decision engine for buy/sell signals
+          # CatBoost model – optional decision engine for buy/sell signals. No
+          # model is bundled in the repository: a release that ships one must
+          # carry the full provenance contract, otherwise the release fails
+          # instead of publishing a model that
+          # scripts/manage_model_release.py can never promote. Without a model
+          # the Pi falls back to rules_only (src/inference_backend.py).
           if [[ -d "model/catboost_trading_model" ]]; then
             mkdir -p "${PKG}/model"
             cp -r model/catboost_trading_model "${PKG}/model/"
+            python -m src.model_provenance "${PKG}/model/catboost_trading_model"
           fi
 
           # Ensure result/log/data scaffolding exists on first install
@@ -279,10 +285,14 @@ jobs:
           EOF
 
           # CatBoost model – the optional local decision engine. Same policy as
-          # the Pi package: the LLM adapter and Hailo artifacts stay out.
+          # the Pi package: the LLM adapter and Hailo artifacts stay out, and a
+          # staged model must pass the provenance contract of
+          # src/model_release.py before it may ship. Without a model the x86-64
+          # profile falls back to rules_only (src/inference_backend.py).
           if [[ -d "model/catboost_trading_model" ]]; then
             mkdir -p "${X86_PKG}/model"
             cp -r model/catboost_trading_model "${X86_PKG}/model/"
+            python -m src.model_provenance "${X86_PKG}/model/catboost_trading_model"
           fi
 
           mkdir -p "${X86_PKG}/results/scorecards" "${X86_PKG}/logs" "${X86_PKG}/data"

@@ -38,7 +38,7 @@ environment overrides before starting the bot.
 | `LIVE_SLIPPAGE_RATE` | `0.001` | Assumed slippage as a fraction of the entry price, used only for the cost estimate |
 | `TICKER_BATCH_SIZE` | `80` | Symbols per `fetch_tickers` request (smaller is more stable) |
 | `TICKER_FETCH_RETRIES` | `2` | Retries per ticker batch on exchange/network errors |
-| `USE_TABULAR_MODEL` | `false` | Enable tabular-model signal filter |
+| `USE_TABULAR_MODEL` | `false` | Enable tabular-model signal filter. Release archives bundle no model, so with no `TABULAR_MODEL_PATH` directory the backend reports `rules_only` |
 | `TABULAR_MODEL_BACKEND` | `catboost` | Tabular backend: local `catboost` or remote `hailo`. With `hailo` the bot falls back to the local CatBoost predictor when the Hailo service, package or prediction is unusable, and to rules-only when the CPU model is also unavailable (`src.inference_backend`) |
 | `HAILO_SERVICE_URL` | `http://127.0.0.1:8001` | Hailo inference endpoint; set the host address when using a separate server |
 | `HAILO_API_TOKEN` | unset | Required bearer token when Hailo is enabled |

@@ -1102,9 +1102,10 @@ single Raspberry Pi and the two-node CM5 cluster are deployed differently:
 
 - `trading-bot-x86_64-<version>.tar.gz` - local x86-64 computer (the README
   "Local computer" row): `src/`, the `docs/` guides, `requirements-x86_64.txt`,
-  the runtime `scripts/` entry points, `model/catboost_trading_model`, `.env.example`
-  and the one-shot `scripts/install_x86_64.sh`. No systemd units, no Hailo units
-  and no LLM/torch dependencies are part of this profile; `version.txt` records
+  the runtime `scripts/` entry points, `.env.example`
+  and the one-shot `scripts/install_x86_64.sh`. No trained model, no systemd
+  units, no Hailo units and no LLM/torch dependencies are part of this profile;
+  `version.txt` records
   the version and commit. The staging list and the required-file check are
   covered by `.github/scripts/tests/test_x86_64_package_manifest.py`, and CI
   resolves `requirements-x86_64.txt` and imports the packaged entry points on
