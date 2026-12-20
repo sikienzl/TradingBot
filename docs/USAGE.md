@@ -54,9 +54,15 @@ GitHub Actions pipeline in `.github/workflows/ci.yml` runs on push and pull requ
 - Lint gate: `ruff check` with annotations in GitHub Checks
 - Test gate: `pytest` with JUnit XML (`pytest-report.xml`) and artifact upload
 - Explicit gate steps fail the job when lint/tests are not green
-- Deployment check: rejects personal service accounts and hard-coded host IPs
+- Deployment check: rejects personal service accounts and hard-coded host IPs,
+  in deployment files and in any tracked Markdown document - refer to nodes by
+  hostname and keep their addresses in the operator's own inventory
+- Commit message and pull request text check: the same rule over the PR body and
+  the commit messages of the change, so a node address cannot enter public text
+  that is not a tracked file
 
-Enable the matching local pre-commit hook once per clone:
+Enable the matching local hooks once per clone (staged files and commit
+messages):
 
 ```sh
 git config core.hooksPath .githooks
