@@ -112,6 +112,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "recent_pnl_guard",
         "recorder_watch",
         "research_signal",
+        "research_watch",
         "risk_guardrails",
         "risk_state",
         "scorecard_gate",

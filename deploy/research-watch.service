@@ -1,0 +1,27 @@
+[Unit]
+Description=Trading Bot - Read-only research signal watch (operator workstation)
+# Runs on the operator workstation. The research signal and the append-only news
+# store have no exporter and no alert of their own anywhere: a stale signal is
+# silently rejected by the bot, and because src.news_veto fails closed an empty
+# news store blocks every BUY the moment the veto is switched on. This unit
+# notices from the outside.
+#
+# By default it probes this checkout, which is where deploy/research-fetch.timer
+# writes. Set TRADING_RESEARCH_SSH_TARGET in research-watch.env to probe a
+# deployment directory on another host over read-only SSH instead. The host is
+# deliberately not hard-coded here - scripts/check_deployment_config.py rejects a
+# hard-coded address. Without a target and without local files the unit reports
+# signal_missing and news_store_missing.
+#
+# The watch never fetches: reading the signal must not depend on the component
+# whose freshness is in question.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Replace this path with the checkout that holds the release Python.
+ExecStart=/bin/bash %h/TradingBot/scripts/run_research_watch.sh
+EnvironmentFile=-%h/trading-research-watch/research-watch.env
+UMask=0077
+NoNewPrivileges=true

@@ -203,6 +203,18 @@ host-local file: it is written only by the node that runs
 directory read-only is enough for another node to replay the same per-item
 history; there is no cross-node write coordination for the store.
 
+Inspection found no `research-signal` unit, timer or cron entry on either node, so
+neither file was being produced there and the only signal on disk was months old -
+which the bot treats as no signal at all, and which an enabled news veto reports as
+`no_fresh_news`. Until a node takes ownership, the fetch runs on the operator
+workstation as the `systemd --user` pair `deploy/research-fetch.service`/`.timer`,
+and `deploy/research-watch.service`/`.timer` (`scripts/check_research_signal_health.py`,
+`src.research_watch`) probe the resulting signal and news store an hour later over
+one read-only SSH connection when `TRADING_RESEARCH_SSH_TARGET` names a host. These
+are workstation units: nothing is installed on the cluster nodes for them, and
+whichever node eventually runs its own fetch must be the single writer for its
+store. See [Research signal watch](MONITORING.md#research-signal-watch).
+
 Retention for that store, for the verdict history
 (`results/scorecards/verdict_history.jsonl`) and for the fill reconciliation pass
 history (`results/fill_reconciliation/pass_history.jsonl`) is repository code

@@ -50,6 +50,98 @@ a version heading is assigned when a release is prepared.
   `docs/MONITORING.md`, `docs/public_market_data_audit.md`, `SERVER_README.md`,
   `docs/CLUSTER_ARCHITECTURE.md` and `docs/ARCHITECTURE_AUDIT.md` document the
   split between this hourly freshness watch and the archival audit.
+- Research signal and news store watch, plus the producer that was missing.
+  Inspection of the deployed nodes found no `research-signal` unit, timer or cron
+  entry anywhere, no `logs/research_signal.log`, an append-only news store that
+  does not exist and a single research signal stamped `2026-05-02T00:00:00Z` - so
+  the external-influence input had been dead for months and nothing reported it.
+  That is not a neutral absence: `src.autoresearch_signal` rejects a signal older
+  than `AUTORESEARCH_MAX_AGE_MINUTES=180` and `src.news_veto` fails closed, so the
+  same state answers `no_fresh_news` and vetoes every BUY once the veto is enabled.
+  `src/research_watch.py` (stdlib-only, layer 1) probes the signal and the news
+  store from an operator workstation, locally or over one SSH connection as the
+  `trading` service user. The remote payload is a fixed `/bin/sh` script built by
+  `build_probe_script()`: it reads at most `head -c 65536` of the signal and
+  `tail -n 1` of the store, extracts the documented top-level keys textually so a
+  nested `news_items` duplicate can never win, never redirects, moves or removes
+  anything and shell-quotes both paths. `evaluate_probe()` turns that into
+  fail-closed findings - `signal_missing`, `signal_timestamp_unparseable`,
+  `signal_timestamp_in_future`, `signal_stale`,
+  `signal_sentiment_score_unusable`, `signal_confidence_unusable`,
+  `signal_risk_score_unusable`, `signal_market_regime_unusable`,
+  `news_store_missing`, `news_store_empty`, `news_store_unreadable`,
+  `news_store_newest_unparseable`, `news_store_stale`, `disk_unknown`,
+  `disk_free_low` - and `watch_research_signal()` publishes a `src.task_status`
+  marker. Exit codes are `0` clean, `1` findings, `2` probe failure; a probe that
+  fails, times out or returns a truncated payload never reads as healthy.
+  `scripts/check_research_signal_health.py` is the CLI (`--ssh-target`,
+  `--signal-path`, `--news-store`, threshold flags, `--notify`, `--report-file`,
+  `--json`) and `scripts/run_research_fetch.sh` / `scripts/run_research_watch.sh`
+  are the wrappers; the fetch wrapper publishes the scheduled-task marker itself
+  and the watch wrappers keep a fallback for an interpreter that dies before its
+  CLI runs.
+  Because no node produced a signal at all, `deploy/research-fetch.service`/`.timer`
+  schedule the fetcher (`--providers fng,news` with the news store enabled, writing
+  only inside the operator checkout under git-ignored paths) hourly at :05 UTC and
+  `deploy/research-watch.service`/`.timer` check that work at :35 UTC. Both are
+  workstation `systemd --user` units with `Persistent=true` and no `User=`/`Group=`,
+  they share `deploy/research-watch.env.example` as their only configuration - the
+  fetch wrapper falls back to `TRADING_RESEARCH_SIGNAL_PATH` /
+  `TRADING_RESEARCH_NEWS_STORE_PATH` when its own `RESEARCH_SIGNAL_FILE` /
+  `RESEARCH_NEWS_STORE_PATH` are unset, so the two units cannot drift to different
+  files - and
+  the watch deliberately never fetches: reading the input must not depend on the
+  component whose freshness is in question. The shipped units assume the checkout is
+  `~/TradingBot`, so a checkout elsewhere needs a `service.d/override.conf` with the
+  absolute wrapper path. No installer enables these units and
+  the CI Pi and x86-64 archives do not carry them, so no release profile's runtime
+  changes; the cluster source archive packages `deploy/` and `scripts/` wholesale
+  and therefore ships the files without any node being configured to run them.
+  `tests/test_research_watch.py`
+  pins the probe payload as read-only and bounded, the top-level-vs-nested key
+  extraction against the documented payload contract, the default store path
+  against `src.news_item_store.DEFAULT_NEWS_ITEM_STORE_PATH`, every finding code,
+  transport failure and truncation, the marker contract against
+  `read_task_status()`, the notification path and the CLI, and
+  `tests/test_run_research_fetch.py` pins both wrappers: the paths handed to the
+  fetcher, the shared-key fallback, the marker for a failed fetch and for a missing
+  interpreter, that a successful fetch replaces a stale marker and records the
+  signal, store and provider list it used, and that the watch wrapper never calls
+  the fetcher.
+
+### Fixed
+
+- A clean watch pass published `reason=probe_failed`. Both
+  `src/recorder_watch.marker_values()` and `src/research_watch.marker_values()`
+  built the reason as `codes or (probe_error or "probe failed")`, so with no
+  findings and no probe error the empty code list fell through to the literal
+  fallback and the first healthy workstation run wrote `status=ok`,
+  `exit_code=0`, `findings=0` next to `reason=probe_failed`. Since that marker is
+  the only record that a watch ran at all, it pointed an operator at a transport
+  failure that never happened. A clean pass now reports `reason=ok`; the finding
+  codes and the label-safe probe error are unchanged, and a test in each watch
+  module pins the three-way split.
+- `data/research_signal_latest.json` is no longer tracked. It is runtime output of
+  `scripts/fetch_research_signal.py`, and the committed copy had been sitting at
+  `2026-05-02T00:00:00Z` for months, so every fresh checkout started with a signal
+  that `src.autoresearch_signal` rejects as older than
+  `AUTORESEARCH_MAX_AGE_MINUTES=180` and that `src/news_veto.py` answers
+  `no_fresh_news` for - a stale input that silently vetoes every BUY, shipped as a
+  default. The release archives already staged an empty `data/` directory, so no
+  packaged profile changes; only a git checkout inherited it. `src/research_signal.py`
+  returns the neutral normalized features when the file is absent, and
+  `scripts/check_autoresearch_setup.sh` creates the output directory, so a missing
+  file is the documented fail-closed path rather than a crash. The file stays in the
+  working tree and is refreshed by the new fetch timer.
+- `scripts/run_research_fetch.sh` never advanced its own status marker. It wrote
+  `results/research_fetch/latest_status.env` only from its `EXIT` trap and only when
+  the file was still absent, so the first run left a marker and every later run -
+  successful or not - left that first timestamp in place forever, which is exactly
+  the stale-marker case `src.task_status` documents as indistinguishable from a
+  healthy run. The fetcher writes no marker of its own, unlike the watch CLIs, so
+  the wrapper now owns it and publishes after every attempt, with `signal_path`,
+  `news_store_path` and `providers` alongside the exit code and timings so a moved
+  `EnvironmentFile` is visible in the marker instead of inferred.
 
 ## v1.0.38 - 2026-12-20
 
