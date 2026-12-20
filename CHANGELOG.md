@@ -109,6 +109,43 @@ a version heading is assigned when a release is prepared.
   signal, store and provider list it used, and that the watch wrapper never calls
   the fetcher.
 
+### Changed
+
+- Documentation and environment templates now match the news decision helper
+  that shipped in v1.0.28. `src/bot_config.py` reads six `NEWS_VETO_*` variables
+  and `scripts/fetch_research_signal.py` reads six `RESEARCH_*` producer
+  variables, but no `.env*.example` assigned a `NEWS_VETO_*` key and
+  `docs/CONFIGURATION.md` never mentioned the veto at all, so the only
+  description of the settings was a paragraph in `docs/USAGE.md`. An operator
+  comparing a running deployment against the reference could not tell that the
+  paid veto existed, what it cost, or why a `news_veto:no_fresh_news` reason
+  appeared in the journal.
+  `.env.example`, `.env.paper_kraken.example`, `.env.simulation.example`,
+  `.env.small_account.example` and `.env.aggressive_ai_autoresearch.example` now
+  carry the full block with the code defaults - `NEWS_VETO_ENABLED=false` and
+  empty URL, key and model - so the block is inert: `src.news_veto.py` returns
+  `disabled` without touching the network, and the packaged Pi and x86-64
+  archives, which copy `.env.example` to `.env`, change behaviour not at all.
+  `.env.live.example` deliberately still ships none of the keys, because enabling
+  a paid provider in the live profile must stay an explicit operator edit rather
+  than a template default; the single-Pi and cluster profiles are otherwise
+  untouched and no credential is added to any tracked file.
+  `docs/CONFIGURATION.md` gains a `NEWS_VETO_*` row in the settings table plus a
+  `Paid structured news veto` section that states the pyramid position, the
+  block-only authority, the fail-closed reason codes and the durable daily
+  budget, and a `Research signal producer settings` table for the producer keys
+  that were previously documented nowhere - the gap that made it non-obvious
+  that a host with no producer fails the veto closed. `docs/USAGE.md` now names
+  the cost/spread gates and the `news_veto:<reason>` journal marker and links the
+  new section.
+- `tests/test_news_veto_config_docs.py` pins that parity, which no test covered
+  before: every veto setting has a table row whose documented default equals the
+  value `BotConfig()` actually produces with no `.env` and no overrides, every
+  opt-in profile assigns all six keys with the inert values, the live profile
+  assigns none of them, and each documented producer default equals the literal
+  `os.getenv` default in `scripts/fetch_research_signal.py`. The state file and
+  the news store are pinned as git-ignored.
+
 ### Fixed
 
 - A clean watch pass published `reason=probe_failed`. Both

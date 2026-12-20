@@ -518,14 +518,19 @@ on Hailo errors or invalid output, and preserves the rules signal if CPU
 inference is unavailable. CPU loading is lazy on the Hailo path; Hailo-only
 packages are not required on a standalone Pi.
 
-The optional paid structured news veto is disabled by default. To enable it,
-configure `NEWS_VETO_ENABLED=true`, `NEWS_VETO_API_URL`, `NEWS_VETO_API_KEY`,
-`NEWS_VETO_MODEL`, and optionally `NEWS_VETO_MAX_CALLS_PER_DAY` (default 10).
+The optional paid structured news veto is disabled by default and is absent from
+the live profile. To enable it, configure `NEWS_VETO_ENABLED=true`,
+`NEWS_VETO_API_URL`, `NEWS_VETO_API_KEY`, `NEWS_VETO_MODEL`, and optionally
+`NEWS_VETO_MAX_CALLS_PER_DAY` (default 10, counted in `NEWS_VETO_STATE_FILE`).
 The API key belongs only in the private environment file. The veto runs after
-momentum and re-entry cooldown checks, requires fresh timestamped RSS items,
-and can only block a candidate. Missing news, provider errors, invalid output,
-or an exhausted budget block the candidate. Confirm that the provider supports
-the requested JSON response mode and review its pricing before enabling it.
+momentum, re-entry cooldown, spread and pre-trade cost checks, requires fresh
+timestamped RSS items from the research signal or its per-item news store, and
+can only block a candidate. Missing news, provider errors, invalid output, or an
+exhausted budget block the candidate, and the blocked reason is recorded as
+`news_veto:<reason>`. Because it fails closed, it needs a producer that is
+actually running on the same host. Confirm that the provider supports the
+requested JSON response mode and review its pricing before enabling it. See
+[paid structured news veto](CONFIGURATION.md#paid-structured-news-veto).
 
 This protocol assumes filesystem support for durable file and directory
 `fsync` and atomic replacement. It cannot repair inconsistencies predating the
