@@ -129,9 +129,17 @@ HA, or a trading-bot deployment. Docker and K3s containerd are separate runtimes
   the old checksums before activation. `validate` re-checks a stored release's
   manifest, contract agreement and artifact checksums and prints both sides'
   validation reports without touching `active`, so each node can confirm what it
-  is about to run. Copy or synchronize the completed
-  immutable release to each node over a trusted channel; the promoter itself
-  does not transfer files across the network.
+  is about to run. The supported transfer is a model bundle: on the x86-64 worker
+  `scripts.pack_model_release` publishes one validated release as a deterministic
+  `trading-model-<release-id>.tar.gz` plus a SHA-256 sidecar (published as extra
+  assets of the normal `v*` bot release), and on each node
+  `scripts.fetch_model_release` verifies the archive against its sidecar, rejects
+  unexpected members, traversal paths, non-regular members and a manifest that is
+  not a paired release before writing anything, then stages the artifacts and
+  moves them into `releases/<release-id>` only after every checksum has been
+  re-checked on disk. Installing never moves the `active` symlink - activation is
+  the separate `rollback` step, or `--activate` on the fetch command. The promoter
+  itself does not transfer files across the network.
 - Which release a node is running is readable per host: set
   `TRADING_MODEL_RELEASE_ROOT` to that node's release root and
   `src.model_release.read_active_release` reports the active release ID, feature

@@ -16,6 +16,26 @@ a version heading is assigned when a release is prepared.
   a Pi, x86-64 or cluster host after install. `tests/test_model_provenance.py`
   pins the contract, the shared constants against `src.model_release` and the
   documented `rules_only` fallback of a release that ships no model.
+- Model distribution channel for the model a release archive deliberately omits.
+  `src/model_release_bundle.py` (standard library only, layer 1) turns one
+  validated release directory into a deterministic
+  `trading-model-<release-id>.tar.gz` plus a `sha256sum` sidecar, and reads such
+  an archive back into memory: it rejects an unexpected member, a path that
+  escapes the release directory or is not normalized, a symlink or other
+  non-regular member, world-writable permissions, a missing artifact, a manifest
+  that is not a paired release and a manifest ID that disagrees with its
+  directory. `install_bundle` stages inside `releases/`, re-checks every artifact
+  checksum on disk and only then moves the directory into place, cleaning the
+  staging tree on any failure, and never touches the `active` symlink.
+  `scripts/pack_model_release.py` is the x86-64 worker publishing side and
+  `scripts/fetch_model_release.py` the Pi/cluster install side (`--file`, `--url`
+  or `--tag` plus `--release-id` through the public GitHub release API, with
+  `TRADING_GITHUB_REPO` and `TRADING_MODEL_BUNDLE_TAG` as defaults); both ship in
+  the Pi, x86-64 and cluster packages. Bundles are extra assets of the normal
+  `v*` bot release, not a separate tag namespace, because the bot version is
+  derived from the `v*` tag and the release workflow only triggers on it.
+  `src.model_release` gains the public `validate_release_id` and
+  `validate_manifest` entry points that the bundle reader reuses.
 
 ### Fixed
 
@@ -44,6 +64,12 @@ a version heading is assigned when a release is prepared.
   defaults. `.github/scripts/tests/test_cluster_release.py` additionally proves
   that every model tracked in the repository satisfies the contract, so the gate
   cannot be bypassed by re-adding a directory.
+- The published release notes no longer claim the cluster package contains a
+  model. `release.yml` said "CatBoost decision model; the LLM adapter and Hailo
+  SDK/HEF artifacts are excluded" while no archive has ever staged
+  `model/`; the bullet now states that no model file ships in any package and
+  points at `scripts/fetch_model_release.py`, and the body documents the optional
+  model bundle assets.
 
 ## v1.0.37 - 2026-12-20
 

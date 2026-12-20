@@ -323,6 +323,74 @@ no usable `active` release and `TradingModelReleaseArtifactMismatch` when a live
 artifact no longer matches its manifest. The exporter only reads the release
 tree, so it keeps its `ProtectSystem=strict`.
 
+#### Publishing and installing a model bundle
+
+No release archive carries a model, so a machine that should run a paired release
+has to receive it separately. `scripts/pack_model_release.py` (x86-64 worker side)
+turns one already-promoted release into a single downloadable bundle plus a
+SHA-256 sidecar:
+
+```sh
+python3 scripts/pack_model_release.py \
+  --release-root /opt/trading-models \
+  --release-id trading-2026-01 \
+  --output-dir dist
+```
+
+That writes `dist/trading-model-trading-2026-01.tar.gz` and
+`dist/trading-model-trading-2026-01.tar.gz.sha256`. The bundle contains exactly
+the release directory - `manifest.json` plus the four paired artifacts - and is
+built deterministically, so rebuilding the same release produces the same
+checksum. Packing re-validates the release first: a directory whose artifacts no
+longer match their manifest is refused and nothing is written.
+
+Upload both files as extra assets of the normal `v*` bot release (the model
+bundle is not a separate tag namespace, because the bot version is derived from
+the `v*` tag):
+
+```sh
+gh release upload v1.0.38 \
+  dist/trading-model-trading-2026-01.tar.gz \
+  dist/trading-model-trading-2026-01.tar.gz.sha256
+```
+
+On the Pi or cluster node, `scripts/fetch_model_release.py` is the other end. It
+ships in the Pi, x86-64 and cluster archives:
+
+```sh
+# Resolve the asset of a published bot release (public API, no token needed).
+export TRADING_GITHUB_REPO=sikienzl/TradingBot
+python3 scripts/fetch_model_release.py \
+  --release-root /opt/trading-models \
+  --tag v1.0.38 --release-id trading-2026-01
+
+# Or install a bundle that was copied to the node by hand.
+python3 scripts/fetch_model_release.py \
+  --release-root /opt/trading-models \
+  --file /tmp/trading-model-trading-2026-01.tar.gz
+```
+
+`--url <https url>` installs from any other HTTPS location, and
+`--expected-sha256 <digest>` replaces the sidecar when only the checksum is
+known. `TRADING_MODEL_BUNDLE_TAG` may hold the tag instead of `--tag`.
+
+The install is deliberately not an activation: the archive is verified against
+its checksum, the member set, paths and permissions are checked, the manifest is
+validated against the paired contract, and the artifacts are written to a staging
+directory that is only moved into `releases/<release-id>` after every checksum
+has been re-checked on disk. A corrupt download, a swapped artifact, an unexpected
+member or a path traversal aborts before the release root changes, and the
+`active` symlink is never touched. Activate explicitly afterwards with
+`--activate`, or with the scorecard-gated CLI:
+
+```sh
+python3 -m scripts.manage_model_release rollback \
+  --release-root /opt/trading-models --release-id trading-2026-01
+```
+
+`src.model_release_bundle` is standard library only, like `src.model_release`, so
+both ends work on a stock Pi without numpy or CatBoost installed.
+
 This verifies the package contract and checksums, not profitability or hardware
 compatibility. Run the selected HEF on the target Hailo device and complete the
 paper/shadow evaluation before operator promotion to any live workload.
