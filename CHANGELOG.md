@@ -5,6 +5,8 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+## v1.0.38 - 2026-12-20
+
 ### Added
 
 - `src/model_provenance.py`, a stdlib-only checker for a packaged CatBoost model
