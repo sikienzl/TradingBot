@@ -13,7 +13,7 @@ stays **[⚠️ Partial]**.
 |---|---|---|---|
 | 1 | Data basis and model lifecycle | **[⚠️ Partial]** Paired contract/checksum manifest, full per-side validation reports and training provenance stored in the manifest, a read-only `validate` inspection command, atomic activation/rollback, a fail-closed read of which release is live and a checksummed bundle channel to install a promoted release on another host are implemented, and the release CLI plus a pack/install round trip are exercised end to end by deployment CI. Candidate training and DFC compilation remain separate operator steps. | **[⚠️ Partial]** Same paired release tooling, manifest reports, validation command, active-release reader and bundle install path; DFC and target-device validation remain external, and no x86 worker is deployed. |
 | 2 | Decision pyramid and hardware fallback | **[✅ Implemented]** Volume, spread, and ATR gates run before any model or paid call, and the paid news veto runs after the pre-trade cost budget; the order is asserted end to end. Backend selection sits behind `src.inference_backend` with injected backends, and a dedicated CI job runs the Hailo→CPU→rules-only matrix with no Hailo package, device or model files installed. The backend that served each decision is counted on disk and exported as Prometheus gauges. | **[⚠️ Partial]** Same cascade, gates and per-decision backend counters; target-cluster service/device availability is not continuously exercised by CI, so a cluster fallback is detected from the exported backend mix rather than a readiness probe. |
-| 3 | News integration | **[✅ Implemented]** RSS items retain `published_at`/`fetched_at`, are deduplicated, and are additionally appended to an immutable per-item JSONL store (`src/news_item_store.py`) with a point-in-time replay helper; the opt-in structured final veto reads that store and fails closed when it has no fresh item. The store is bounded by the shared retention policy (`src/jsonl_retention.py`, `deploy/jsonl-retention.timer`). | **[⚠️ Partial]** Same code is available, but the inspected cluster has no configured paid provider/credentials and no retention unit installed; Hailo features do not consume news. |
+| 3 | News integration | **[✅ Implemented]** RSS items retain `published_at`/`fetched_at`, are deduplicated, and are additionally appended to an immutable per-item JSONL store (`src/news_item_store.py`) with a point-in-time replay helper; the opt-in structured final veto reads that store and fails closed when it has no fresh item. The store is bounded by the shared retention policy (`src/jsonl_retention.py`, `deploy/jsonl-retention.timer`). | **[⚠️ Partial]** Same code is available, but the inspected cluster has no configured paid provider/credentials, no retention unit installed and no `research-signal` unit, timer or cron entry at all, so its signal was months stale and its news store absent; Hailo features do not consume news. |
 | 4 | Hard risk and kill switch | **[✅ Implemented]** The daily anchor, loss-streak pause, hourly BUY budget and re-entry cooldowns are persisted in `TRADING_RISK_STATE_FILE` and restored at startup; unreadable or unwritable risk state blocks new entries and latches the persistent kill switch in live mode. | **[⚠️ Partial]** Same persisted state per node, but the file and the stop marker are host-local; no cluster-wide shared switch or distributed state store is implemented. |
 | 5 | Execution and costs | **[✅ Implemented]** Exchange fill/fee records, a pre-trade taker-fee + spread + slippage cost budget (`MAX_ENTRY_COST_BPS`), and a Kraken `cl_ord_id` per submission are in place; a submission timeout is reconciled instead of resubmitted and an unknown outcome latches the stop marker. Partial fills keep their requested amount in the journal, and `src.fill_reconciliation` now compares every journalled live order against the Kraken order history automatically (bot startup plus an hourly timer) and reports unmatched orders and quantity/fee differences, recording every pass in a bounded retained history so a mismatch can be dated. | **[⚠️ Partial]** Same controls and the same reconciliation code, but live exchange use remains unvalidated on the cluster. |
 | 6 | Single-Pi vs cluster operations | **[⚠️ Partial]** Local process lock, persisted live snapshot, startup balance comparison, open-order refusal, uncertain-order latch, and automatic journal-to-exchange fill reconciliation with alerting exist; deriving a trusted position snapshot from Kraken fills still needs operator review. | **[⚠️ Partial]** Optional account-scoped PostgreSQL advisory lease supplements local locks; shared PostgreSQL config and cluster deployment are operator prerequisites, the reconciliation marker and pass history are host-local, and fill-to-position reconstruction remains manual. |
@@ -250,6 +250,19 @@ intact, keeps a rotating backup, and publishes a `src.task_status` marker; the P
 profile installs it as `jsonl-retention.timer`. The inspected cluster has no such
 unit, and only one writer per store may prune it.
 
+The remaining gap was scheduling, not schema: the inspected nodes have no
+`research-signal` unit, timer or cron entry and no fetch log, so the only signal
+on disk was a Fear & Greed snapshot dated 2026-05-02 and the per-item store did
+not exist. That state is not neutral - the bot rejects a signal older than
+`AUTORESEARCH_MAX_AGE_MINUTES=180` and the veto fails closed, so a stale signal
+is an active veto. `src/research_watch.py` / `scripts/check_research_signal_health.py`
+now watch the signal and the store from an operator workstation over read-only
+SSH (never fetching, never installing anything remotely), and
+`deploy/research-fetch.service`/`.timer` run the same fetcher there with
+`--providers fng,news` and the store enabled, so the immutable news history
+accumulates before the next dated snapshot. See
+[Monitoring](MONITORING.md#research-signal-watch).
+
 ### 4. Hard risk and kill switch
 
 `src.risk_guardrails.can_open_new_positions` enforces the daily-loss budget,
@@ -475,14 +488,45 @@ which is why the host is never hard-coded in the unit files.
 `tests/test_recorder_watch.py` pins the probe payload as read-only, the symbol
 list against `src.public_market_recorder.DEFAULT_SYMBOLS`, malformed-line
 tolerance, every finding code, transport failure, the marker contract and the
-CLI. This is workstation/operator tooling: it is not staged into any release
-archive and changes no release profile's runtime.
+CLI. This is workstation/operator tooling: no installer enables these units and
+the Pi and x86-64 archives do not carry them, so no release profile's runtime
+changes; the cluster source archive packages `deploy/` and `scripts/` wholesale
+and therefore ships the files without any node being configured to run them.
+
+The same gap existed for the external-influence input, and it was silent in a way
+that changes decisions: `deploy/research-signal.service`/`.timer` are in the
+repository but are not installed on the inspected nodes - no unit, no timer, no
+cron entry, no fetch log - so the only research signal on disk was a Fear & Greed
+snapshot dated 2026-05-02 and the append-only news store did not exist. A stale
+signal is not a neutral absence: the bot refuses a signal older than
+`AUTORESEARCH_MAX_AGE_MINUTES=180`, and `src.news_veto` fails closed, so the same
+state answers `no_fresh_news` and vetoes every BUY once the veto is enabled.
+`src.research_watch` plus `scripts/check_research_signal_health.py` now probe the
+signal and the news store from an operator workstation with one bounded read-only
+`/bin/sh` payload over SSH, reporting `signal_missing`,
+`signal_timestamp_unparseable/in_future/stale`, an unusable
+`sentiment_score`/`confidence`/`risk_score`/`market_regime`,
+`news_store_missing/empty/unreadable/stale` and disk headroom, and publishing a
+`src.task_status` marker with the same `0`/`1`/`2` exit contract. Because nothing
+produced a signal anywhere, `deploy/research-fetch.service`/`.timer` schedule the
+fetcher itself on the workstation (`--providers fng,news` with the news store
+enabled, writing only inside the operator checkout under git-ignored paths), and
+`deploy/research-watch.service`/`.timer` check that work half an hour later. The
+watch never fetches: reading the input must not depend on the component whose
+freshness is in question. `tests/test_research_watch.py` pins the probe payload as
+read-only and bounded, the top-level-key extraction against the documented payload
+contract, the store path against `src.news_item_store.DEFAULT_NEWS_ITEM_STORE_PATH`,
+every finding code, transport failure, the marker contract and the CLI.
 
 **Next:** The recorder host still has no monitoring of its own. Either install
 the operational-health exporter and Prometheus on the cluster profile (which the
 inspection shows is not done) or keep the workstation timer as the only alarm;
 either way the hourly watch is a detector, not a replacement for the archival
-audit in `docs/public_market_data_audit.md` before a snapshot is built.
+audit in `docs/public_market_data_audit.md` before a snapshot is built. The
+research fetch stays on the workstation as well: the cluster and Pi profiles
+still ship no `research-signal` unit, so a bot that enables `NEWS_VETO_ENABLED`
+without a local producer keeps failing closed, and the watch reports that as
+`signal_missing` rather than letting it pass as healthy.
 
 The scheduled-task probe covered only the two daily report wrappers, so the
 weekly scorecard and weekly tuning units could fail - or never start - without

@@ -456,6 +456,29 @@ def test_probe_failed_marker_keeps_the_reason_label_safe() -> None:
     assert " " not in reason and ";" not in reason
 
 
+def test_clean_pass_marker_reason_is_not_probe_failed() -> None:
+    """A healthy recorder must not be reported as a transport failure.
+
+    ``reason`` used to fall back to ``probe_failed`` whenever there were no
+    finding codes, so a clean pass published ``status=ok`` next to
+    ``reason=probe_failed``.
+    """
+    result = watch.WatchResult(
+        source="local",
+        data_dir="/data",
+        ssh_target="",
+        values=healthy_payload(),
+        started=NOW,
+        finished=NOW,
+    )
+    values = watch.marker_values(result)
+    assert values["status"] == "ok"
+    assert values["exit_code"] == watch.EXIT_CLEAN
+    assert values["findings"] == 0
+    assert values["codes"] == ""
+    assert values["reason"] == "ok"
+
+
 def test_notification_text_names_the_problem() -> None:
     result = watch.WatchResult(
         source="ssh",

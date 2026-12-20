@@ -443,6 +443,67 @@ never reports it as healthy. See `docs/MONITORING.md` for the check list and
 `docs/public_market_data_audit.md` for how the watch differs from the archival
 audit.
 
+##### Watching the research signal and news store
+
+The research signal is the only external-influence input the bot reads, and a
+stale one is not neutral: `src.autoresearch_signal` rejects a signal older than
+`AUTORESEARCH_MAX_AGE_MINUTES=180` and `src.news_veto` fails closed, so a dead
+producer answers `no_fresh_news` and vetoes every BUY once the veto is enabled.
+Inspection of the deployed nodes found no `research-signal` unit, timer or cron
+entry at all, so the signal on disk was months old and the news store did not
+exist. On the Pi profile `install_pi.sh` enables `research-signal.timer`; where no
+node takes ownership, the fetch and its watch run on the *workstation*. **Nothing
+is installed on the remote host** - the probe is one read-only POSIX shell payload
+over SSH, bounded by `head -c`/`tail -n`, and it never writes or fetches.
+
+```sh
+# one-off check; an empty target probes this very checkout
+TRADING_RESEARCH_SSH_TARGET=<host> \
+  .venv/bin/python -m scripts.check_research_signal_health
+# or against a read-only local copy
+.venv/bin/python -m scripts.check_research_signal_health \
+  --signal-path /path/to/research_signal_latest.json \
+  --news-store /path/to/research_news_items.jsonl
+```
+
+Install the recurring fetch plus check as user timers on the workstation:
+
+```sh
+rtk proxy mkdir -p ~/.config/systemd/user ~/.config/trading-research-watch
+rtk proxy cp deploy/research-fetch.service deploy/research-fetch.timer \
+  deploy/research-watch.service deploy/research-watch.timer \
+  ~/.config/systemd/user/
+rtk proxy cp deploy/research-watch.env.example \
+  ~/.config/trading-research-watch/research-watch.env
+# edit that file: leave TRADING_RESEARCH_SSH_TARGET empty to watch this checkout
+# if the checkout is not ~/TradingBot, point both services at the real path:
+#   mkdir -p ~/.config/systemd/user/research-fetch.service.d
+#   printf '[Service]\nExecStart=\nExecStart=/bin/bash /abs/path/scripts/run_research_fetch.sh\n' \
+#     > ~/.config/systemd/user/research-fetch.service.d/override.conf
+# (same drop-in for research-watch.service.d with run_research_watch.sh)
+rtk proxy systemctl --user daemon-reload
+rtk proxy systemctl --user enable --now research-fetch.timer research-watch.timer
+```
+
+The shipped units assume the checkout is `~/TradingBot`, so a checkout anywhere
+else needs the `service.d/override.conf` above - without it the service fails with
+status `127` before the wrapper runs. `fetch_research_signal.py` needs outbound
+HTTPS to the RSS feeds and to Fear & Greed; enable user lingering if the fetch must
+run while logged out.
+`research-fetch.timer` fires hourly at :05 UTC and runs
+`scripts/fetch_research_signal.py --providers fng,news` with the news store
+enabled, writing only inside the operator checkout; `research-watch.timer` fires
+at :35 UTC and only reads - reading the input must not depend on the component
+whose freshness is in question. Both use `Persistent=true`, so a sleeping laptop
+catches up at the next boot, and `--notify` raises a local desktop notification on
+a finding. Each watch run writes `results/research_watch/latest_status.env` in the
+scheduled-task marker format. Exit codes are stable: `0` fresh and usable, `1` at
+least one finding, `2` the signal could not be inspected at all. A gap in the
+append-only news history cannot be repaired later - RSS serves only its current
+window and Fear & Greed has no backfill - which is why the fetch belongs on the
+workstation now rather than at the next snapshot. See
+`docs/MONITORING.md#research-signal-watch`.
+
 #### Daily paper observation (read-only)
 
 The report uses only the isolated paper journal and bot logs; it does not

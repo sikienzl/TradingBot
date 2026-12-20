@@ -1,0 +1,16 @@
+[Unit]
+Description=Trading Bot - Research signal watch timer (operator workstation)
+
+[Timer]
+# Hourly, half an hour after deploy/research-fetch.timer so the watch always
+# judges a fetch that already ran in this hour. The freshness bound is three
+# hours - the same age at which the bot stops trusting the signal - so one quiet
+# hour is not a finding, and Persistent=true catches up after the workstation was
+# suspended.
+OnCalendar=*-*-* *:35:00
+AccuracySec=120s
+Persistent=true
+Unit=research-watch.service
+
+[Install]
+WantedBy=timers.target

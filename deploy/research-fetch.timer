@@ -1,0 +1,16 @@
+[Unit]
+Description=Trading Bot - Research/news signal fetch timer (operator workstation)
+
+[Timer]
+# Hourly, matching deploy/research-signal.timer on a deployment node. The news
+# feeds publish continuously, so an hour is the granularity the news store and
+# the freshness bound are built around; the watch runs later in the same hour.
+# Persistent=true catches up after the laptop was suspended, which is the normal
+# way a workstation timer goes quiet and the reason a news history develops gaps.
+OnCalendar=*-*-* *:05:00
+AccuracySec=120s
+Persistent=true
+Unit=research-fetch.service
+
+[Install]
+WantedBy=timers.target

@@ -582,6 +582,94 @@ One hour of missed recording costs about 8 640 candle rows, roughly 0.07 % of a
 snapshot time cannot be repaired: the recorder can backfill only inside Kraken's
 available OHLCV history.
 
+## Research signal watch
+
+The external-influence input has the same shape of gap as the recorder, and it was
+worse: `deploy/research-signal.service`/`.timer` exist in the repository, but the
+inspected nodes have no such unit, no timer and no cron entry, and no
+`logs/research_signal.log` at all. The only research signal on disk was
+`data/research_signal_latest.json` stamped `2026-05-02T00:00:00Z`, and the
+append-only news store did not exist. That is not a neutral gap. The bot rejects
+a signal older than `AUTORESEARCH_MAX_AGE_MINUTES=180`, and `src/news_veto.py`
+fails closed, so switching the veto on against that state answers
+`no_fresh_news` and blocks every BUY - a stale input is an active veto, not an
+absent one.
+
+`scripts/check_research_signal_health.py` (implemented in
+`src/research_watch.py`) probes it from the **outside**, mirroring the recorder
+watch: one read-only POSIX shell payload fed to `sh -s`, built only from `date`,
+`stat`, `head`, `tail`, `sed`, `wc`, `tr` and `df`. Nothing is installed on the
+probed host, nothing is written there, and the watch **never fetches** - reading
+the signal must not depend on the component whose freshness is in question.
+
+```sh
+# workstation, one-off - probes this checkout by default
+.venv/bin/python -m scripts.check_research_signal_health --json
+# probe a deployment directory on another host instead
+TRADING_RESEARCH_SSH_TARGET=<host> \
+  .venv/bin/python -m scripts.check_research_signal_health
+systemctl --user status research-fetch.timer research-watch.timer
+cat results/research_watch/latest_status.env
+```
+
+Each pass fails closed on three groups:
+
+- **Is the signal usable?** `data/research_signal_latest.json` must exist, carry
+  a top-level `timestamp_utc` that is neither unparseable, in the future, nor
+  older than 3 h, and its `sentiment_score`, `confidence`, `risk_score` and
+  `market_regime` must be a number, a number, a number and one of
+  `bull`/`bear`/`sideways`. The probe reads those keys textually and takes the
+  first match, so a news item repeating the same key name deeper in the payload
+  can never masquerade as the top-level value.
+- **Is the news history growing?** `data/research_news_items.jsonl` must exist,
+  hold at least one record and its newest `fetched_at` must be no older than 3 h.
+  Without that file there is no headline history to replay, so a backtest cannot
+  see which news existed at a decision time and the veto has nothing to evaluate.
+- **Can the disk hold the next fetch?** Free space in the signal directory must
+  be at least 1 GiB; an unreadable mount is a finding, not a zero.
+
+Exit codes are stable: `0` usable, `1` at least one finding, `2` the probe itself
+failed. Each run writes `results/research_watch/latest_status.env` in the
+scheduled-task marker format, so a host that runs the health exporter can publish
+it through `TRADING_TASK_STATUS_FILES=research_watch=...`.
+
+Because no deployment node runs the fetcher, the fetch itself is scheduled on the
+workstation: `deploy/research-fetch.service`/`.timer` (hourly at :05 UTC,
+`Persistent=true`) run `scripts/run_research_fetch.sh`, which calls
+`scripts/fetch_research_signal.py --providers fng,news` with the news store
+enabled, writing only inside this checkout under git-ignored paths. The fetcher
+writes no status marker of its own, so the wrapper publishes
+`results/research_fetch/latest_status.env` after every attempt, recording
+`exit_code`, the start/finish times and the `signal_path`, `news_store_path` and
+`providers` of that run.
+`deploy/research-watch.service`/`.timer` then check that work half an hour later
+(:35 UTC) so the watch always judges a fetch that already ran in the same hour.
+Both units read one `EnvironmentFile`, so the paths a fetch writes and the paths a
+watch reads cannot drift apart; `deploy/research-watch.env.example` documents it,
+and the fetch wrapper falls back to `TRADING_RESEARCH_SIGNAL_PATH` /
+`TRADING_RESEARCH_NEWS_STORE_PATH` when its own `RESEARCH_SIGNAL_FILE` /
+`RESEARCH_NEWS_STORE_PATH` are unset. The shipped units assume the checkout is
+`~/TradingBot`; a checkout anywhere else needs a `service.d/override.conf` with the
+absolute wrapper path, otherwise the service fails with status `127` before the
+wrapper runs.
+`--notify` raises a local desktop notification through `notify-send` for any
+non-clean result. The SSH host is never hard-coded - it comes from `--ssh-target`
+or `$TRADING_RESEARCH_SSH_TARGET`, and a target with a user other than the
+`trading` service account is refused rather than guessed at.
+
+Starting the store now is the point: the news history is only useful if it exists
+before the next dated snapshot, because a point-in-time join can only replay
+headlines that were fetched at the time. A gap in the store is not repairable -
+the RSS feeds serve only their current window, and the FNG endpoint returns one
+row with no backfill.
+
+`data/research_signal_latest.json` is git-ignored, like the store. It was tracked
+before and the committed copy had been frozen at `2026-05-02T00:00:00Z`, so a fresh
+checkout started from a signal the age gate rejects; a runtime output must not be a
+tracked default. A missing file is the documented fail-closed path -
+`src/research_signal.py` normalizes it to neutral features and the watch reports
+`signal_missing` - not an error, and the fetch timer recreates it on the next pass.
+
 ## JSONL store retention
 
 All three append-only JSONL stores - the news store, the verdict history and the

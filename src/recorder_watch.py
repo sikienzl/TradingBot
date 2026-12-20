@@ -637,9 +637,17 @@ def marker_values(result: WatchResult) -> dict[str, object]:
     """Marker payload for one watch pass, shell-readable and label-safe."""
     values = result.values
     codes = ",".join(finding.code for finding in result.findings)
-    reason = codes or (result.probe_error or "probe failed").replace(";", ",").replace(
-        " ", "_"
-    )
+    if codes:
+        reason = codes
+    elif result.probe_failed:
+        reason = (result.probe_error or "probe failed").replace(";", ",").replace(
+            " ", "_"
+        )
+    else:
+        # A clean pass must not read as a probe failure: this marker is the only
+        # record that the watch ran, and 'probe_failed' next to status=ok sends
+        # an operator chasing a healthy feed down the wrong path.
+        reason = "ok"
     return {
         "schema_version": WATCH_SCHEMA_VERSION,
         "status": result.status,

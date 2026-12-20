@@ -1,0 +1,26 @@
+[Unit]
+Description=Trading Bot - Research/news signal fetch (operator workstation)
+# Runs on the operator workstation, not on a deployment node. The cluster and Pi
+# unit for this fetcher is deploy/research-signal.service, but that unit is not
+# installed on the inspected nodes: there is no research-signal unit, timer or
+# cron entry on the recorder node and no fetch log at all. The only research
+# signal on disk was a Fear & Greed snapshot dated 2026-05-02, and the
+# append-only news store did not exist - so the external-influence input the bot
+# and the news veto read was months stale.
+#
+# Fetching here starts the immutable news history now, so the next dated
+# training snapshot can join headlines point-in-time instead of guessing. The
+# fetcher writes only inside this checkout, under git-ignored paths.
+#
+# Prerequisite: outbound HTTPS to the provider feeds. No credential belongs in
+# this unit - the providers are public endpoints.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Replace this path with the checkout that holds the release Python.
+ExecStart=/bin/bash %h/TradingBot/scripts/run_research_fetch.sh
+EnvironmentFile=-%h/trading-research-watch/research-watch.env
+UMask=0077
+NoNewPrivileges=true
