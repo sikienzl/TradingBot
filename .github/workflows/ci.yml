@@ -60,6 +60,8 @@ jobs:
       - name: Check commit message and pull request text
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
         shell: bash
@@ -70,6 +72,12 @@ jobs:
             printf '%s\n' "$PR_BODY" > pull_request_body.md
             args+=(--message-file pull_request_body.md)
           fi
+          if [[ -n "${PR_TITLE:-}" ]]; then
+            args+=(--pr-title "$PR_TITLE")
+          fi
+          if [[ -n "${HEAD_BRANCH:-}" ]]; then
+            args+=(--branch-name "$HEAD_BRANCH")
+          fi
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             git fetch --no-tags --quiet origin main
             args+=(--commit-range FETCH_HEAD..HEAD)
@@ -78,7 +86,7 @@ jobs:
             args+=(--commit-range "${PUSH_BEFORE}..${PUSH_AFTER}")
           fi
           if [[ ${#args[@]} -eq 0 ]]; then
-            echo "No commit range and no pull request body to check."
+            echo "No commit range, pull request text, title or branch name to check."
             exit 0
           fi
           uv run --locked python scripts/check_deployment_config.py "${args[@]}"

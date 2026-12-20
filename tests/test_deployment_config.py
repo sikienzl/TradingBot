@@ -2,7 +2,12 @@ import stat
 import unittest
 from pathlib import Path
 
-from scripts.check_deployment_config import find_violations, message_violations
+from scripts.check_deployment_config import (
+    find_violations,
+    is_address_checked_file,
+    main,
+    message_violations,
+)
 
 
 class DeploymentConfigCheckTests(unittest.TestCase):
@@ -84,6 +89,20 @@ class DeploymentConfigCheckTests(unittest.TestCase):
             [],
         )
 
+    def test_rejects_private_address_in_release_notes(self):
+        """release_notes/vX.txt is published verbatim as a Release notes asset."""
+        violations = find_violations(
+            Path("release_notes/v1.0.99.txt"),
+            "Install the package on rasp-clu-01 (192.168.62.74) first.\n",
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("hard-coded non-loopback IPv4 address", violations[0])
+
+    def test_release_notes_are_address_checked_but_requirement_lists_are_not(self):
+        self.assertTrue(is_address_checked_file(Path("release_notes/v1.0.38.txt")))
+        self.assertFalse(is_address_checked_file(Path("requirements-pi.txt")))
+        self.assertFalse(is_address_checked_file(Path("catboost_info/tmp/x.txt")))
+
 
 class CommitMessageCheckTests(unittest.TestCase):
     """Commit messages and pull request text are published like the code is."""
@@ -118,6 +137,32 @@ class CommitMessageCheckTests(unittest.TestCase):
         )
 
 
+class PublishedStringCheckTests(unittest.TestCase):
+    """A pull request title becomes a merge commit subject; a branch name is public."""
+
+    def test_pr_title_with_site_local_address_fails_the_check(self):
+        self.assertEqual(
+            main(["--pr-title", "Point the tunnel at 192.168.62.74"]),
+            1,
+        )
+
+    def test_branch_name_with_site_local_address_fails_the_check(self):
+        self.assertEqual(main(["--branch-name", "fix/tunnel-192.168.62.74"]), 1)
+
+    def test_clean_title_and_branch_name_pass(self):
+        self.assertEqual(
+            main(
+                [
+                    "--pr-title",
+                    "Refer to rasp-clu-01 by hostname, not 203.0.113.7",
+                    "--branch-name",
+                    "chore/scrub-node-addresses",
+                ]
+            ),
+            0,
+        )
+
+
 class LocalHookTests(unittest.TestCase):
     """The commit-msg hook is the local half of the same rule."""
 
@@ -131,6 +176,18 @@ class LocalHookTests(unittest.TestCase):
         text = hook.read_text(encoding="utf-8")
         self.assertIn("scripts/check_deployment_config.py", text)
         self.assertIn("--message-file", text)
+
+    def test_pre_commit_hook_checks_the_branch_name(self):
+        hook = Path(".githooks/pre-commit")
+        self.assertTrue(hook.is_file(), "the pre-commit hook is missing")
+        self.assertTrue(
+            hook.stat().st_mode & stat.S_IXUSR,
+            "the pre-commit hook is not executable",
+        )
+        text = hook.read_text(encoding="utf-8")
+        self.assertIn("--staged", text)
+        self.assertIn("--branch-name", text)
+        self.assertIn("git symbolic-ref", text)
 
 
 if __name__ == "__main__":

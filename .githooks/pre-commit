@@ -3,4 +3,12 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+
+# A branch name is public on GitHub, so it is checked like the staged files are.
+# Detached HEAD has no branch name, then the argument is simply omitted.
+branch_name="$(git symbolic-ref --quiet --short HEAD || true)"
+if [[ -n "$branch_name" ]]; then
+  exec python3 scripts/check_deployment_config.py --staged \
+    --branch-name "$branch_name"
+fi
 exec python3 scripts/check_deployment_config.py --staged

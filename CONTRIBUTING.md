@@ -58,9 +58,9 @@ python3 scripts/check_deployment_config.py
 ```
 
 It rejects personal service accounts and hard-coded host addresses in
-deployment files and in every tracked Markdown document. Enable the local
-hooks once per clone so the same rule applies to staged files and commit
-messages:
+deployment files, in every tracked Markdown document and in the release notes
+under `release_notes/`. Enable the local hooks once per clone so the same rule
+applies to staged files, the current branch name and commit messages:
 
 ```sh
 git config core.hooksPath .githooks
@@ -90,9 +90,10 @@ lower it to absorb a regression. `tests/test_complexity.py` and
 - Use clear commit messages describing intent and scope.
 - One logical change per pull request when possible.
 - This repository is public. Never name a machine address in a commit message,
-  pull request body, changelog or document - use the hostname or the role
-  (`rasp-clu-01`, `rasp-clu-02`, "the bot node"). Keep addresses in your own
-  hosts file, SSH config, or private inventory.
+  branch name, pull request title or body, changelog or document - use the
+  hostname or the role (`rasp-clu-01`, `rasp-clu-02`, "the bot node"). Keep
+  addresses in your own hosts file, SSH config, or private inventory. A pull
+  request title becomes the subject of its merge commit, so it is checked too.
 - In the PR description include:
   - What changed
   - Why it changed

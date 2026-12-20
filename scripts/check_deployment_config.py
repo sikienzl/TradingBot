@@ -8,7 +8,9 @@ written in a unit file, and it goes stale the moment DHCP moves the node.
 ``--message-file`` and ``--commit-range`` apply the same idea to prose that is
 not a tracked file: a commit message or a pull request description. Those are
 checked for site-local addresses only, because a four-part dependency version
-must not fail a build.
+must not fail a build. ``--pr-title`` and ``--branch-name`` cover the two
+shorter published strings that carry the same risk: a pull request title becomes
+the subject of its merge commit, and a branch name is public on its own.
 """
 
 from __future__ import annotations
@@ -39,9 +41,11 @@ PRIVATE_RANGES = (
 )
 
 # Documentation ships with the repository, so it is address-checked too.
-# Markdown only: lockfiles and test fixtures legitimately contain dotted
-# numbers that are not addresses, and only ``.md`` is prose.
+# Markdown is prose, and so are the release notes: ``release_notes/vX.txt`` is
+# published verbatim as the notes asset of the GitHub Release. Other ``.txt``
+# files are requirement lists, which legitimately carry dotted versions.
 DOCUMENTATION_SUFFIXES = {".md"}
+RELEASE_NOTES_DIRECTORY = "release_notes"
 
 
 def is_deployment_file(path: Path) -> bool:
@@ -53,9 +57,18 @@ def is_deployment_file(path: Path) -> bool:
     )
 
 
+def is_release_notes_file(path: Path) -> bool:
+    """Return whether ``path`` is published as a GitHub Release notes asset."""
+    return len(path.parts) > 1 and path.parts[0] == RELEASE_NOTES_DIRECTORY
+
+
 def is_address_checked_file(path: Path) -> bool:
     """Return whether ``path`` may not name a non-loopback host address."""
-    return is_deployment_file(path) or path.suffix in DOCUMENTATION_SUFFIXES
+    return (
+        is_deployment_file(path)
+        or path.suffix in DOCUMENTATION_SUFFIXES
+        or is_release_notes_file(path)
+    )
 
 
 def _service_account_violations(path: Path, line_number: int, line: str) -> list[str]:
@@ -211,12 +224,20 @@ def _check_files(files: list[tuple[Path, str]]) -> int:
     return failures
 
 
-def _check_messages(message_files: list[str], commit_range: str | None) -> int:
+def _check_messages(
+    message_files: list[str],
+    commit_range: str | None,
+    short_texts: list[tuple[str, str]],
+) -> int:
     failures = 0
     for name in message_files:
         text = Path(name).read_text(encoding="utf-8")
         for violation in message_violations(text):
             print(f"{name}:{violation}", file=sys.stderr)
+            failures += 1
+    for label, text in short_texts:
+        for violation in message_violations(text):
+            print(f"{label}:{violation}", file=sys.stderr)
             failures += 1
     if commit_range is None:
         return failures
@@ -246,13 +267,33 @@ def main(argv: list[str] | None = None) -> int:
         metavar="RANGE",
         help="check the commit messages of a git revision range",
     )
+    parser.add_argument(
+        "--pr-title",
+        metavar="TITLE",
+        help="check a pull request title, which becomes a merge commit subject",
+    )
+    parser.add_argument(
+        "--branch-name",
+        metavar="NAME",
+        help="check a branch name, which is public on its own",
+    )
     args = parser.parse_args(argv)
 
-    text_only = bool(args.message_file) or args.commit_range is not None
+    short_texts = []
+    if args.pr_title is not None:
+        short_texts.append(("pull request title", args.pr_title))
+    if args.branch_name is not None:
+        short_texts.append(("branch name", args.branch_name))
+
+    text_only = bool(args.message_file) or args.commit_range is not None or bool(
+        short_texts
+    )
     try:
         failures = 0
         if text_only:
-            failures += _check_messages(args.message_file, args.commit_range)
+            failures += _check_messages(
+                args.message_file, args.commit_range, short_texts
+            )
         if not text_only or args.staged:
             files = staged_files() if args.staged else tracked_files()
             failures += _check_files(files)
