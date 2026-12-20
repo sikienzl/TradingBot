@@ -20,6 +20,35 @@ stays **[⚠️ Partial]**.
 | 7 | Evaluation and scorecard | **[✅ Implemented]** GO/HOLD/NO-GO and HOLD for insufficient data are implemented, with Pi systemd automation. A fresh `GO` verdict is a prerequisite for `DRY_RUN=false` and for `scripts/manage_model_release.py promote`, and every run is additionally appended to an immutable per-run verdict history (`src.scorecard_verdict_history.py`) that the weekly tuning cycle reads as its evidence chain. | **[⚠️ Partial]** Same gate code and monitoring rules; the inspected cluster deployment still does not show scorecard automation as part of its active bot topology, so the gate reads the marker produced by the Pi/cluster `scorecard-status` timer. |
 | 8 | Monitoring and alerting | **[⚠️ Partial]** Pi installer configures Alertmanager, a private HTTPS webhook relay, and kill-switch/Hailo/research health alerts plus bounded journal/bot-log/market-data staleness probes, scheduled-task exit-status markers for the daily review, weekly scorecard and weekly tuning units, disk-capacity gauges, fill-reconciliation presence/completeness/mismatch/staleness gauges plus pass-history streak, first-mismatch-age and history-freshness gauges, per-decision tabular inference backend mix gauges with fallback and rules-only alerts, opt-in active-model-release presence/verification gauges with missing-release and artifact-mismatch alerts, and an optional analytics-database probe; operator webhook configuration and staging delivery validation remain required. | **[⚠️ Partial]** Alert rules and relay are available in the repository, but cluster-specific installation/configuration and live receiver validation remain outstanding. |
 
+### Third release profile: local x86-64 computer
+
+As of 2026-12-17 the release workflow publishes a third package per `v*` tag,
+`trading-bot-x86_64-<version>.tar.gz`, which corresponds to the README
+"Local computer" row. It is a workstation/server runtime and research profile:
+`src/`, the `docs/` guides, `requirements-x86_64.txt` (rules, optional CatBoost
+and the analytics PostgreSQL writer; no torch/LLM and no Hailo packages), the
+runtime and research `scripts/` entry points, `model/catboost_trading_model` and
+the one-shot `scripts/install_x86_64.sh`. It installs no systemd units, so the
+monitoring, alerting and scorecard-automation rows above do not apply to it, and
+it is not the "future x86 worker" of the cluster topology: no such worker is
+deployed, and the package must not become a runtime dependency for the Pi or the
+cluster. Observed state: the profile has no host running it; the evidence is the
+artifact, the staging/required-file guard
+(`.github/scripts/tests/test_x86_64_package_manifest.py`) and the CI
+`x86-profile-install` job, which resolves `requirements-x86_64.txt` and imports
+the packaged entry points on Python 3.12 and 3.13. The two audit columns above
+describe the code paths each area implements for the Pi and the cluster; the
+x86-64 profile runs the same `src/` tree as the Pi plus the research scripts, so
+its status equals the Pi column for areas 1-5 and 7, and it has no monitoring
+installation (area 8) or systemd automation (area 6).
+
+The Pi installer now also states its host requirement explicitly: it stops on a
+non-`aarch64` host because no pinned dependency in `requirements-pi.txt`
+publishes a 32-bit ARM wheel, and it provisions CPython 3.12 with `uv` when the
+distribution Python is older (Debian Bookworm ships 3.11). The release floor is
+`requires-python >=3.12`; `tests/test_x86_64_package_manifest.py` fails if either
+installer's `PYTHON_FLOOR_MINOR` drifts away from it.
+
 ## Findings and evidence
 
 ### 1. Data basis and model lifecycle
@@ -509,8 +538,10 @@ the released module layout is the flat `src/` tree guarded by
 `tests/test_architecture.py`. On 2026-11-29 the branch ref was deleted and
 replaced by the annotated tag `archive/hailo8-k3s-hybrid-2026-11-08` so the
 work stays retrievable without presenting it as a live branch. No file from that
-snapshot is packaged by either profile, and the tag does not match the `v*`
-release trigger. The tag push did execute the archived commit's own `ci.yml`
+snapshot is packaged by the Pi or cluster profile, and the tag does not match the
+`v*` release trigger. (`scripts/rules_comparison.py` is staged by the x86-64
+profile added on 2026-12-17; it is a research script there, not a deployed
+service.) The tag push did execute the archived commit's own `ci.yml`
 (which then ran on every push) and its wheel-build step failed to parse the
 non-version tag name; that run produced no release and no artifact, and because
 the tag is not reachable from `main` it cannot affect version resolution for
@@ -570,11 +601,14 @@ because `scripts/rollout_hybrid_cluster.sh`,
 exist on `main`. The guide is `docs/hybrid_cluster.md`, and the decision gate is
 not wired into the decision pyramid: it cannot approve or veto a trade, and the
 risk guardrails and kill switch stay independent of it. None of the six is
-reachable from either profile's runtime: the Pi archive and the cluster image each
+reachable from any profile's runtime: the Pi archive and the cluster image each
 copy an explicit `scripts/` list that does not include the comparison script, and
 nothing calls the bloom filter, the tax calculator, either store, the tick
-recorder or any hybrid module. The stores, the tick recorder and the hybrid modules
-do sit in the `src/` tree both profiles
+recorder or any hybrid module. The x86-64 archive does stage the comparison script
+and its three sibling report scripts, which is a manual research path on a
+workstation and not a deployed service. The stores, the tick recorder and the
+hybrid modules
+do sit in the `src/` tree every profile
 stage, but psycopg and websockets are absent from `requirements-pi.txt`, so on a Pi
 they are unreachable imports rather than running services; the CI test job installs
 `psycopg[binary]` and `websockets` solely so their tests execute and their coverage
@@ -635,3 +669,11 @@ deliberate change to the guard, the layer table and both architecture documents
 at once. Intended, still open: none of these modules is scheduled for wiring;
 automating candidate training, DFC compilation and promotion (section 1) stays
 the only model-lifecycle work in the queue.
+
+Note on the 2026-12-17 x86-64 profile: it stages `scripts/rules_comparison.py`
+and the three sibling report scripts, so the comparison script is now shipped in
+a release package. That does not weaken this section. The inertness guard scans
+`src/`, `deploy/`, `ansible/` and `cluster-starter/`, none of which reference the
+comparison script, and the x86-64 package installs no service or timer that could
+start it; the script still only runs when an operator invokes it manually. The
+ten capability modules remain unreachable from every profile's runtime.

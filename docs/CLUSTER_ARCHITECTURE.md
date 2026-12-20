@@ -5,6 +5,14 @@ The bot remains usable on a single Raspberry Pi without Hailo hardware or any
 cluster services. The currently documented cluster trading workload is a
 simulation/shadow deployment; it is not approved or validated for live trading.
 
+Each `v*` tag publishes three release packages, one per deployment profile: the
+CM5 cluster archive (`trading-cluster-<version>.tar.gz`), the single-Pi archive
+(`trading-bot-pi-<version>.tar.gz`) and the local x86-64 archive
+(`trading-bot-x86_64-<version>.tar.gz`). The last one is a workstation/server
+runtime and research profile; it is not the "future x86 worker" in the topology
+below, is not part of the deployed cluster, and must not become a runtime
+dependency for the Pi or the cluster.
+
 ## Hardware and observed topology
 
 The Sipeed NanoCluster carrier hosts two Raspberry Pi Compute Module 5 (CM5)
@@ -310,11 +318,12 @@ infrastructure test modules are dropped because
 `k8s/overlays/market-data-relay/` do not exist on `main`.
 All six ports are capability only: nothing calls `src/bloom_filter.py`,
 `src/german_tax_calculator.py`, either store, `src/kraken_websocket_v2.py` or any
-hybrid module, and
-neither release profile stages `scripts/rules_comparison.py` (the Pi archive and
-the cluster image each copy an explicit `scripts/` list), so no released runtime
-behaviour changes. The stores, the tick recorder and the five hybrid modules do
-travel with both profiles
+hybrid module, and the Pi archive and the cluster image do not stage
+`scripts/rules_comparison.py` (each copies an explicit `scripts/` list), so no
+released runtime behaviour changes. The x86-64 archive does stage that script and
+its sibling report scripts, which is a research-only workstation path and still
+not a deployed service. The stores, the tick recorder and the five hybrid modules
+do travel with all three profiles
 because each stages every `src/*.py`, but psycopg and websockets are not
 Raspberry Pi dependencies (`requirements-pi.txt` omits both), so importing them on
 a Pi is a `ModuleNotFoundError` and they stay unused there; the relay is one more

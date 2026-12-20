@@ -91,6 +91,16 @@ trading. See [deployment options and prerequisites](docs/DEPLOYMENT.md) and the
 [CM5 cluster architecture](docs/CLUSTER_ARCHITECTURE.md) for the observed
 hardware roles, services, and boundaries.
 
+Each `v*` tag publishes one GitHub Release with three packages, one per setup
+above: `trading-bot-x86_64-<version>.tar.gz` (x86-64 workstation,
+`requirements-x86_64.txt`, `scripts/install_x86_64.sh`),
+`trading-bot-pi-<version>.tar.gz` (64-bit Raspberry Pi OS,
+`requirements-pi.txt`, `scripts/install_pi.sh`) and
+`trading-cluster-<version>.tar.gz` (two CM5 modules). The Pi package needs a
+64-bit (`aarch64`) operating system: none of the pinned dependencies publishes
+a 32-bit ARM wheel, so a 32-bit Raspberry Pi OS install is not supported. The
+installer provisions CPython 3.12 with `uv` when the system Python is older.
+
 ## Quickstart
 
 Requires Python 3.12+ and Git. Set up the environment once (installation time
@@ -115,6 +125,19 @@ The example output above assumes `trade_journal.csv` does not yet exist.
 To collect data, run a backtest, or start a simulated bot, see the
 [setup and usage guide](docs/USAGE.md). The `--backtest` command currently
 continues into the bot afterward; read the guide before running it.
+
+For a runtime-only install on an x86-64 machine without a Git checkout, download
+the release package and run its installer instead; it provisions Python 3.12
+with `uv` and installs only `requirements-x86_64.txt`:
+
+```sh
+VERSION=v1.0.35
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz"
+curl -LO "https://github.com/sikienzl/TradingBot/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+sha256sum -c "trading-bot-x86_64-${VERSION}.tar.gz.sha256"
+tar -xzf "trading-bot-x86_64-${VERSION}.tar.gz"
+bash "trading-bot-x86_64-${VERSION}/scripts/install_x86_64.sh" "${VERSION}" ./trading-bot
+```
 
 ## Documentation
 

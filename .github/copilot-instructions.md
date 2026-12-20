@@ -1,22 +1,31 @@
 # Repository Architecture Rules
 
 These rules apply to all code, tests, deployment files, documentation, and pull
-requests in this repository. Preserve both release profiles as independent,
+requests in this repository. Preserve all three release profiles as independent,
 first-class deployments.
 
 ## Release profiles
 
+- **Local computer (x86-64):** `trading-bot-x86_64-<version>.tar.gz` plus
+  `requirements-x86_64.txt` and `scripts/install_x86_64.sh`. A workstation or
+  server runtime and research profile: rules, optional local CatBoost and the
+  analytics PostgreSQL writer, no systemd units, no Hailo packages and no
+  torch/LLM stack. It is not the separate x86 training worker described below and
+  must not become a runtime dependency for the Pi or the cluster.
 - **Single-node Raspberry Pi:** The bot must run autonomously on one Pi with
   local state and file locking. It must not require a Hailo-8 device, a second
   node, K3s, PostgreSQL, a tunnel, or any cluster service. Rules-only operation
   must remain available when optional models or external APIs are unavailable.
+  The Pi release requires a 64-bit (`aarch64`) operating system; the installer
+  provisions the release Python floor with `uv` when the distribution Python is
+  older.
 - **CM5 cluster:** The Sipeed NanoCluster profile may distribute the bot,
   inference, monitoring, and data services across two CM5 modules. Hailo-8
   inference uses a compatible compiled `.hef`; a separate x86 worker is the
   intended place for model training, AutoResearch, and Hailo compilation.
   Cluster mode is optional and must never become a prerequisite for the Pi
   release.
-- Do not silently make one profile the fallback deployment for the other.
+- Do not silently make one profile the fallback deployment for another.
   Document profile-specific prerequisites, service ownership, state paths, and
   failure behavior.
 
@@ -76,7 +85,9 @@ first-class deployments.
 
 ## Validation and pull requests
 
-- Keep both profiles covered by tests: Pi with no Hailo packages/device, CPU
+- Keep all three profiles covered by tests: the x86-64 requirement profile must
+  resolve and its packaged entry points must import on every supported Python
+  version; Pi with no Hailo packages/device, CPU
   model unavailable, rules-only operation, and cluster Hailo available/unavailable
   paths. Tests must prove paid checks are skipped when earlier gates reject a
   candidate and prove risk guardrails override every signal source.

@@ -14,7 +14,12 @@ pip install -r requirements.txt
 > Install dependencies with `pip install -r requirements-pi.txt` first; if TA-Lib fails to build,
 > compile the TA-Lib C library from source and retry.
 
-The current low-RAM Raspberry Pi runtime profile in this repository has been tested on a Raspberry Pi 3B+ with 1 GB RAM.
+The current low-RAM Raspberry Pi runtime profile in this repository has been tested on a Raspberry Pi 3B+ with 1 GB RAM running a 64-bit (aarch64) image. The released Pi package requires a 64-bit operating system because none of its pinned dependencies publishes a 32-bit ARM wheel.
+
+On an x86-64 workstation or server, `requirements.txt` above is the development
+set (it also installs the LLM/torch and training extras). For the runtime-only
+release profile, install `requirements-x86_64.txt` or use the packaged installer
+described in [deployment](DEPLOYMENT.md#local-computer).
 
 Copy and edit the example config:
 ```sh

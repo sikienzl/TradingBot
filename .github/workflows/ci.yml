@@ -377,3 +377,59 @@ jobs:
           name: python-wheel-${{ github.run_number }}
           path: dist/
           if-no-files-found: error
+
+  # The x86-64 release profile ("Local computer" in the README deployment
+  # table) ships requirements-x86_64.txt and scripts/install_x86_64.sh, neither
+  # of which the locked dev environment exercises. This job resolves that exact
+  # pin set into a clean interpreter on a stock x86-64 runner and imports the bot
+  # entry point, so a pin that has no manylinux x86_64 wheel for a supported
+  # CPython fails here instead of on a user's desktop.
+  x86-profile-install:
+    name: x86-64 profile install (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+
+      - name: Install the packaged x86-64 requirement profile
+        run: |
+          uv venv --python "${{ matrix.python-version }}" /tmp/x86-profile-venv
+          uv pip install --python /tmp/x86-profile-venv/bin/python \
+            -r requirements-x86_64.txt
+
+      - name: Smoke test the profile against the repository tree
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          /tmp/x86-profile-venv/bin/python - <<'PY'
+          import importlib
+
+          for module in ("ccxt", "pandas", "numpy", "talib", "dotenv", "catboost",
+                         "sklearn", "pydantic", "psycopg"):
+              importlib.import_module(module)
+          import src.trading_bot  # noqa: F401
+          import src.predict_catboost  # noqa: F401
+
+          print("x86_profile_imports_ok")
+          PY
+
+      - name: Reject a stale Python floor in the installer
+        run: |
+          floor="$(sed -n 's/^PYTHON_FLOOR_MINOR=//p' scripts/install_x86_64.sh)"
+          [[ "$floor" == "12" ]] || {
+            echo "scripts/install_x86_64.sh floor is ${floor}, expected 12" >&2
+            exit 1
+          }

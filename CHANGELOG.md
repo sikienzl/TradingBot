@@ -7,6 +7,25 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Third release profile: a local x86-64 computer package, so the README
+  deployment table's "Local computer" row is now a first-class artifact instead
+  of documentation only. Each `v*` tag publishes three packages:
+  `trading-bot-x86_64-<version>.tar.gz`, `trading-bot-pi-<version>.tar.gz` and
+  `trading-cluster-<version>.tar.gz`. The new profile ships `src/`, the `docs/`
+  guides, `requirements-x86_64.txt` (rules, optional CatBoost and the analytics
+  PostgreSQL writer; no torch/LLM stack and no Hailo packages), 36 runtime and
+  research `scripts/` entry points, `model/catboost_trading_model`,
+  `.env.example`, a generated `version.txt` and the one-shot
+  `scripts/install_x86_64.sh`. It installs no systemd units and no service, so
+  it neither replaces the Pi deployment nor becomes a runtime dependency for the
+  Pi or the cluster, and it is not the "future x86 worker" of the cluster
+  topology. `.github/scripts/tests/test_x86_64_package_manifest.py` guards the
+  staging list against what the installer actually reads, the required files, the
+  exact pins, the staged wrapper/script closure and sibling imports, and it fails
+  if either installer's `PYTHON_FLOOR_MINOR` drifts from `requires-python`.
+  `.github/workflows/ci.yml` gained an `x86-profile-install` job that resolves
+  `requirements-x86_64.txt` and imports `src.trading_bot` and
+  `src.predict_catboost` on Python 3.12 and 3.13.
 - Research tooling comparing this repo against the reference implementation in
   *High Performance Algorithmic Trading using Machine Learning* (BPB Online,
   `bpbpublications/High-performance-Algorithmic-Trading-using-Machine-Learning`,
@@ -99,6 +118,26 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- `scripts/install_pi.sh` now states and enforces the Pi profile's host
+  requirement and provisions the release Python itself. It stops on a non-
+  `aarch64` host, because no pinned dependency in `requirements-pi.txt` publishes
+  a 32-bit ARM wheel (verified on PyPI for `numpy`, `pandas`, `catboost`,
+  `scikit-learn` and `TA-Lib`), so a 32-bit Raspberry Pi OS install could only
+  ever build from source and fail. It also bootstraps the pinned `uv` 0.13.15
+  release (downloaded for the host architecture and verified against the upstream
+  `.sha256` sidecar) and creates the virtual environment with
+  `uv venv --python 3.12`, because `requires-python` is `>=3.12` while Debian
+  Bookworm ships Python 3.11; the interpreter lands in `/opt/uv-python` and the
+  cache in `/opt/uv-cache`, and the installer aborts unless the resulting venv
+  reports 3.12 or 3.13. Dependency installs go through `uv pip install` with
+  `UV_HTTP_TIMEOUT`/`UV_HTTP_CONNECT_TIMEOUT` and the existing three-attempt
+  retry loop (`uv` has no `--retries`/`--timeout` flag). `xz-utils` is added to
+  the apt list for the uv tarball; apt `python3` stays only for system tooling.
+  The release tag is resolved with `sed` instead of `python3`, so the installer no
+  longer needs a working interpreter before the venv exists. Operational effect:
+  existing Pi hosts keep working, but a re-run of the installer on a 32-bit host
+  or with an old distribution Python now succeeds/fails explicitly instead of
+  installing an unsupported interpreter.
 - A dry-run bot that runs without `DRY_RUN_COSTS_ENABLED=true` now logs a
   startup warning that its results are gross of fees and slippage. The default
   stays opt-in so running journals remain comparable; the warning and a note in

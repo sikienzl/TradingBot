@@ -1,4 +1,4 @@
-name: Release – Pi and Cluster Packages
+name: Release – x86-64, Pi and Cluster Packages
 
 on:
   push:
@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Pi and cluster packages & publish release
+    name: Build x86-64, Pi and cluster packages & publish release
     runs-on: ubuntu-latest
 
     steps:
@@ -217,6 +217,110 @@ jobs:
 
           echo "PKG=${PKG}" >> "$GITHUB_ENV"
 
+      - name: Stage x86-64 runtime files
+        run: |
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          X86_PKG="trading-bot-x86_64-${VERSION}"
+          mkdir -p "${X86_PKG}"
+
+          # Core runtime files: the same src/ tree the Pi package ships, plus the
+          # backtesting and research entry points that only make sense on a
+          # workstation. No systemd units: this profile installs no service.
+          cp -r src "${X86_PKG}/src"
+          find "${X86_PKG}/src" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+          cp requirements-x86_64.txt "${X86_PKG}/"
+          cp README.md .env.example "${X86_PKG}/"
+          cp -r docs "${X86_PKG}/docs"
+
+          mkdir -p "${X86_PKG}/scripts"
+          cp scripts/install_x86_64.sh \
+             scripts/trading_bot.py \
+             scripts/start_sim_bot.sh \
+             scripts/stop_sim_bot.sh \
+             scripts/run_weekly_scorecard.sh \
+             scripts/run_tuning_cycle.py \
+             scripts/scorecard_verdict_history.py \
+             scripts/recommend_tuning_change.py \
+             scripts/apply_tuning_recommendation.py \
+             scripts/manage_model_release.py \
+             scripts/reconcile_fills.py \
+             scripts/prune_jsonl_stores.py \
+             scripts/export_operational_health.py \
+             scripts/daily_readiness_report.py \
+             scripts/daily_dryrun_review.py \
+             scripts/fetch_research_signal.py \
+             scripts/update_autoresearch_signal.py \
+             scripts/check_autoresearch_setup.sh \
+             scripts/check_deployment_config.py \
+             scripts/check_live_staging_readiness.py \
+             scripts/walk_forward_backtest.py \
+             scripts/model_benchmark.py \
+             scripts/audit_training_data.py \
+             scripts/audit_public_market_data.py \
+             scripts/build_training_snapshot.py \
+             scripts/combine_training_data.py \
+             scripts/merge_training_snapshots.py \
+             scripts/create_training_snapshot.py \
+             scripts/fetch_historical_ohlcv.py \
+             scripts/download_historical_ohlcv.py \
+             scripts/import_kraken_trade_history.py \
+             scripts/rules_comparison.py \
+             scripts/market_structure_report.py \
+             scripts/trade_robustness_report.py \
+             scripts/compare_simulation_regimes.py \
+             scripts/init_postgres_analytics.sql \
+             "${X86_PKG}/scripts/"
+
+          cat > "${X86_PKG}/version.txt" <<EOF
+          version=${VERSION}
+          build_date=$(date -Iseconds)
+          build_host=github-actions
+          git_commit=${GITHUB_SHA}
+          EOF
+
+          # CatBoost model – the optional local decision engine. Same policy as
+          # the Pi package: the LLM adapter and Hailo artifacts stay out.
+          if [[ -d "model/catboost_trading_model" ]]; then
+            mkdir -p "${X86_PKG}/model"
+            cp -r model/catboost_trading_model "${X86_PKG}/model/"
+          fi
+
+          mkdir -p "${X86_PKG}/results/scorecards" "${X86_PKG}/logs" "${X86_PKG}/data"
+
+          # Release-blocking sanity checks before creating the archive.
+          x86_required_files=(
+            "${X86_PKG}/src/trading_bot.py"
+            "${X86_PKG}/src/predict_catboost.py"
+            "${X86_PKG}/src/model_release.py"
+            "${X86_PKG}/scripts/install_x86_64.sh"
+            "${X86_PKG}/scripts/manage_model_release.py"
+            "${X86_PKG}/scripts/walk_forward_backtest.py"
+            "${X86_PKG}/scripts/model_benchmark.py"
+            "${X86_PKG}/scripts/check_deployment_config.py"
+            "${X86_PKG}/requirements-x86_64.txt"
+            "${X86_PKG}/docs/DEPLOYMENT.md"
+            "${X86_PKG}/docs/USAGE.md"
+            "${X86_PKG}/.env.example"
+            "${X86_PKG}/version.txt"
+          )
+          for required in "${x86_required_files[@]}"; do
+            [[ -e "$required" ]] || { echo "Missing staged file: $required"; exit 1; }
+          done
+
+          tar -czf "${X86_PKG}.tar.gz" "${X86_PKG}/"
+
+          # Verify required files are also present in the final archive
+          for required in "${x86_required_files[@]}"; do
+            if ! tar -tzf "${X86_PKG}.tar.gz" "$required" >/dev/null 2>&1; then
+              echo "Missing required file in archive: $required"
+              exit 1
+            fi
+          done
+
+          sha256sum "${X86_PKG}.tar.gz" > "${X86_PKG}.tar.gz.sha256"
+
+          echo "X86_PKG=${X86_PKG}" >> "$GITHUB_ENV"
+
       - name: Build cluster source package
         run: |
           VERSION="${{ steps.version.outputs.VERSION }}"
@@ -291,9 +395,10 @@ jobs:
           cat <<EOF > release_body.md
           ## Crypto Trading Bot ${VERSION}
 
-          One tag, two deployment packages: \`trading-bot-pi-${VERSION}.tar.gz\` for a
-          single Raspberry Pi and \`trading-cluster-${VERSION}.tar.gz\` for the two-node
-          CM5 cluster (Dockerfiles, Hailo inference service, shadow bot, dashboard).
+          One tag, three deployment packages: \`trading-bot-x86_64-${VERSION}.tar.gz\` for a
+          normal 64-bit PC, \`trading-bot-pi-${VERSION}.tar.gz\` for a single Raspberry Pi 4
+          (64-bit OS) and \`trading-cluster-${VERSION}.tar.gz\` for the two-node CM5 cluster
+          (Dockerfiles, Hailo inference service, shadow bot, dashboard).
 
           ### Highlights
 
@@ -305,7 +410,7 @@ jobs:
 
           ### Raspberry Pi Quick Install
 
-          Download and run the installer on your Pi (as root):
+          Download and run the installer on your Pi (as root, 64-bit Raspberry Pi OS):
 
           \`\`\`bash
           curl -fsSL https://github.com/${{ github.repository }}/releases/download/${VERSION}/install_pi.sh | sudo bash -s -- ${VERSION}
@@ -324,6 +429,27 @@ jobs:
           # 4. Run installer
           sudo bash scripts/install_pi.sh ${VERSION}
           \`\`\`
+
+          ### Local computer (x86-64) install
+
+          No root, no systemd: the installer provisions a self-contained tree with a
+          uv-managed CPython 3.12 virtual environment and smoke tests it.
+
+          \`\`\`bash
+          # 1. Download and verify
+          curl -LO https://github.com/${{ github.repository }}/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz
+          curl -LO https://github.com/${{ github.repository }}/releases/download/${VERSION}/trading-bot-x86_64-${VERSION}.tar.gz.sha256
+          sha256sum -c trading-bot-x86_64-${VERSION}.tar.gz.sha256
+          # 2. Extract and install
+          tar -xzf trading-bot-x86_64-${VERSION}.tar.gz
+          bash trading-bot-x86_64-${VERSION}/scripts/install_x86_64.sh ${VERSION} ./trading-bot
+          # 3. Configure and run
+          \$EDITOR ./trading-bot/.env
+          cd ./trading-bot && .venv/bin/python -m src.trading_bot
+          \`\`\`
+
+          For development, \`pip install -e .\` from a git checkout remains the documented
+          path (README "Getting started").
 
           ### After installation
 
@@ -353,6 +479,16 @@ jobs:
           the version and commit in \`version.txt\`.
 
           ### What's included
+
+          x86-64 package (\`trading-bot-x86_64-${VERSION}.tar.gz\`):
+
+          - Runtime Python scripts, the backtesting/research entry points and the
+            \`docs/\` guides
+          - Workstation \`requirements-x86_64.txt\` (rules + CatBoost + analytics
+            PostgreSQL; no torch/LLM, no Hailo)
+          - Self-contained installer (\`scripts/install_x86_64.sh\`) with a uv-managed
+            CPython 3.12 virtual environment and an import smoke test
+          - No systemd units: this profile runs in the foreground or under a unit you own
 
           Pi package (\`trading-bot-pi-${VERSION}.tar.gz\`):
 
@@ -432,15 +568,18 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.VERSION }}
           target_commitish: ${{ github.sha }}
-          name: "Crypto Trading Bot ${{ steps.version.outputs.VERSION }} (Pi + CM5 cluster)"
+          name: "Crypto Trading Bot ${{ steps.version.outputs.VERSION }} (x86-64 + Pi + CM5 cluster)"
           prerelease: ${{ steps.version.outputs.PRERELEASE }}
           body_path: release_body.md
           files: |
             ${{ env.PKG }}.tar.gz
             ${{ env.PKG }}.tar.gz.sha256
+            ${{ env.X86_PKG }}.tar.gz
+            ${{ env.X86_PKG }}.tar.gz.sha256
             ${{ env.CLUSTER_PKG }}
             ${{ env.CLUSTER_PKG }}.sha256
             ${{ env.WHL }}
             ${{ env.SDIST }}
             scripts/install_pi.sh
+            scripts/install_x86_64.sh
             ${{ env.NOTES_FILE }}
