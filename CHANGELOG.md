@@ -163,6 +163,20 @@ a version heading is assigned when a release is prepared.
   a table cell and in a mermaid label as violations, loopback and `0.0.0.0` as
   clean, hostname-only topology prose as clean, and `uv.lock`-style dotted
   versions plus test-fixture networks as out of scope.
+- The same rule now covers the text that is not a tracked file, which is where the
+  address actually leaked from: a pull request description and a commit message.
+  `scripts/check_deployment_config.py` gained `--message-file` and
+  `--commit-range`, and `message_violations()` flags only the site-local ranges a
+  node address can come from (`10/8`, `169.254/16`, `172.16/12`, `192.168/16`) so
+  a four-part dependency version, `127.0.0.1`, `0.0.0.0` and a public endpoint
+  stay clean; the ranges are encoded as octet tuples because the checker scans
+  `scripts/` and must not contain the literals it hunts. `.githooks/commit-msg`
+  runs it on every local commit message, next to the existing `pre-commit` hook,
+  and the CI `quality` job (now checked out with `fetch-depth: 0`) runs it over the
+  pull request body and the commit messages of the change. `CONTRIBUTING.md`,
+  `docs/USAGE.md`, the pull request template and the agent rules state the rule,
+  and `tests/test_deployment_config.py` plus `tests/test_ci_quality_gates.py` pin
+  the ranges, the hook and the CI step.
 
 ## v1.0.37 - 2026-12-20
 

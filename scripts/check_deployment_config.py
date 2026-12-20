@@ -4,6 +4,11 @@
 The address rule also covers Markdown documentation. This repository is
 published, so a node address written in prose is the same disclosure as one
 written in a unit file, and it goes stale the moment DHCP moves the node.
+
+``--message-file`` and ``--commit-range`` apply the same idea to prose that is
+not a tracked file: a commit message or a pull request description. Those are
+checked for site-local addresses only, because a four-part dependency version
+must not fail a build.
 """
 
 from __future__ import annotations
@@ -18,6 +23,20 @@ IPV4_PATTERN = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 SERVICE_ACCOUNT_PATTERN = re.compile(r"^\s*(User|Group)\s*=\s*(\S+)\s*$")
 SSH_TARGET_PATTERN = re.compile(r"(?<![\w./])([A-Za-z_][\w.-]*)@([A-Za-z0-9_.:-]+)")
 ROOT_SERVICE = Path("deploy/node-exporter-textfile.service")
+
+# Commit messages and pull request text are checked narrowly: these are the
+# ranges a node address on a site network can come from. Free text also carries
+# four-part version numbers, which must stay clean. Written as octet prefixes
+# rather than dotted literals, because this file is itself address-checked.
+# Each entry is (fixed leading octets, bounds for the next octet or None when
+# that octet is unrestricted), so the /12 range keeps a bounded octet instead of
+# a dotted literal.
+PRIVATE_RANGES = (
+    ((10,), None),
+    ((169, 254), None),
+    ((172,), (16, 31)),
+    ((192, 168), None),
+)
 
 # Documentation ships with the repository, so it is address-checked too.
 # Markdown only: lockfiles and test fixtures legitimately contain dotted
@@ -99,6 +118,52 @@ def find_violations(path: Path, text: str) -> list[str]:
     return violations
 
 
+def _is_site_local_address(address: str) -> bool:
+    octets = [int(octet) for octet in address.split(".")]
+    if any(octet > 255 for octet in octets):
+        return False
+    for prefix, next_octet_bounds in PRIVATE_RANGES:
+        if octets[: len(prefix)] != list(prefix):
+            continue
+        if next_octet_bounds is None:
+            return True
+        if len(octets) <= len(prefix):
+            continue
+        low, high = next_octet_bounds
+        if low <= octets[len(prefix)] <= high:
+            return True
+    return False
+
+
+def message_violations(text: str) -> list[str]:
+    """Return findings for a commit message or pull request description."""
+    violations = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for match in IPV4_PATTERN.finditer(line):
+            if _is_site_local_address(match.group()):
+                violations.append(
+                    f"{line_number}: name a node by hostname, not by address "
+                    f"({match.group()})"
+                )
+    return violations
+
+
+def _parse_commit_log(output: str) -> list[tuple[str, str]]:
+    parts = output.split("\x00")
+    return [(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+
+
+def commit_messages(commit_range: str) -> list[tuple[str, str]]:
+    """Return ``(sha, message)`` for every commit in ``commit_range``."""
+    output = subprocess.run(
+        ["git", "log", "--format=%H%x00%B%x00", commit_range],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return _parse_commit_log(output)
+
+
 def staged_files() -> list[tuple[Path, str]]:
     names = subprocess.run(
         ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
@@ -137,26 +202,63 @@ def tracked_files() -> list[tuple[Path, str]]:
     return files
 
 
-def main() -> int:
+def _check_files(files: list[tuple[Path, str]]) -> int:
+    failures = 0
+    for path, content in files:
+        for violation in find_violations(path, content):
+            print(f"{path}:{violation}", file=sys.stderr)
+            failures += 1
+    return failures
+
+
+def _check_messages(message_files: list[str], commit_range: str | None) -> int:
+    failures = 0
+    for name in message_files:
+        text = Path(name).read_text(encoding="utf-8")
+        for violation in message_violations(text):
+            print(f"{name}:{violation}", file=sys.stderr)
+            failures += 1
+    if commit_range is None:
+        return failures
+    for sha, message in commit_messages(commit_range):
+        for violation in message_violations(message):
+            print(f"commit {sha[:12]}:{violation}", file=sys.stderr)
+            failures += 1
+    return failures
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--staged",
         action="store_true",
         help="inspect staged deployment files only (used by the Git hook)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--message-file",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="check a commit message or pull request text file (repeatable)",
+    )
+    parser.add_argument(
+        "--commit-range",
+        metavar="RANGE",
+        help="check the commit messages of a git revision range",
+    )
+    args = parser.parse_args(argv)
 
+    text_only = bool(args.message_file) or args.commit_range is not None
     try:
-        files = staged_files() if args.staged else tracked_files()
+        failures = 0
+        if text_only:
+            failures += _check_messages(args.message_file, args.commit_range)
+        if not text_only or args.staged:
+            files = staged_files() if args.staged else tracked_files()
+            failures += _check_files(files)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"Deployment configuration check failed: {exc}", file=sys.stderr)
         return 2
-
-    failures = 0
-    for path, content in files:
-        for violation in find_violations(path, content):
-            print(f"{path}:{violation}", file=sys.stderr)
-            failures += 1
 
     if failures:
         print(

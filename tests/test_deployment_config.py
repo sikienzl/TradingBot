@@ -1,7 +1,8 @@
+import stat
 import unittest
 from pathlib import Path
 
-from scripts.check_deployment_config import find_violations
+from scripts.check_deployment_config import find_violations, message_violations
 
 
 class DeploymentConfigCheckTests(unittest.TestCase):
@@ -82,6 +83,54 @@ class DeploymentConfigCheckTests(unittest.TestCase):
             ),
             [],
         )
+
+
+class CommitMessageCheckTests(unittest.TestCase):
+    """Commit messages and pull request text are published like the code is."""
+
+    def test_rejects_site_local_address_in_commit_message(self):
+        violations = message_violations(
+            "Refer to the bot node by hostname\n\n"
+            "The recorder on 192.168.62.74 kept writing candles.\n"
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("192.168.62.74", violations[0])
+        self.assertTrue(violations[0].startswith("3:"))
+
+    def test_rejects_other_site_local_ranges(self):
+        text = "10.20.30.40 172.16.9.9 169.254.1.1\n"
+        self.assertEqual(len(message_violations(text)), 3)
+
+    def test_only_the_private_part_of_the_172_block_is_rejected(self):
+        """A /12 is bounded, so an address just outside it stays clean."""
+        self.assertEqual(len(message_violations("172.16.0.1 172.31.255.255")), 2)
+        self.assertEqual(message_violations("172.15.255.255 172.32.0.1"), [])
+
+    def test_allows_hostnames_versions_and_public_addresses_in_messages(self):
+        """Free text carries four-part versions; only site-local ranges leak."""
+        self.assertEqual(
+            message_violations(
+                "Bump catboost to 1.2.3.4 and onnxruntime to 9.26.0.51\n\n"
+                "Checked against rasp-clu-01, 127.0.0.1:18001 and 0.0.0.0.\n"
+                "Public endpoint 203.0.113.7 is unrelated documentation.\n"
+            ),
+            [],
+        )
+
+
+class LocalHookTests(unittest.TestCase):
+    """The commit-msg hook is the local half of the same rule."""
+
+    def test_commit_msg_hook_runs_the_deployment_check(self):
+        hook = Path(".githooks/commit-msg")
+        self.assertTrue(hook.is_file(), "the commit-msg hook is missing")
+        self.assertTrue(
+            hook.stat().st_mode & stat.S_IXUSR,
+            "the commit-msg hook is not executable",
+        )
+        text = hook.read_text(encoding="utf-8")
+        self.assertIn("scripts/check_deployment_config.py", text)
+        self.assertIn("--message-file", text)
 
 
 if __name__ == "__main__":

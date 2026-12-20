@@ -51,6 +51,21 @@ uv run pytest tests/ --cov=src --cov=scripts --cov-branch --cov-report=term
 The committed `uv.lock` pins the resolved environment. The pip/virtualenv
 commands remain available for environments that do not use uv.
 
+The deployment check also scans prose, so run it before committing:
+
+```sh
+python3 scripts/check_deployment_config.py
+```
+
+It rejects personal service accounts and hard-coded host addresses in
+deployment files and in every tracked Markdown document. Enable the local
+hooks once per clone so the same rule applies to staged files and commit
+messages:
+
+```sh
+git config core.hooksPath .githooks
+```
+
 The coverage floor is `[tool.coverage.report] fail_under` in `pyproject.toml`
 and the same value is passed to CI as `--cov-fail-under`; `tests/test_ci_quality_gates.py`
 fails if the two drift apart. Raise the floor when coverage grows and never
@@ -74,6 +89,10 @@ lower it to absorb a regression. `tests/test_complexity.py` and
 
 - Use clear commit messages describing intent and scope.
 - One logical change per pull request when possible.
+- This repository is public. Never name a machine address in a commit message,
+  pull request body, changelog or document - use the hostname or the role
+  (`rasp-clu-01`, `rasp-clu-02`, "the bot node"). Keep addresses in your own
+  hosts file, SSH config, or private inventory.
 - In the PR description include:
   - What changed
   - Why it changed

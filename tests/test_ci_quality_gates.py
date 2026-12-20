@@ -64,6 +64,17 @@ def _step_block(step_name: str) -> str:
     raise AssertionError(f"CI workflow has no step named {step_name!r}")
 
 
+def _job_block(job_name: str) -> str:
+    """Return the text of one CI job, from its key up to the next job key."""
+    text = CI_WORKFLOW.read_text(encoding="utf-8")
+    match = re.search(rf"(?m)^[ \t]{{2}}{re.escape(job_name)}:[ \t]*$", text)
+    if match is None:
+        raise AssertionError(f"CI workflow has no job named {job_name!r}")
+    following = re.search(r"(?m)^[ \t]{2}[A-Za-z0-9_-]+:[ \t]*$", text[match.end() :])
+    end = match.end() + following.start() if following else len(text)
+    return text[match.start() : end]
+
+
 def _run_script(step_name: str) -> str:
     """Return the literal shell script from a multiline CI run block."""
     block = _step_block(step_name)
@@ -318,3 +329,37 @@ def test_dependency_versions_remain_pinned_and_audited() -> None:
 
     audit_step = _step_block("Audit locked dependencies")
     assert "pip-audit" in audit_step
+
+
+def test_ci_checks_commit_messages_and_pull_request_text() -> None:
+    """A published repository must not gain a node address through prose.
+
+    ``check_deployment_config.py`` scans tracked files, but a commit message or
+    a pull request description is never a tracked file, so the workflow has to
+    hand it both. Without this step the address rule only covers the tree and a
+    leak can still reach the public repository history.
+    """
+    step = _step_block("Check commit message and pull request text")
+    script = _run_script("Check commit message and pull request text")
+
+    calls = _shell_invocations(script, "python")
+    checker_calls = [
+        call for call in calls if call[1:2] == ["scripts/check_deployment_config.py"]
+    ]
+    assert checker_calls, (
+        "the commit message gate no longer runs scripts/check_deployment_config.py"
+    )
+    assert "--message-file" in script, (
+        "the CI gate no longer checks the pull request description"
+    )
+    assert "--commit-range" in script, (
+        "the CI gate no longer checks the commit messages of the change"
+    )
+
+    assert "github.event.pull_request.body" in step, (
+        "the CI gate no longer reads the pull request body from the event payload"
+    )
+    assert re.search(r"fetch-depth:\s*0", _job_block("quality")), (
+        "the quality job must fetch full history so --commit-range can see the "
+        "commits of a pull request"
+    )

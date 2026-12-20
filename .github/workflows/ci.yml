@@ -35,6 +35,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # The commit message gate below needs the branch history.
+          fetch-depth: 0
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v7
@@ -53,6 +56,32 @@ jobs:
 
       - name: Check deployment configuration
         run: uv run --locked python scripts/check_deployment_config.py
+
+      - name: Check commit message and pull request text
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "${PR_BODY:-}" ]]; then
+            printf '%s\n' "$PR_BODY" > pull_request_body.md
+            args+=(--message-file pull_request_body.md)
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            git fetch --no-tags --quiet origin main
+            args+=(--commit-range FETCH_HEAD..HEAD)
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]] &&
+            git cat-file -e "${PUSH_BEFORE:-0}^{commit}" 2>/dev/null; then
+            args+=(--commit-range "${PUSH_BEFORE}..${PUSH_AFTER}")
+          fi
+          if [[ ${#args[@]} -eq 0 ]]; then
+            echo "No commit range and no pull request body to check."
+            exit 0
+          fi
+          uv run --locked python scripts/check_deployment_config.py "${args[@]}"
 
       - name: Audit locked dependencies
         run: |

@@ -99,7 +99,28 @@ first-class deployments.
   behavior.
 - Pull requests must state which release profile(s) they affect, the relevant
   tests, operational/configuration changes, and any migration or rollback
-  requirements.<!-- rtk-instructions v2 -->
+  requirements.
+
+## No machine addresses in published text
+
+This repository is public. Treat a host address as a secret in every text
+artifact, not only in code.
+
+- Never write a non-loopback node address in a commit message, branch name,
+  pull request title or body, review comment, changelog entry, release note,
+  skill, or document. Name the role or hostname instead (`rasp-clu-01` is the
+  bot/paper host, `rasp-clu-02` the Hailo inference host). This includes prose
+  that describes removing an address: describe it, do not quote it.
+- Resolve an address outside the repository - the operator's hosts file, SSH
+  config, or a private Ansible inventory. Tooling takes the host from an
+  argument or environment file, never from a default in Git.
+- `scripts/check_deployment_config.py` enforces this: non-loopback IPv4 in any
+  tracked file under `deploy/` or `scripts/`, in any `*.service`,
+  `.env*.example`, `SERVER_README.md`, and in every tracked Markdown document.
+  `--message-file` and `--commit-range` apply the same rule to commit messages
+  and pull request text (site-local ranges only, so four-part version numbers
+  stay clean). `.githooks/pre-commit` and `.githooks/commit-msg` run it locally;
+  CI runs it over the whole tree, the PR body, and the PR's commit messages.<!-- rtk-instructions v2 -->
 # RTK — Token-Optimized CLI
 
 **rtk** is a CLI proxy that filters and compresses command outputs, saving 60-90% tokens.
