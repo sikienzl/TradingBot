@@ -269,6 +269,16 @@ a version heading is assigned when a release is prepared.
   `docs/USAGE.md`, the pull request template and the agent rules state the rule,
   and `tests/test_deployment_config.py` plus `tests/test_ci_quality_gates.py` pin
   the ranges, the hook and the CI step.
+- The two remaining published strings that were not covered are now checked the
+  same way. A pull request title becomes the subject of its merge commit on the
+  default branch and a branch name is public on its own, so
+  `scripts/check_deployment_config.py` gained `--pr-title` and `--branch-name`,
+  the CI step feeds both from the pull request event payload, and
+  `.githooks/pre-commit` passes the current branch name. `release_notes/vX.txt`
+  is published verbatim as the notes asset of a GitHub Release, so it joined the
+  address-checked file set; requirement lists stay out of scope because a
+  dependency version is not an address. A whole-tree run over the existing
+  release notes is clean, so no published note had to be rewritten.
 
 ## v1.0.37 - 2026-12-20
 

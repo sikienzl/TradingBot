@@ -355,9 +355,22 @@ def test_ci_checks_commit_messages_and_pull_request_text() -> None:
     assert "--commit-range" in script, (
         "the CI gate no longer checks the commit messages of the change"
     )
+    assert "--pr-title" in script, (
+        "the CI gate no longer checks the pull request title, which becomes the "
+        "subject of the merge commit on main"
+    )
+    assert "--branch-name" in script, (
+        "the CI gate no longer checks the head branch name, which is public"
+    )
 
     assert "github.event.pull_request.body" in step, (
         "the CI gate no longer reads the pull request body from the event payload"
+    )
+    assert "github.event.pull_request.title" in step, (
+        "the CI gate no longer reads the pull request title from the event payload"
+    )
+    assert "github.event.pull_request.head.ref" in step, (
+        "the CI gate no longer reads the head branch name from the event payload"
     )
     assert re.search(r"fetch-depth:\s*0", _job_block("quality")), (
         "the quality job must fetch full history so --commit-range can see the "

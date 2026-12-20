@@ -32,8 +32,9 @@ Commands/results:
 
 - [ ] Defaults remain safe (`DRY_RUN=true` in examples)
 - [ ] No secrets, private keys, or account data added
-- [ ] No machine addresses in this description, the commit messages, or the
-      docs - refer to nodes by hostname (`rasp-clu-01`, `rasp-clu-02`)
+- [ ] No machine addresses in this description, the title, the branch name, the
+      commit messages or the docs - refer to nodes by hostname
+      (`rasp-clu-01`, `rasp-clu-02`)
 - [ ] Risk controls were reviewed if strategy behavior changed
 
 ## Documentation

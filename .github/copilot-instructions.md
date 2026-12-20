@@ -116,11 +116,14 @@ artifact, not only in code.
   argument or environment file, never from a default in Git.
 - `scripts/check_deployment_config.py` enforces this: non-loopback IPv4 in any
   tracked file under `deploy/` or `scripts/`, in any `*.service`,
-  `.env*.example`, `SERVER_README.md`, and in every tracked Markdown document.
-  `--message-file` and `--commit-range` apply the same rule to commit messages
-  and pull request text (site-local ranges only, so four-part version numbers
-  stay clean). `.githooks/pre-commit` and `.githooks/commit-msg` run it locally;
-  CI runs it over the whole tree, the PR body, and the PR's commit messages.<!-- rtk-instructions v2 -->
+  `.env*.example`, `SERVER_README.md`, every tracked Markdown document and every
+  `release_notes/*.txt` (published verbatim as a Release notes asset).
+  `--message-file`, `--commit-range`, `--pr-title` and `--branch-name` apply the
+  same rule to commit messages, pull request text, the pull request title (it
+  becomes the merge commit subject) and the branch name (site-local ranges only,
+  so four-part version numbers stay clean). `.githooks/pre-commit` and
+  `.githooks/commit-msg` run it locally; CI runs it over the whole tree, the PR
+  body, title and head branch name, and the PR's commit messages.<!-- rtk-instructions v2 -->
 # RTK — Token-Optimized CLI
 
 **rtk** is a CLI proxy that filters and compresses command outputs, saving 60-90% tokens.
