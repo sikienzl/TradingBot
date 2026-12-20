@@ -50,6 +50,12 @@ environment overrides before starting the bot.
 | `UPTREND_ENTRY_MIN_PROBA_EDGE_BY_COIN` | `TRX:-0.13,ONDO:-0.055` | Coin-specific probability-edge override for uptrend entry gating |
 | `TABULAR_RESEARCH_SIGNAL_PATH` | `./data/research_signal_latest.json` | Latest AutoResearch JSON used as model input features |
 | `RESEARCH_NEWS_STORE_PATH` | `./data/research_news_items.jsonl` | Append-only per-item news store written by `scripts/fetch_research_signal.py` (`none` disables it). The bot reads it back through `integration.news_store_path` in the signal file, so no bot restart is needed to change it. `jsonl-retention.timer` bounds it - see [JSONL store retention](#jsonl-store-retention) |
+| `NEWS_VETO_ENABLED` | `false` | Opt in to the optional paid structured news veto (`src/news_veto.py`). See [Paid structured news veto](#paid-structured-news-veto) |
+| `NEWS_VETO_API_URL` | unset | Chat-completions endpoint of the provider. Empty means not configured, which fails closed |
+| `NEWS_VETO_API_KEY` | unset | Provider credential. Private environment file only, never a tracked template |
+| `NEWS_VETO_MODEL` | unset | Model name sent to the provider. Empty means not configured, which fails closed |
+| `NEWS_VETO_MAX_CALLS_PER_DAY` | `10` | Durable per-day paid-call budget. `0` or a negative value blocks every candidate instead of calling the provider |
+| `NEWS_VETO_STATE_FILE` | `news_veto_state.json` | Counter file backing that budget. Git-ignored, written atomically, and must not be shared between bot processes |
 | `AUTO_TUNE_TABULAR_CONFIDENCE` | `false` | Auto-adjust CatBoost threshold |
 | `TRADING_INFERENCE_STATS_FILE` | `results/inference/backend_stats.json` | Counter file in which the bot records which tabular backend served each decision (`hailo`/`cpu`/`rules_only`/`other`). `scripts/export_operational_health.py` only reads it and publishes the backend mix, so a silent fallback is visible in monitoring. `off`/`none`/`false` disables the counters |
 | `TRADING_INFERENCE_STATS_MIN_WRITE_SECONDS` | `15` | Minimum delay between two writes while the serving backend stays the same. A change of backend is always written immediately, because that transition is what the fallback alert watches for |
@@ -154,6 +160,87 @@ If a coin already passes the uptrend quality gate but still misses fallback entr
 FALLBACK_MAX_RSI=68
 FALLBACK_MAX_RSI_BY_COIN=TRX:72
 ```
+
+### Research signal producer settings
+
+`TABULAR_RESEARCH_SIGNAL_PATH` and `RESEARCH_NEWS_STORE_PATH` above are the two
+files the bot consumes. The producer that writes them,
+`scripts/fetch_research_signal.py`, is configured separately and is the only part
+that contacts the Fear & Greed and RSS endpoints. Its keys are read as argument
+defaults, so a command-line flag always wins over the environment.
+
+| Variable | Default | Description |
+|---|---|---|
+| `RESEARCH_PROVIDERS` | `fng` | Comma-separated provider list. `fng` alone is the keyless baseline; `fng,news` adds the RSS blend used by the shipped profiles |
+| `RESEARCH_FNG_WEIGHT` | `1.0` | Weight of the Fear & Greed component in the blended sentiment score |
+| `RESEARCH_NEWS_WEIGHT` | `0.6` | Weight of the RSS news component in the same blend |
+| `RESEARCH_NEWS_FEEDS` | curated feed list | Comma-separated RSS feeds. Override only with feeds you actually want to blend |
+| `RESEARCH_NEWS_LOOKBACK_HOURS` | `24` | Only items published within this window are kept |
+| `RESEARCH_NEWS_MAX_ITEMS_PER_FEED` | `30` | Per-feed cap on fetched items |
+
+The producer is scheduled by `deploy/research-signal.service`/`.timer` for the
+cluster profile and by `deploy/research-fetch.service`/`.timer` for an operator
+workstation; the Pi profile ships no producer unit, and the inspection recorded
+in `docs/ARCHITECTURE_AUDIT.md` found the cluster units present in the repository
+but not installed on the inspected nodes. That distinction matters for the veto
+below: on a host with no running producer, `src.news_veto` answers
+`no_fresh_news` and blocks every BUY, and `src.research_watch` reports the same
+state as `signal_missing` rather than as healthy - see
+[Monitoring](MONITORING.md).
+
+### Paid structured news veto
+
+`src/news_veto.py` is an optional, opt-in paid check that can only make the bot
+refuse a trade. It is disabled by default and absent from the live profile, so
+no deployment calls a paid provider unless an operator enables it deliberately.
+
+| Variable | Default |
+|---|---|
+| `NEWS_VETO_ENABLED` | `false` |
+| `NEWS_VETO_API_URL` | unset |
+| `NEWS_VETO_API_KEY` | unset |
+| `NEWS_VETO_MODEL` | unset |
+| `NEWS_VETO_MAX_CALLS_PER_DAY` | `10` |
+| `NEWS_VETO_STATE_FILE` | `news_veto_state.json` |
+
+Where it sits and what it can do:
+
+- It runs last in the entry pyramid: volume -> spread -> ATR -> inference ->
+  pre-trade cost budget -> news veto -> order. A candidate that any cheaper gate
+  rejects never reaches it, so a disabled or unreachable provider cannot cost
+  money or delay a rejection that the technical gates already produced.
+- It can only block a BUY. A permissive answer never creates or upgrades an
+  entry, and it cannot weaken a risk guardrail or the kill switch, which are
+  evaluated independently immediately before the order.
+- It reads the news items behind the current research signal, preferring the
+  durable per-item store at `RESEARCH_NEWS_STORE_PATH` over the aggregate file,
+  and requires both `published_at` and `fetched_at` to be timezone-aware and not
+  in the future.
+- It fails closed. `provider_not_configured`, `no_fresh_news`,
+  `daily_call_budget_exhausted`, any provider/transport error, or a response
+  that does not validate against the expected JSON schema all block the
+  candidate, and the blocked reason is recorded as `news_veto:<reason>`.
+- `NEWS_VETO_MAX_CALLS_PER_DAY` is enforced by a durable counter, not an
+  in-memory tally, so a restart cannot reset the budget. `0` or a negative value
+  blocks every candidate rather than calling the provider.
+
+Enable it only when a fresh producer exists on the same host, and put the
+credential in the private environment file:
+
+```sh
+NEWS_VETO_ENABLED=true
+NEWS_VETO_API_URL=https://your-provider.example/v1/chat/completions
+NEWS_VETO_API_KEY=from-the-private-env-file
+NEWS_VETO_MODEL=your-model
+NEWS_VETO_MAX_CALLS_PER_DAY=10
+```
+
+Confirm that the provider supports a JSON response mode and a `0` temperature,
+and review its pricing first: the bot sends `response_format: json_object` and
+expects `sentiment_score`, `event_risk`, `veto_buy` and `reason`. The endpoint
+also has to be reachable from the bot host - no deployment unit provisions a
+proxy or tunnel for it, only `deploy/trading-hailo-tunnel.service` exists and it
+carries Hailo inference, not provider traffic.
 
 ## Risk guardrails
 
