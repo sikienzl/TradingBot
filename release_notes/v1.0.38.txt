@@ -1,0 +1,193 @@
+v1.0.38 - Model provenance contract, no bundled model, bundle distribution channel
+
+Date: 2026-12-20
+
+Summary
+
+This release is everything merged since v1.0.37: three pull requests (#116 to
+#118) and six commits, 33 files, 2966 insertions and 89 deletions. All three
+change one subject from different sides: what a release archive is allowed to
+claim about a decision model.
+
+The headline is a removal. Up to and including v1.0.37 every Pi and x86-64
+archive shipped `model/catboost_trading_model` (`catboost_model.cbm` plus
+`metadata.json`), because that directory was tracked in the repository and both
+staging steps copied it unconditionally when present. That artifact satisfied
+only what `src/predict_catboost.py` happens to read - `features`, `label_map`
+and the two thresholds - and it failed the provenance contract that
+`scripts/manage_model_release.py promote` enforces, so the same pair that ran at
+runtime could never be promoted through the release CLI. v1.0.38 deletes the
+directory from the repository. It is the first release in which no release
+profile ships a model file, so a fresh install of any profile starts on
+`rules_only` tabular signals until an operator trains a model or installs a
+promoted bundle.
+
+The other three pieces make that honest instead of merely empty: a stdlib-only
+provenance checker that gates every archive and can be re-run on a target host
+after install, a publish/install channel for shipping a validated model release
+to a Pi or cluster node as an extra asset of the normal `v*` release, and CI
+gates in each release profile that prove the channel is actually importable and
+backend-free where it has to be, so "staged in the archive" is no longer
+mistaken for "usable on this host".
+
+Nothing in this release weakens a guardrail. Hard risk limits, the kill switch,
+entry rules, signal thresholds, the decision-pyramid ordering, ports and state
+paths are unchanged. The tabular backend fallback order
+`hailo` -> CPU CatBoost/ONNX -> `rules_only` is unchanged and is now the
+documented steady state of a fresh install; `src/inference_backend.py` logs the
+selected backend, and a missing model still fails closed rather than producing a
+BUY.
+
+Changes
+
+Model provenance contract and release gate (PR #116)
+- `src/model_provenance.py` (layer 1, standard library only) checks a packaged
+  CatBoost model directory against the contract already used by the release CLI:
+  it reuses `PROVENANCE_KEYS` and `REQUIRED_VALIDATION_METRICS` from
+  `src/model_release.py` - feature contract, feature list, label map, a SHA-256
+  `training_data_sha256`, training provenance, the five validation metrics and
+  both numeric thresholds - and doubles as `python3 -m src.model_provenance
+  [model-dir]` so the identical check can be run on a Pi, x86-64 or cluster host
+  after installation. `src/model_release.py` gains the public
+  `validate_release_id` and `validate_manifest` entry points.
+- The release pipeline can no longer publish a model the release CLI would
+  reject. Both staging steps of `.github/workflows/release.yml` verify the
+  staged copy with `python -m src.model_provenance` before archiving,
+  `scripts/create_pi_release.sh` does the same before its own copy, and
+  `.github/scripts/cluster_release.py` refuses to build a cluster archive whose
+  tracked model directory fails the contract.
+- No release profile bundles a trained model any more:
+  `model/catboost_trading_model/catboost_model.cbm` and its `metadata.json` are
+  removed. The conditional staging steps stay in the workflows, so a repository
+  that tracks a contract-passing model is still staged and verified, but no
+  profile stages a model today. `USE_TABULAR_MODEL` and `TABULAR_MODEL_PATH`
+  keep their defaults and the `.env*` examples now say in a comment that a
+  release archive contains no model and that the bot keeps running on
+  `rules_only` signals until one is trained or promoted; no variable name or
+  value in any example file changed.
+- The published release notes no longer claim the cluster package contains a
+  model. The workflow body said "CatBoost decision model; the LLM adapter and
+  Hailo SDK/HEF artifacts are excluded" while no archive had ever staged
+  `model/`; the bullet now states that no model file ships in any package and
+  points at `scripts/fetch_model_release.py`.
+
+Model bundle publish and install channel (PR #117)
+- `src/model_release_bundle.py` (standard library only, layer 1) turns one
+  validated release directory into a deterministic
+  `trading-model-<release-id>.tar.gz` plus a `sha256sum` sidecar, and reads such
+  an archive back into memory. It rejects an unexpected member, a path that
+  escapes the release directory or is not normalized, a symlink or other
+  non-regular member, world-writable permissions, a missing artifact, a manifest
+  that is not a paired release and a manifest ID that disagrees with its
+  directory. `install_bundle` stages inside `releases/`, re-checks every
+  artifact checksum on disk and only then moves the directory into place,
+  cleans the staging tree on any failure, and never touches the `active`
+  symlink.
+- `scripts/pack_model_release.py` is the publishing side for the planned x86-64
+  worker; `scripts/fetch_model_release.py` is the install side for a Pi or
+  cluster node (`--file`, `--url`, or `--tag` plus `--release-id` through the
+  public GitHub release API). Both ship in the Pi, x86-64 and cluster packages.
+  Bundles are extra assets of the normal `v*` bot release, never a separate tag
+  namespace, because the bot version is derived from the `v*` tag and the
+  release workflow only triggers on it.
+- Two new opt-in variables, documented in `docs/CONFIGURATION.md`:
+  `TRADING_GITHUB_REPO` (unset; the `owner/name` slug used when `--tag` is given
+  without `--repo`) and `TRADING_MODEL_BUNDLE_TAG` (unset; the release tag whose
+  assets hold model bundles, used when `--tag` is omitted). Only the public
+  release API is called and no credential is sent, so a stock Pi works without
+  a token. Neither variable is required and neither is set by any installer,
+  service or example file in this release.
+
+Per-release-profile gates for that channel (PR #118)
+- `.github/scripts/cluster_release.py` lists `src/file_integrity.py`,
+  `src/model_release.py`, `src/model_release_bundle.py`,
+  `scripts/manage_model_release.py` and `scripts/fetch_model_release.py` in
+  `REQUIRED`, so a cluster archive that cannot validate, install or roll back a
+  model release fails to build. `scripts/pack_model_release.py` stays packaged
+  but optional, because publishing belongs to the x86-64 worker.
+- The `x86-profile-install` job now imports the whole channel inside the freshly
+  resolved `requirements-x86_64.txt` environment on Python 3.12 and 3.13.
+- The backend-free `inference-matrix` job runs `tests/test_model_release.py`,
+  `tests/test_model_release_bundle.py`, `tests/test_pack_model_release.py`,
+  `tests/test_fetch_model_release.py` and
+  `tests/test_manage_model_release_gate.py` on an interpreter without numpy,
+  pandas, CatBoost, ccxt or Hailo, then re-checks that importing the channel did
+  not pull a backend package in (`model_channel_backend_free_ok`).
+- `tests/test_model_channel_dependencies.py` is the ratchet behind both proofs:
+  it parses the channel modules and the backend-free job and fails if the
+  channel ever imports anything outside the standard library plus this
+  repository, or if the job stops covering it.
+- `.github/scripts/tests/test_cluster_release.py` replaces a stale assertion
+  about the untracked `model/catboost_trading_model` artifact with explicit
+  tests that the channel is required in the archive while a bundled model
+  remains policy-allowed but packaged only when actually tracked, and adds a
+  check that every model tracked in the repository satisfies the contract, so
+  the gate cannot be bypassed by re-adding a directory.
+- Documentation updated in the same range: `docs/ARCHITECTURE_AUDIT.md`,
+  `docs/CLUSTER_ARCHITECTURE.md`, `docs/CONFIGURATION.md`, `docs/USAGE.md` and
+  `SERVER_README.md`.
+
+Verification
+
+The release was verified from the repository and from CI only; no live host was
+contacted, no running service was restarted and no deployment was changed.
+Observed facts above come from those runs:
+- Full suite on the release commit: 3062 passed, 4 skipped, branch coverage
+  82.89 % against a 77 % floor. `ruff check .` clean, `mypy` clean over 143
+  source files, 69 release-tooling tests in `.github/scripts/tests`, the five
+  `cluster-starter` disk-guard tests, both installer shells parse, and
+  `scripts/check_deployment_config.py` exits 0.
+- The backend-free claim was measured, not assumed: the channel test files pass
+  on an interpreter with no numpy, pandas, CatBoost, ccxt or Hailo (166 tests
+  across the six channel files), and the import-leak check is asserted in CI.
+- The v1.0.37 statement in this document - that its archives shipped the legacy
+  model - was checked against the tag itself: `git ls-tree v1.0.37` lists
+  `model/catboost_trading_model/catboost_model.cbm` and its `metadata.json`, and
+  that tag's `release.yml` staged the directory for the Pi and x86-64 packages.
+Anything planned rather than observed is listed under "Still open". In
+particular: no model bundle asset has been published, no host has installed
+one, and `TRADING_MODEL_RELEASE_ROOT` is still unset on every deployment, so the
+new channel is implemented, packaged and gated but not yet exercised in
+production.
+
+Migration and rollback
+
+No data migration and no new required configuration. One operator-visible
+change needs attention before the tag is deployed:
+1. A host that relied on the model previously bundled in its archive no longer
+   receives one. After installing v1.0.38, a deployment with
+   `USE_TABULAR_MODEL=true` and the default `TABULAR_MODEL_PATH` logs that the
+   model could not be loaded and keeps trading on `rules_only` tabular signals;
+   the technical and risk gates are unaffected. A model that already sits on the
+   host is untouched - only the archive stopped containing it. If that legacy
+   artifact is still wanted, note that `manage_model_release.py promote` could
+   never have accepted it, and it does not satisfy `python -m
+   src.model_provenance`.
+2. Nothing else changed for operators: no systemd unit, timer, port, state path,
+   alert rule or environment variable was added, renamed or removed. The two new
+   variables are opt-in and unset by default.
+To roll the release back, check out `v1.0.37` and re-run the installer for the
+profile. No state format changed and no artifact pair was replaced; rolling back
+restores an archive that does contain the legacy model, which is the one
+behavioural difference to expect.
+
+Still open, deliberately not in this release
+
+- Promoting a model. The 2026-12-17 walk-forward pilot on the current feature
+  set reached a mean accuracy of 69.74 % with macro-F1 29.92 % and BUY support
+  420, which is not promotable, so no artifact pair has been promoted and none
+  is bundled.
+- Publishing a real bundle asset for a promoted release and installing it on a
+  live node with `scripts/fetch_model_release.py`, then setting
+  `TRADING_MODEL_RELEASE_ROOT` on that deployment and confirming the release
+  gauges and both model-release alerts on the live receiver.
+- Automating candidate training, DFC compilation, target-Hailo validation and
+  explicit promotion of an immutable artifact pair on the planned x86 worker.
+- A cluster-wide shared kill switch and distributed risk-state store, one
+  execution owner per account enforced across nodes end to end, deriving a
+  trusted position snapshot from Kraken fills, running the weekly scorecard on
+  the cluster profile itself, staging validation of the paid news provider, and
+  validating fill reconciliation against the live exchange.
+- `model/catboost_trading_model/` is deliberately not gitignored: the provenance
+  gate is what decides whether a tracked model may ship, and ignoring the path
+  would hide the mistake rather than reject it.
