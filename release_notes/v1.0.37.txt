@@ -183,10 +183,11 @@ Quality gates and CI
   `download-artifact` v7 and `softprops/action-gh-release` v3 (PR #87).
 - `tests/test_ci_quality_gates.py` hardened so an exit-code gate cannot be
   weakened by accident (PR #85).
-- Cyclomatic-complexity ratchet: seven hotspot splits (PR #77-#83, #110) and
-  the exchange bootstrap extracted into `src/exchange_bootstrap.py` (PR #96),
-  leaving 17 pinned hotspots and 12 `# noqa: C901` markers in `src/` and
-  `scripts/`. Each split was proven equivalent, not asserted.
+- Cyclomatic-complexity ratchet: the pinned-hotspot list in
+  `tests/test_complexity.py` shrank from 33 entries at v1.0.35 to 17 here,
+  through the seven splits in PR #77-#83, the reconciliation helpers in PR #101
+  and the shared helpers in PR #110. 12 `# noqa: C901` markers remain in `src/`
+  and `scripts/`. Each split was proven equivalent, not asserted.
 - Sonar findings (PR #100): the backtracking-prone `ENV_LINE` and
   `PLACEHOLDER_PATTERN` regexes in `src/alert_relay_preflight.py` are replaced
   by `parse_env_line()` and `is_placeholder_url()`, and the intentional local
@@ -219,8 +220,8 @@ on vulnerable orjson. `websockets==16.0` stays in `requirements.txt` only -
 `requirements-pi.txt` deliberately omits it, because only
 `src/kraken_websocket_v2.py` uses it and that module is capability only.
 `requirements-x86_64.txt` is new. The Pi archive copies all of `src/` and an
-explicit `scripts/` list (it gained the daily-readiness report and its two
-units); the x86-64 archive uses its own explicit 36-script list; the cluster
+explicit `scripts/` list (it gained the daily-readiness report, its wrapper and
+its two units); the x86-64 archive uses its own explicit 36-script list; the cluster
 archive copies all of `scripts/` except the five Pi-only installers, so the new
 research and snapshot scripts land there automatically. The research scripts
 are deliberately not staged into the Pi archive.
