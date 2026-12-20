@@ -117,6 +117,13 @@ HA, or a trading-bot deployment. Docker and K3s containerd are separate runtimes
   `.github/scripts/cluster_release.py` builds it only after
   `src.model_provenance` accepts its `metadata.json`, so a model that
   `scripts.manage_model_release` could never promote cannot reach a node.
+  The channel that installs such artifacts is a required archive member:
+  `src/file_integrity.py`, `src/model_release.py`, `src/model_release_bundle.py`,
+  `scripts/manage_model_release.py` and `scripts/fetch_model_release.py` are
+  checked into every cluster archive, so a node can validate, install and roll
+  back a release without a repository checkout. `scripts/pack_model_release.py`
+  ships but is not required, because publishing belongs to the x86-64 worker that
+  builds a candidate, not to a node.
 - The Hailo trainer exports ONNX and metadata; compatible x86-64 DFC compilation
   to `.hef` remains a separate operator step. Train CatBoost with
   `--feature-contract hailo` from the exact same input data to produce the CPU

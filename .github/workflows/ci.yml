@@ -312,6 +312,52 @@ jobs:
             tests/test_inference_decision_stats.py \
             tests/test_decision_pyramid_ordering.py -v
 
+      # The model distribution channel is what a node uses to recover after a bad
+      # release, so it must work on the same bare interpreter the fallback matrix
+      # proves for inference: no numpy, no pandas, no catboost, no ccxt. Only
+      # pytest is added here, which is also the whole test dependency of these
+      # files. tests/test_model_channel_dependencies.py keeps the import contract
+      # honest so this run cannot silently start depending on a backend package.
+      - name: Run model distribution channel tests without any backend package
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
+        run: |
+          uv run --no-project --with pytest pytest \
+            tests/test_model_channel_dependencies.py \
+            tests/test_model_release.py \
+            tests/test_model_release_bundle.py \
+            tests/test_pack_model_release.py \
+            tests/test_fetch_model_release.py \
+            tests/test_manage_model_release_gate.py -v
+
+      - name: Verify the model channel imports no backend package
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
+        run: |
+          uv run --no-project python - <<'PY'
+          import importlib
+
+          modules = (
+              "src.file_integrity",
+              "src.model_release",
+              "src.model_release_bundle",
+              "src.scorecard_gate",
+              "scripts.pack_model_release",
+              "scripts.fetch_model_release",
+              "scripts.manage_model_release",
+          )
+          blocked = ("hailo_platform", "catboost", "sklearn", "numpy", "pandas", "ccxt")
+          for name in modules:
+              importlib.import_module(name)
+          for name in blocked:
+              try:
+                  __import__(name)
+              except ImportError:
+                  continue
+              raise SystemExit(f"model channel import pulled in a backend package: {name}")
+          print("model_channel_backend_free_ok")
+          PY
+
   # The Hailo experiment test drives the real train -> ONNX export path, which
   # needs the optional `hailo-export` extra. The slim matrix jobs above skip it,
   # so this job installs the extra and runs that file for real.
@@ -422,6 +468,14 @@ jobs:
               importlib.import_module(module)
           import src.trading_bot  # noqa: F401
           import src.predict_catboost  # noqa: F401
+
+          # The model distribution channel ships inside this profile, so the
+          # packaged tree has to be able to validate, publish, fetch and install a
+          # release with nothing but the requirement profile installed.
+          for module in ("src.file_integrity", "src.model_release", "src.model_release_bundle",
+                         "src.scorecard_gate", "scripts.pack_model_release",
+                         "scripts.fetch_model_release", "scripts.manage_model_release"):
+              importlib.import_module(module)
 
           print("x86_profile_imports_ok")
           PY

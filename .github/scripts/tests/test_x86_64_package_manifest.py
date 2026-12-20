@@ -48,6 +48,18 @@ def _staging_step() -> str:
     return match.group(1)
 
 
+def _smoke_step(text: str) -> str:
+    """Return the body of the ci.yml step that imports the packaged x86-64 tree."""
+    match = re.search(
+        r'-\s+name:\s+Smoke test the profile against the repository tree\n(.*?)\n\s{6}-\s+name:',
+        text,
+        re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError('ci.yml has no "Smoke test the profile against the repository tree" step')
+    return match.group(1)
+
+
 def staged_paths() -> set[str]:
     """Every scripts/ path the x86-64 staging step copies into the package."""
     found: set[str] = set()
@@ -199,6 +211,28 @@ class X86PackageManifestTest(unittest.TestCase):
         text = CI_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("x86-profile-install:", text)
         self.assertIn("-r requirements-x86_64.txt", text)
+
+    def test_ci_smoke_imports_the_model_distribution_channel(self) -> None:
+        """Staging a file is not enough - the profile has to be able to import it.
+
+        The model release reader, bundle format and the publish/fetch/manage CLIs
+        ship in this profile, so the profile smoke step in CI must load them.
+        Otherwise a missing sibling import would only surface on a workstation
+        that happens to install the whole development environment.
+        """
+        text = CI_WORKFLOW.read_text(encoding="utf-8")
+        step = _smoke_step(text)
+        for module in (
+            "src.file_integrity",
+            "src.model_release",
+            "src.model_release_bundle",
+            "scripts.pack_model_release",
+            "scripts.fetch_model_release",
+            "scripts.manage_model_release",
+        ):
+            with self.subTest(module=module):
+                self.assertIn(f'"{module}"', step)
+        self.assertIn("x86_profile_imports_ok", step)
 
     def test_requirement_profile_pins_are_exact(self) -> None:
         """A floating pin in a release profile is not reproducible."""
