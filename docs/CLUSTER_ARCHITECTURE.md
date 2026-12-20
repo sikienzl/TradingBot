@@ -98,6 +98,18 @@ analytics bot, and `trading-hailo-shadow-dryrun`. On `.75`,
 service state can change. Service definitions are in `deploy/`, and the generic
 infrastructure starter is in `cluster-starter/`.
 
+Monitoring on the inspected cluster is partial: no Prometheus or PnL/
+operational-health exporter was listening on `.74`, so the `trading_market_data_*`
+rules that cover the recorder directory never evaluate there. The recorder is the
+only Kraken WebSocket v2 source feeding the training snapshots, so
+`scripts/check_recorder_health.py` (`src.recorder_watch`) watches it from an
+operator workstation over one read-only SSH connection as the `trading` service
+user, with `deploy/recorder-watch.service`/`.timer` as workstation `systemd --user`
+units. Nothing is installed on the cluster nodes for this, and the host is an
+operator setting rather than a repository default. Installing a monitoring host
+on the cluster remains an operator decision; see
+[Monitoring](MONITORING.md#market-recorder-watch).
+
 K3s is not a requirement for the observed Hailo tunnel path. The starter
 explicitly does not provide a Hailo Kubernetes device plugin, device scheduling,
 HA, or a trading-bot deployment. Docker and K3s containerd are separate runtimes.

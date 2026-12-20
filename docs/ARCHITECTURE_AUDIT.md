@@ -457,6 +457,33 @@ the same 30 s timer, and the analytics probe stays optional there. No
 organization-specific webhook credential or staging delivery evidence is
 included in Git.
 
+The inspected cluster is the gap this closes: the `.74` node runs the public
+market recorder, which is the only Kraken WebSocket v2 data source feeding the
+training snapshots, and it also holds the `trading_market_data_*` rules, but it
+runs no Prometheus, no PnL/operational-health exporter and no trading timers, so
+those rules never evaluate there. `src.recorder_watch` plus
+`scripts/check_recorder_health.py` now watch that recorder from an operator
+workstation instead: a read-only probe (bounded `tail` reads only) over one SSH
+connection as the `trading` service user, checking the recorder's own status
+marker, the newest 1-minute candle row and every configured market, per-UTC-day
+candle row counts against the 90 % coverage floor, and free bytes on the volume
+holding the CSVs. It publishes a `src.task_status` marker and exits `0`/`1`/`2`
+for clean/findings/probe-failure, so it is a check rather than a dashboard.
+`deploy/recorder-watch.service`/`.timer` are workstation `systemd --user` units
+and deliberately carry no `User=`; nothing is installed on the recorder host,
+which is why the host is never hard-coded in the unit files.
+`tests/test_recorder_watch.py` pins the probe payload as read-only, the symbol
+list against `src.public_market_recorder.DEFAULT_SYMBOLS`, malformed-line
+tolerance, every finding code, transport failure, the marker contract and the
+CLI. This is workstation/operator tooling: it is not staged into any release
+archive and changes no release profile's runtime.
+
+**Next:** The recorder host still has no monitoring of its own. Either install
+the operational-health exporter and Prometheus on the cluster profile (which the
+inspection shows is not done) or keep the workstation timer as the only alarm;
+either way the hourly watch is a detector, not a replacement for the archival
+audit in `docs/public_market_data_audit.md` before a snapshot is built.
+
 The scheduled-task probe covered only the two daily report wrappers, so the
 weekly scorecard and weekly tuning units could fail - or never start - without
 any signal, and `scorecard.timer`/`tuning-cycle.timer` did not name their

@@ -401,6 +401,48 @@ history. Keep it running for at least 30 days before treating the captures as
 a forward sample. The observations are public quotes and candles, not actual
 fills or a profitability guarantee.
 
+##### Watching the recorder from an operator workstation
+
+The recorder host runs no exporter, no Prometheus and no trading timer, so the
+`trading_market_data_*` alert rules are inert there and a dead recorder is
+otherwise invisible: the public-paper container died on 2026-11-16 and stayed
+dead for four weeks while its own daily report kept exiting 0. Because these
+captures are the single data source for the dated training snapshots, the watch
+runs on the *workstation* instead. **Nothing is installed on the recorder host** -
+the probe is one read-only POSIX shell payload over SSH, every file read is
+bounded by `tail`, and it never writes, restarts a unit or contacts the exchange.
+
+```sh
+# one-off check from a workstation checkout; the host is never hard-coded
+TRADING_RECORDER_SSH_TARGET=<recorder host> \
+  .venv/bin/python -m scripts.check_recorder_health
+# or against a read-only local copy of the data directory
+.venv/bin/python -m scripts.check_recorder_health --data-dir /path/to/copy
+```
+
+Install the recurring check as a user timer on the workstation:
+
+```sh
+rtk proxy mkdir -p ~/.config/systemd/user ~/.config/trading-recorder-watch
+rtk proxy cp deploy/recorder-watch.service deploy/recorder-watch.timer \
+  ~/.config/systemd/user/
+rtk proxy cp deploy/recorder-watch.env.example \
+  ~/.config/trading-recorder-watch/recorder-watch.env
+# edit that file: set TRADING_RECORDER_SSH_TARGET to the recorder host
+rtk proxy systemctl --user daemon-reload
+rtk proxy systemctl --user enable --now recorder-watch.timer
+```
+
+The timer fires every hour at :20 UTC (`Persistent=true`, so a sleeping laptop
+catches up at the next boot) and `--notify` raises a local desktop notification
+when the watch reports a problem. Each run writes
+`results/recorder_watch/latest_status.env` in the scheduled-task marker format.
+Exit codes are stable: `0` recording as expected, `1` at least one finding, `2`
+the recorder could not be inspected at all - a probe that cannot see the data
+never reports it as healthy. See `docs/MONITORING.md` for the check list and
+`docs/public_market_data_audit.md` for how the watch differs from the archival
+audit.
+
 #### Daily paper observation (read-only)
 
 The report uses only the isolated paper journal and bot logs; it does not

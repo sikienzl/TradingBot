@@ -1,0 +1,21 @@
+[Unit]
+Description=Trading Bot - Read-only market recorder watch (operator workstation)
+# Runs on the operator workstation, never on the recorder node. The recorder is
+# the single data source for the dated training snapshots and its node carries no
+# exporter, no Prometheus and no trading timers, so nothing there can report that
+# recording stopped. This unit notices from the outside over read-only SSH.
+#
+# Prerequisite: TRADING_RECORDER_SSH_TARGET must name the recorder host. It is
+# deliberately not set here - scripts/check_deployment_config.py rejects a
+# hard-coded address, so put it in recorder-watch.env or a drop-in. Without it the
+# unit probes a local data directory and reports data_dir_missing.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Replace this path with the checkout that holds the release Python.
+ExecStart=/bin/bash %h/TradingBot/scripts/run_recorder_watch.sh
+EnvironmentFile=-%h/trading-recorder-watch/recorder-watch.env
+UMask=0077
+NoNewPrivileges=true

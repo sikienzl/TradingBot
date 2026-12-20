@@ -5,6 +5,52 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Added
+
+- Market recorder watch for the host that has no monitoring. The inspected
+  cluster node running `public-market-recorder.service` - the only Kraken
+  WebSocket v2 source feeding the training snapshots - runs no Prometheus, no
+  PnL/operational-health exporter and no trading timers, so the
+  `trading_market_data_*` rules that exist in `deploy/trading-alerts.yml` never
+  evaluate there, and the four-week recorder outage of 2026-11-16 is the
+  precedent. `src/recorder_watch.py` (stdlib-only, layer 1) probes that recorder
+  from an operator workstation over one SSH connection as the `trading` service
+  user and answers "is it still recording, and is the volume still writable"
+  without installing anything on the host. The remote payload is a fixed
+  `/bin/sh` script built by `build_probe_script()`: it only reads bounded tails
+  (`tail -c 4194304`, `tail -n 240`), never redirects, moves or removes
+  anything, and the data directory is shell-quoted. It reports the recorder's own
+  `latest_status.env` marker, the newest 1-minute candle row, the newest row per
+  configured market, candle row counts for the current and previous UTC day, the
+  ticker file and free bytes on the volume holding the CSVs. `evaluate_probe()`
+  turns that into fail-closed findings - `data_dir_missing`,
+  `status_marker_missing/unparseable/stale`, `status_exit_nonzero`,
+  `candle_file_missing`, `candle_stale`, `symbol_candle_stale`,
+  `symbol_not_recording`, `coverage_missing_today/yesterday`,
+  `coverage_low_today/yesterday`, `coverage_unavailable`, `disk_unknown`,
+  `disk_free_low` - and `watch_recorder()` publishes a `src.task_status` marker
+  so the run is a check with evidence rather than a log line. Exit codes are
+  `0` clean, `1` findings, `2` probe failure; a probe that fails, times out or
+  returns a truncated payload never reads as healthy. `scripts/check_recorder_health.py`
+  is the CLI (`--ssh-target`, `--data-dir`, `--symbol`, threshold flags,
+  `--notify`, `--report-file`, `--json`) and `scripts/run_recorder_watch.sh` is
+  the wrapper that writes a fallback marker when the interpreter itself fails.
+  `deploy/recorder-watch.service`/`.timer` are workstation `systemd --user`
+  units - hourly at :20 UTC with `Persistent=true`, no `User=`/`Group=` because
+  a user manager already runs as the operator - and
+  `deploy/recorder-watch.env.example` holds the host, so the address is never
+  hard-coded in a deployment file. Nothing is staged into a release archive and
+  no release profile's runtime changes; the recorder host is untouched.
+  `tests/test_recorder_watch.py` pins the probe payload as read-only and bounded,
+  the symbol list against `src.public_market_recorder.DEFAULT_SYMBOLS`, the
+  `awk` date quoting (an unquoted `-v t=2027-01-17` is arithmetic in `awk` and
+  silently counts zero), tolerance of malformed and header rows in the tail,
+  every finding code, transport failure and truncation, the marker contract
+  against `read_task_status()`, the notification path and the CLI.
+  `docs/MONITORING.md`, `docs/public_market_data_audit.md`, `SERVER_README.md`,
+  `docs/CLUSTER_ARCHITECTURE.md` and `docs/ARCHITECTURE_AUDIT.md` document the
+  split between this hourly freshness watch and the archival audit.
+
 ## v1.0.38 - 2026-12-20
 
 ### Added
