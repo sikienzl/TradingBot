@@ -1,0 +1,272 @@
+v1.0.37 - Three release profiles, live-staging preflight, training data provenance
+
+Date: 2026-12-20
+
+Summary
+
+This release is everything merged since v1.0.35: fifty pull requests (#65 to
+#114) and 107 commits. That range includes v1.0.36, which was prepared on
+2026-11-30 but never tagged, so its content ships here rather than as a separate
+release; `release_notes/v1.0.36.txt` is kept unchanged as the record of that
+preparation, and the `## v1.0.36 - 2026-11-30` CHANGELOG section stays as it was
+written. It is the first release that ships all three release
+profiles as first-class artifacts, so the README deployment table is now a
+contract instead of an aspiration: every `v*` tag publishes
+`trading-bot-x86_64-<version>.tar.gz`, `trading-bot-pi-<version>.tar.gz` and
+`trading-cluster-<version>.tar.gz`, each with a `.sha256` sidecar and the
+matching one-shot installer. The three profiles stay independent - the x86-64
+package installs no service and no systemd unit, and neither it nor the cluster
+profile is a runtime dependency for the single-Pi bot.
+
+The second theme is that the bot can now answer "am I allowed to trade right
+now?" without trading. `src/live_staging_readiness.py` is a read-only preflight
+that checks configuration, risk-state readability/writability/age, the recorder
+marker, the kill switch and the exchange balance, and exits non-zero when any
+gate is unclear. `src/public_market_recorder.py` publishes a `latest_status.env`
+marker so a recorder that stopped recording is visible, and
+`src/daily_readiness.py` plus a new `daily-readiness` timer fold that into one
+06:00 report on the Pi.
+
+The third theme is training data integrity and provenance: gap-aware feature and
+label windows, hard validation before any fitting, immutable checksummed
+snapshots, a merge workflow that refuses conflicting rows, and a paginated
+Kraken historical fetcher. The fourth is probability honesty - the training
+pipeline now reports Brier, log-loss and ECE per walk-forward fold, and the
+research bake-off shows that on the current feature set no learner beats the
+majority baseline.
+
+Nothing in this release weakens a guardrail. Hard risk limits, the kill switch
+and the `hailo` -> CPU CatBoost/ONNX -> `rules_only` fallback order are
+unchanged, and two changes make them stricter: a broken or dangling model
+release can no longer reach the CPU step, and fill reconciliation fails closed
+for any row it cannot check. No entry rule, signal threshold, decision-pyramid
+ordering, port or state path changed.
+
+Changes
+
+Release profiles (PR #114)
+- A third release profile, the local x86-64 computer package, so the README
+  row "Local computer" is an artifact: `requirements-x86_64.txt` (rules,
+  optional CatBoost, the analytics PostgreSQL writer; no torch/LLM stack, no
+  Hailo packages), 36 runtime and research `scripts/` entry points, `src/`,
+  the `docs/` guides, `model/catboost_trading_model`, `.env.example`, a
+  generated `version.txt` and `scripts/install_x86_64.sh`. It installs no
+  systemd unit and no service, and it is not the "future x86 worker" of the
+  cluster topology.
+- `scripts/install_pi.sh` now states and enforces the Pi profile's host
+  requirement: it stops on a non-`aarch64` host, because no pinned dependency
+  in `requirements-pi.txt` publishes a 32-bit ARM wheel, and it provisions the
+  release Python itself with pinned `uv` 0.13.15 and `uv venv --python 3.12`
+  (`/opt/uv-python`, `/opt/uv-cache`), because `requires-python` is `>=3.12`
+  while Debian Bookworm ships 3.11. It aborts unless the venv reports 3.12 or
+  3.13. `xz-utils` joins the apt list for the uv tarball, and the release tag
+  is resolved with `sed` so no interpreter is needed before the venv exists.
+- `.github/scripts/tests/test_x86_64_package_manifest.py` (11 tests) guards the
+  x86-64 staging list against what the installer actually reads, the required
+  files, the exact pins and the wrapper/script closure, and fails if either
+  installer's `PYTHON_FLOOR_MINOR` drifts from `requires-python`.
+  `.github/workflows/ci.yml` gained an `x86-profile-install` job that resolves
+  `requirements-x86_64.txt` and imports `src.trading_bot` and
+  `src.predict_catboost` on Python 3.12 and 3.13.
+
+Readiness, monitoring and the order path
+- `src/live_staging_readiness.py` and `scripts/check_live_staging_readiness.py`
+  (PR #97, #98, #99): a read-only preflight, one line per check, `--json` for
+  machines, exit 0 ready / 1 not ready, never writes state and never submits
+  an order. Checks cover configuration (`live_mode_enabled`,
+  `simulation_data_disabled`, Kraken exchange and credentials,
+  `kill_switch_clear` from `TRADING_KILL_SWITCH_FILE`,
+  `fill_reconciliation_enabled`), risk state (`TRADING_RISK_STATE_FILE`,
+  `TRADING_RISK_STATE_MAX_AGE_SECONDS` default 86400 - readable, writable,
+  exists, age), the recorder marker gated on `RECORDING_ENABLED`, and the
+  exchange balance. Every check fails closed.
+- `PostgresAdvisoryExecutionLease.assert_owned()` (PR #98) now inspects
+  `pg_locks` for `locktype='advisory' AND pid=pg_backend_pid() AND granted AND
+  objsubid = 2`. The first version used `pg_try_advisory_lock()` and
+  `pg_advisory_unlock()` to test ownership and would have released the lease
+  while checking it. Single-execution-owner enforcement for the cluster profile
+  is unchanged; the check is now correct.
+- `src/public_market_recorder.py` (PR #102) writes `data_dir/latest_status.env`
+  with `exit_code`, `finished_unixtime`, `ticker_rows` and `candle_rows` via
+  temp file, `os.fsync` and `os.replace`, from `poll_once()` and from the run
+  loop. Readiness consumes it.
+- `src/daily_readiness.py`, `scripts/daily_readiness_report.py`,
+  `scripts/run_daily_readiness_report.sh`, `deploy/daily-readiness.service` and
+  `deploy/daily-readiness.timer` (PR #104): one daily report at 06:00 with
+  `Persistent=true` covering market collection, model and Hailo health, task
+  status markers and the pending decision queue. It writes
+  `results/daily_readiness/latest_status.env`, which
+  `trading-operational-health.service` lists in `TRADING_TASK_STATUS_FILES`, so
+  a missed run becomes an alert. New env: `TRADING_MARKET_DATA_DIR`,
+  `TRADING_MARKET_DATA_MAX_AGE_SECONDS`, `TRADING_MARKET_MIN_COLLECTION_DAYS`,
+  `TRADING_READINESS_TARGET_DATE`. Both units are staged into the Pi archive.
+- Fill reconciliation (PR #101) fails closed. The new
+  `src/fill_reconciliation_validation.py` (`journal_quantity_issue()`,
+  `prepare_journal_rows()`, `_positive_or_none()`, `_close()`) makes the checks
+  explicit, `src/fill_reconciliation.py` and `src/exchange_order_history.py`
+  are hardened, and cancelled fills are judged by the amount actually booked.
+  57 tests cover the matrix.
+- `load_tabular_predictor()` (PR #95) refuses to serve an untracked model. With
+  a release root configured, a tabular model requires a valid active release
+  whose artifacts verified and a `TABULAR_MODEL_PATH` inside that release
+  directory; otherwise the bot logs the reason and continues rules-only.
+- Dry runs (PR #94) log a startup warning when `DRY_RUN_COSTS_ENABLED` is not
+  set, because their results are gross of fees and slippage. Observed on the
+  cluster shadow bot: +0.16 % mean return per trade becomes -0.44 % at a 0.6 %
+  round trip. The default stays opt-in so running journals remain comparable.
+
+Training data integrity and provenance
+- Gap-aware windows (PR #90): `_time_series_groupers(df)` groups by coin *and*
+  contiguous timestamp segment using the per-asset median cadence, and
+  `add_features` (`ret_1`, `ret_3`, `ret_6`, `vol_6`) and
+  `create_profit_labels` (`future_close`) use those groupers, so a return or a
+  forward label can no longer bridge a hole in the history.
+- Input validation (PR #105, #106): `load_data()` accepts a `pd.DataFrame`,
+  parses timestamps with `errors="coerce"`, raises
+  `ValueError("Training data contains N invalid timestamp value(s)")` and
+  normalises to naive UTC. `validate_training_data()` runs in `train_model()`
+  before any fitting and rejects empty coins, non-`/EUR` pairs, NaN,
+  non-finite, negative and zero closes, and duplicate `(coin, timestamp)` rows.
+- Snapshot tooling (PR #107, #108, #109, #111, #112):
+  `scripts/audit_training_data.py` reports what a CSV contains without writing;
+  `scripts/create_training_snapshot.py` and `scripts/build_training_snapshot.py`
+  produce immutable checksummed snapshot directories with a manifest;
+  `src/training_data_io.py` holds the shared UTC-cutoff parsing and immutable
+  write helpers; `scripts/merge_training_snapshots.py` merges repeated
+  `--snapshot` inputs, verifies every manifest checksum, rejects rows that
+  disagree about the same coin and timestamp, de-duplicates exact overlap and
+  writes `training_data.csv`, `snapshot_manifest.json` and `merge_summary.json`
+  without touching the inputs; `scripts/fetch_historical_ohlcv.py` pages the
+  public Kraken OHLCV endpoint into an immutable CSV and
+  `scripts/combine_training_data.py` resamples and merges it with recorder
+  snapshots - overlap fails closed by default, `--prefer-snapshot-overlap` lets
+  a snapshot replace conflicting historical boundary rows, and
+  snapshot-to-snapshot conflicts stay errors.
+
+Research and measurement (no order-path effect)
+- `src/return_statistics.py`, `src/volatility_estimators.py`,
+  `scripts/trade_robustness_report.py`, `scripts/download_historical_ohlcv.py`
+  (PR #92) and `scripts/walk_forward_backtest.py` (PR #93). On 11 months of 1h
+  Binance EUR candles 7 of 8 walk-forward folds stood aside and the one traded
+  fold lost 10.9 % out-of-sample, so the rules show no supported edge there.
+- `src/information_measures.py`, `scripts/market_structure_report.py` and
+  `scripts/model_benchmark.py` (PR #113), independent implementations of
+  published measures after a chapter-by-chapter review of the BPB reference
+  book; nothing, no text and no dependency was taken from it, and its
+  backtrader (GPL-3) and news stack were rejected as incompatible. On the
+  combined 1-day snapshot only five of the 28 contract features are real and
+  23 are constant zeros, and on the 269 147-row 1-minute snapshot the majority
+  class is 97.1 % HOLD, so Extra Trees and HistGradientBoosting report 0.968
+  accuracy for macro-F1 0.329/0.336 while the production CatBoost settings
+  score 0.697/0.306 - worse than the majority guess. No candidate beats the
+  baseline on the class that matters.
+- Probability calibration (PR #89): `probability_metrics()` reports multiclass
+  Brier, log-loss and top-label/buy/sell ECE per fold,
+  `align_class_probabilities()` reindexes `predict_proba()` onto the full label
+  set, and each outer walk-forward test window is kept out of early stopping
+  via an inner chronological split. Diagnostics only - no probability becomes a
+  trading threshold.
+- Read-only audits: `scripts/audit_public_market_data.py` (PR #88) and
+  `scripts/import_kraken_trade_history.py` (PR #91), the latter an offline
+  converter of local Kraken public-trade CSVs into replay-compatible OHLCV that
+  leaves missing intervals absent and counts them.
+
+Quality gates and CI
+- Coverage floor raised 76 -> 77 (PR #84) in all three places that carry it:
+  `fail_under` in `pyproject.toml`, `--cov-fail-under` in `ci.yml`, and
+  `MIN_COVERAGE_FLOOR` in `tests/test_ci_quality_gates.py`, which pins the
+  first two against each other. The floor is a ratchet, never lowered to
+  absorb a regression.
+- `workflow-lint` job running `actionlint` v1.7.12 plus the shellcheck findings
+  fixed in `ci.yml`, `release.yml` and `weekly-scorecard.yml` (PR #86); CI
+  actions upgraded to `checkout` v5, `setup-python` v6, `upload-artifact` v6,
+  `download-artifact` v7 and `softprops/action-gh-release` v3 (PR #87).
+- `tests/test_ci_quality_gates.py` hardened so an exit-code gate cannot be
+  weakened by accident (PR #85).
+- Cyclomatic-complexity ratchet: seven hotspot splits (PR #77-#83, #110) and
+  the exchange bootstrap extracted into `src/exchange_bootstrap.py` (PR #96),
+  leaving 17 pinned hotspots and 12 `# noqa: C901` markers in `src/` and
+  `scripts/`. Each split was proven equivalent, not asserted.
+- Sonar findings (PR #100): the backtracking-prone `ENV_LINE` and
+  `PLACEHOLDER_PATTERN` regexes in `src/alert_relay_preflight.py` are replaced
+  by `parse_env_line()` and `is_placeholder_url()`, and the intentional local
+  HTTP endpoints are documented at their sources so the relay preflight no
+  longer flags them.
+- Shared helpers (PR #110): `src/jsonl_history.py`, `src/tail_reader.py` and
+  `src/task_status.py` replace copy-pasted tail, de-duplication and task-status
+  code in seven modules, behaviour unchanged.
+
+Quality gates
+
+`pytest tests/` runs 2963 passed, 4 skipped at 82.56 % branch coverage against
+the 77 floor locally (18 049 statements, 2 844 missed, 5 506 branches, 705
+partial). On CI both matrix jobs report the same 2963 passed, 4 skipped and
+82.56 % on Python 3.12 and 3.13. `ruff check .` and the blocking mypy check over
+`src/` and `scripts/` pass, the architecture layering guard and the module line
+ceilings pass, the complexity ratchet passes at 17 pinned hotspots, the CI
+quality-gate guard passes, the alert-rule count stays at 39, both `unittest`
+suites pass (57 tests in `.github/scripts/tests`, including the 11 new
+x86-64 manifest guards), and the separate `cluster-starter/tests` gate passes.
+
+Dependency and packaging effect
+
+`uv.lock` and `.python-version` (3.13) are committed, every CI job installs with
+`uv sync --locked`, a `[dependency-groups] dev` block pins the tooling, and a new
+`pip-audit` step (`uv export --locked | uv run --locked pip-audit`) fails the
+build on a vulnerable transitive dependency. `ccxt` is pinned to 4.5.30 in all
+three requirement profiles until ccxt releases a version that no longer depends
+on vulnerable orjson. `websockets==16.0` stays in `requirements.txt` only -
+`requirements-pi.txt` deliberately omits it, because only
+`src/kraken_websocket_v2.py` uses it and that module is capability only.
+`requirements-x86_64.txt` is new. The Pi archive copies all of `src/` and an
+explicit `scripts/` list (it gained the daily-readiness report and its two
+units); the x86-64 archive uses its own explicit 36-script list; the cluster
+archive copies all of `scripts/` except the five Pi-only installers, so the new
+research and snapshot scripts land there automatically. The research scripts
+are deliberately not staged into the Pi archive.
+
+Verification
+
+The release was verified from the repository only; no live host was contacted
+and no running service was restarted. Both Pi and x86-64 staging lists were
+dry-run against the installer inputs, the x86-64 profile was installed and
+imported on Python 3.12 and 3.13 in CI, and the CI-environment simulation
+(which blocks `talib`, `torch`, `transformers` and `onnx`) keeps the rules-only
+and no-model paths green. Observed facts above come from those runs and from
+the cluster shadow bot's own journals; anything planned rather than observed is
+listed under "Still open".
+
+Migration and rollback
+
+No data migration. Two operator-visible changes need attention before the tag
+is deployed:
+1. Re-running `scripts/install_pi.sh` now requires a 64-bit `aarch64` host and
+   provisions CPython 3.12 through uv. A 32-bit Raspberry Pi OS host is
+   explicitly unsupported and the installer says so instead of installing an
+   unusable interpreter. Existing Pi hosts that already run a 64-bit OS and a
+   3.12+ venv are unaffected.
+2. Two new systemd units appear on the Pi profile, `daily-readiness.service`
+   and `daily-readiness.timer` (06:00, `Persistent=true`), and
+   `trading-operational-health.service` gains one entry in
+   `TRADING_TASK_STATUS_FILES`. `deploy/trading-health.env.example` documents
+   the four new readiness variables; all have defaults.
+Everything else is additive or behaviour-preserving. To roll the release back,
+check out `v1.0.35` and re-run the installer for the profile; no state format
+changed, and no artifact pair was replaced.
+
+Still open, deliberately not in this release
+
+- Promoting a model. The feature-contract audit showed 23 of 28 contract
+  features are constant zeros and no candidate beats the majority baseline, so
+  the current artifact pair stays as is until the feature set is fixed.
+- Automating candidate training, DFC compilation, target-Hailo validation and
+  explicit promotion of an immutable artifact pair on the planned x86 worker.
+- A cluster-wide shared kill switch and distributed risk-state store, one
+  execution owner per account enforced across nodes end to end, deriving a
+  trusted position snapshot from Kraken fills, running the weekly scorecard on
+  the cluster profile itself, staging validation of the paid news provider, and
+  validating fill reconciliation against the live exchange.
+- Wiring any capability-only module (the archive ports, the research measures)
+  into a running process. None is scheduled, and
+  `tests/test_capability_modules_inert.py` rejects it until a change removes
+  the relevant entry on purpose.

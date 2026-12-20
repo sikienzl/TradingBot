@@ -12,7 +12,7 @@
 #
 # Examples:
 #   bash install_x86_64.sh                 # latest release into ./trading-bot
-#   bash install_x86_64.sh v1.0.36 ~/bot   # specific version into ~/bot
+#   bash install_x86_64.sh v1.0.37 ~/bot   # specific version into ~/bot
 #
 # After installation:
 #   1. Edit <INSTALL_DIR>/.env with your API keys and settings.

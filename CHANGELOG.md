@@ -5,6 +5,8 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+## v1.0.37 - 2026-12-20
+
 ### Added
 
 - Third release profile: a local x86-64 computer package, so the README
@@ -108,13 +110,125 @@ a version heading is assigned when a release is prepared.
   fold lost 10.9% out-of-sample, so the rules show no supported edge there.
   Research only; not staged into the Pi archive.
 
+- `scripts/audit_public_market_data.py` is a read-only quality audit of the
+  market recorder's own CSVs: it streams both files, reports row counts,
+  per-ticker gaps, duplicate rows, malformed timestamps and the recorder status
+  marker, and it never writes. A missing exchange ticker timestamp is reported
+  as a limitation instead of being replaced. `docs/public_market_data_audit.md`
+  explains the checks and 9 tests cover the clean, dirty and missing-file cases.
+- `scripts/import_kraken_trade_history.py` converts the local Kraken
+  public-trade CSVs into replay-compatible OHLCV candles. It is deliberately
+  offline: it never calls the exchange, missing intervals stay absent instead
+  of being synthesised, and the manifest counts them.
+  `docs/kraken_trade_import.md` documents the expected input layout; 6 tests
+  cover the conversion and the gap accounting.
+- `src/live_staging_readiness.py` and `scripts/check_live_staging_readiness.py`
+  add a read-only preflight that answers one question: may this host place a
+  live order right now? It prints one line per check, `--json` for machines,
+  exits 0 when every gate is clear and 1 otherwise, and it never writes state
+  or submits an order. 16 tests pin the fail-closed behaviour.
+- `src/daily_readiness.py`, `scripts/daily_readiness_report.py` and
+  `scripts/run_daily_readiness_report.sh` produce one daily readiness report
+  for the Pi: market collection, model and Hailo health, task status markers
+  and the pending decision queue. `deploy/daily-readiness.service` and
+  `deploy/daily-readiness.timer` run it at 06:00 with `Persistent=true`, the
+  report writes `results/daily_readiness/latest_status.env`, and
+  `trading-operational-health.service` lists that marker in
+  `TRADING_TASK_STATUS_FILES`, so a missed run becomes an alert instead of a
+  silent gap. Both units are staged into the Pi archive and `docs/MONITORING.md`
+  documents the new marker.
+- Training data provenance tooling: `scripts/audit_training_data.py` reports
+  what a training CSV actually contains - rows per coin, label mix, gaps,
+  duplicates and invalid values - without writing anything, and
+  `scripts/create_training_snapshot.py` turns a CSV into an immutable,
+  checksummed snapshot directory with a manifest. `src/training_data_io.py`
+  holds the shared UTC-cutoff parsing and the immutable write helpers, and
+  `scripts/build_training_snapshot.py` builds and verifies a snapshot in one
+  guarded step.
+- `scripts/merge_training_snapshots.py` merges two or more snapshot directories
+  (`--snapshot` may be repeated) into a single training CSV. It verifies every
+  manifest checksum, rejects rows that disagree about the same coin and
+  timestamp, de-duplicates exact overlap, and writes `training_data.csv`,
+  `snapshot_manifest.json` and `merge_summary.json` without modifying the
+  inputs. 6 tests cover the conflict and overlap paths.
+- `scripts/fetch_historical_ohlcv.py` pages through the public Kraken OHLCV
+  endpoint and writes an immutable, checksummed CSV snapshot, and
+  `scripts/combine_training_data.py` resamples and merges that historical CSV
+  with repeatable recorder snapshots. Overlapping rows fail closed by default;
+  `--prefer-snapshot-overlap` lets a recorder snapshot replace conflicting
+  historical boundary rows, while snapshot-to-snapshot conflicts stay errors.
+- Shared low-level helpers replace copy-pasted tails: `src/jsonl_history.py`
+  (`iter_tail_lines`, `iter_records`, `ensure_trailing_newline`,
+  `append_jsonl_record` with a de-duplication window), `src/tail_reader.py`
+  (`read_tail_lines`) and `src/task_status.py` (`read_task_status`,
+  `task_exit_code`, `task_last_run_age_seconds`, `parse_task_status_files`,
+  `marker_lines`, `write_marker_file`).
+- A reproducible Python environment is now part of the repository: `uv.lock`
+  and `.python-version` are committed, CI installs with `uv sync --locked`, the
+  `dev` extra and a `[dependency-groups] dev` block pin the tooling, and a
+  `pip-audit` step fails the build on a vulnerable transitive dependency.
+- The training pipeline now reports probability calibration, not only accuracy.
+  `src/train_catboost_model.py` gained `probability_metrics()` (multiclass Brier
+  score, log-loss, and top-label, buy and sell expected calibration error) and
+  `align_class_probabilities()`, which reindexes `predict_proba()` columns onto
+  the full label set so a fold that never saw a class cannot shift every column
+  one place. Each outer walk-forward test window is now kept out of early
+  stopping: a smaller inner chronological split selects the best iteration.
+  These are diagnostics only - no probability becomes a trading threshold and
+  no live decision changes - and `docs/USAGE.md` states plainly that the final
+  validation set is still used for model selection.
+- `src/exchange_bootstrap.py` (layer 1) holds the ccxt exchange initialisation
+  and market discovery that previously sat inside the orchestrator.
+  `src/trading_bot.py` keeps thin delegators so existing tests and the runtime
+  import path are unchanged, and `tests/test_exchange_bootstrap.py` covers the
+  new module.
+
 ### Fixed
 
+- `load_tabular_predictor()` in `src/bot_bootstrap.py` could serve an untracked
+  model. When a release root is configured, loading a tabular model now requires
+  a valid active release whose artifacts verified, and `TABULAR_MODEL_PATH` must
+  resolve inside that release directory; otherwise the bot logs the reason,
+  returns `None` and continues in rules-only mode instead of silently falling
+  back to a dangling or damaged release. This is a fail-closed change on the
+  inference fallback path: `hailo` -> CPU CatBoost/ONNX -> `rules_only` still
+  applies, but a broken release can no longer reach the CPU step.
 - `extract_return_pct` guessed the unit of `pnl_pct` from its magnitude, but the
   journal always writes percent, so a +0.5 % trade was read as +50 %. The
   percent-named columns (`pnl_pct`, `pnl_percent`, `return_pct`) are now always
   divided by 100; only the bare `return` column keeps the heuristic. This
   changes `trading_sharpe_ratio` for journals with sub-1 % trades.
+- `src/train_catboost_model.py` built returns and labels across data gaps.
+  `_time_series_groupers(df)` now groups by coin *and* by contiguous timestamp
+  segment, using the per-asset median cadence to start a new segment whenever
+  the interval is missing, non-positive or more than 1.5x the typical step.
+  `add_features` (`ret_1`, `ret_3`, `ret_6`, `vol_6`) and
+  `create_profit_labels` (`future_close`) use those groupers, so a return or a
+  forward label can no longer bridge a hole in the history, and `vol_6` is a
+  per-segment rolling standard deviation.
+- `src/alert_relay_preflight.py` rejected a valid relay URL and, worse, its
+  `ENV_LINE`/`PLACEHOLDER_PATTERN` regexes backtracked on long values. Both are
+  replaced by the explicit `parse_env_line()` and `is_placeholder_url()`
+  helpers, and the intentional local HTTP endpoints are documented at their
+  sources (`scripts/alert_webhook_relay.py`, `scripts/export_operational_health.py`,
+  `src/pnl_exporter.py`, `src/inference_decision_stats.py`,
+  `src/kraken_websocket_v2.py`) so the preflight no longer flags them.
+- Fill reconciliation could silently pass a row it was unable to check. The new
+  `src/fill_reconciliation_validation.py` (`journal_quantity_issue(order)`,
+  `prepare_journal_rows`, `_positive_or_none`, `_close`) makes the checks
+  explicit and fails closed for any uncheckable row, `src/fill_reconciliation.py`
+  and `src/exchange_order_history.py` are hardened accordingly, and cancelled
+  fills are judged by the amount actually booked. `tests/test_fill_reconciliation.py`
+  covers the matrix with 57 tests.
+- `load_data` now accepts an in-memory `pd.DataFrame` as well as a path, and it
+  no longer hides malformed timestamps: they are parsed with `errors="coerce"`,
+  a `ValueError("Training data contains N invalid timestamp value(s)")` is
+  raised for them, and the surviving column is normalised to naive UTC.
+- `train_model()` calls `validate_training_data(df)` straight after loading, so
+  a bad training set fails before any fitting. `_validate_training_timestamps`
+  and `_validate_training_coins` reject empty coins and any `"/"` pair that does
+  not end in `/EUR`, `_validate_training_close` rejects NaN, non-finite,
+  negative and zero closes, and duplicate `(coin, timestamp)` rows are refused.
 
 ### Changed
 
@@ -490,6 +604,60 @@ a version heading is assigned when a release is prepared.
   left `recent_reports_checked` empty, `_write_cycle_summary()` does not print
   (the "Cycle summary written" line stays in `main()`), and an empty or `None`
   child stream is not echoed at all.
+
+- CI quality gates are now harder to weaken by accident. In
+  `tests/test_ci_quality_gates.py`, `_run_script()` no longer collapses backslash
+  continuations, so a guard test reads the workflow step as it is written, and
+  `_assert_exit_code_is_enforced()` became `_has_exit_code_failure_gate(script,
+  step_id)`. The new
+  `test_exit_code_gate_rejects_missing_or_weakened_failure_handling` proves the
+  guard still fails for a step with no exit-code check, a check on the wrong
+  step id and a weakened condition.
+- A `workflow-lint` job runs `actionlint` v1.7.12 over every workflow, and the
+  shellcheck findings in `ci.yml`, `release.yml` and `weekly-scorecard.yml` are
+  fixed, so a malformed step or an unquoted variable fails the build instead of
+  surfacing as a broken release at tag time.
+- CI actions were upgraded across `ci.yml`, `release.yml`,
+  `cluster-starter-release.yml` and `weekly-scorecard.yml`: `actions/checkout`
+  v4 to v5, `actions/setup-python` v5 to v6, `actions/upload-artifact` v4 to v6
+  and `actions/download-artifact` v4 to v7, and `softprops/action-gh-release`
+  v2 to v3. No release packaging input or output changed.
+- `PostgresAdvisoryExecutionLease.assert_owned()` in `src/execution_owner.py`
+  now inspects `pg_locks` for `locktype='advisory' AND pid=pg_backend_pid() AND
+  granted AND objsubid = 2`. The earlier shape used `pg_try_advisory_lock()` and
+  `pg_advisory_unlock()` to test ownership, which would have *released* the
+  lease while checking it, and the intermediate classid/objid split did not
+  match the key pair the lease actually takes. Single-execution-owner enforcement
+  for the cluster profile is unchanged; the check is now correct.
+- Live staging readiness grew from a configuration check into a full preflight.
+  `src/live_staging_readiness.py` added `risk_state_readable`,
+  `risk_state_writable`, `risk_state_file_exists` and `risk_state_age` (from
+  `TRADING_RISK_STATE_FILE` and `TRADING_RISK_STATE_MAX_AGE_SECONDS`, default
+  86400), a `recorder_marker` check gated on `RECORDING_ENABLED`, and
+  `_check_exchange_balance`. `check_configuration()` now also asserts
+  `live_mode_enabled`, `simulation_data_disabled`, a configured Kraken exchange
+  and credentials, `kill_switch_clear` from `TRADING_KILL_SWITCH_FILE`, and
+  `fill_reconciliation_enabled`. Every check fails closed, so unknown state
+  never reports ready.
+- `src/public_market_recorder.py` publishes its own health: `status_path` is
+  `data_dir/latest_status.env` and `_write_status()` records `exit_code`,
+  `finished_unixtime`, `ticker_rows` and `candle_rows` through a temp file,
+  `os.fsync` and `os.replace`, called from `poll_once()` and from the run loop
+  when a ticker or candle batch is due. The readiness preflight and the daily
+  report consume that marker, so a recorder that stopped recording is visible
+  instead of looking healthy; 6 tests pin the writer.
+- Journal, alert and health readers now share one implementation. The tail,
+  de-duplication and task-status code in `src/jsonl_retention.py`,
+  `src/scorecard_verdict_history.py`, `src/fill_reconciliation_history.py`,
+  `scripts/journal_order_reader.py`, `src/alert_relay_preflight.py`,
+  `src/data_staleness.py` and `scripts/analyze_trade_journal.py` moved to
+  `src/jsonl_history.py`, `src/tail_reader.py` and `src/task_status.py`.
+  Behaviour is unchanged; `tests/test_coverage_targets.py`,
+  `tests/test_analytics.py`, `tests/test_hailo_inference.py`,
+  `tests/test_daily_dryrun_review.py` and `tests/test_pnl_exporter_metrics.py`
+  pin the moved code.
+- `tests/test_bot_runtime.py` stabilises the startup reconciliation history
+  de-duplication test so it no longer depends on wall-clock ordering. Test only.
 
 ## v1.0.36 - 2026-11-30
 
