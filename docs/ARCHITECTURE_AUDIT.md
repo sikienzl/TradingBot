@@ -133,13 +133,31 @@ state: no deployment has a model directory yet; the gate is proven by
 `tests/test_model_provenance.py` and the packaging tests in
 `.github/scripts/tests/`, not by a live host.
 
+Every release profile now also proves the channel itself, not only that its files
+were copied. `.github/scripts/cluster_release.py` lists `src/file_integrity.py`,
+`src/model_release.py`, `src/model_release_bundle.py`,
+`scripts/manage_model_release.py` and `scripts/fetch_model_release.py` as required
+cluster archive members, so a node can always validate, install and roll back a
+release without a repository checkout; `scripts/pack_model_release.py` is packaged
+but deliberately not required, because publishing stays on the x86-64 worker that
+builds a candidate. The `x86-profile-install` job imports the whole channel inside
+the freshly resolved `requirements-x86_64.txt` environment, and the backend-free
+`inference-matrix` job runs the channel tests on an interpreter that has neither
+numpy, pandas, CatBoost, ccxt nor Hailo - the same fallback a rules-only node
+runs on. `tests/test_model_channel_dependencies.py` keeps that property honest by
+asserting the channel modules import nothing outside the standard library plus this
+repository, and that the tests the backend-free job runs need nothing beyond pytest.
+Observed state unchanged: these are build-time proofs, and no published bundle or
+live installation exists yet.
+
 **Next:** Automate candidate training, DFC compilation, target-Hailo validation,
 and explicit promotion on the planned x86 worker. Set
 `TRADING_MODEL_RELEASE_ROOT` on a deployment that has promoted a paired release
 and confirm the release gauges and both new alerts on the live receiver. Publish
 a bundle for a real promoted release and install it on a live node with
-`scripts/fetch_model_release.py`; the channel is implemented and covered by CI,
-but no published bundle exists yet, so no deployment has installed one.
+`scripts/fetch_model_release.py`; the channel is implemented, gated per profile in
+CI and covered by tests, but no published bundle exists yet, so no deployment has
+installed one.
 
 ### 2. Decision pyramid and hardware agnosticism
 

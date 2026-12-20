@@ -184,6 +184,12 @@ class ClusterReleaseTest(unittest.TestCase):
             "requirements-hailo-shadow.txt",
             "requirements-hailo-server.txt",
             "model/catboost_trading_model/catboost_model.cbm",
+            "src/file_integrity.py",
+            "src/model_release.py",
+            "src/model_release_bundle.py",
+            "scripts/manage_model_release.py",
+            "scripts/fetch_model_release.py",
+            "scripts/pack_model_release.py",
             ".env.paper_kraken.example",
             "ansible/README.md",
             "ansible/playbooks/dashboard.yml",
@@ -203,6 +209,42 @@ class ClusterReleaseTest(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertTrue(release.allowed_path(name))
+
+    def test_model_channel_is_required_in_the_cluster_archive(self):
+        """A node must be able to validate, install and roll back a release.
+
+        The reader, the integrity helper, the bundle format and both node-side
+        CLIs are therefore required members of the cluster archive, not optional
+        extras that a node might be missing when it has to recover.
+        """
+        names = set(release.collect())
+        for required in (
+            "src/file_integrity.py",
+            "src/model_release.py",
+            "src/model_release_bundle.py",
+            "scripts/manage_model_release.py",
+            "scripts/fetch_model_release.py",
+        ):
+            with self.subTest(name=required):
+                self.assertIn(required, release.REQUIRED)
+                self.assertIn(required, names)
+        # Publishing stays on the workstation that builds a candidate; the
+        # cluster archive does not have to carry the packer.
+        self.assertNotIn("scripts/pack_model_release.py", release.REQUIRED)
+        self.assertIn("scripts/pack_model_release.py", names)
+
+    def test_bundled_model_is_allowed_but_only_packaged_when_tracked(self):
+        """The optional decision model is packaged by policy, never by wishful thinking.
+
+        ``model/catboost_trading_model`` is allowed so a conformant model can ship,
+        while nothing may be asserted about it while the repository tracks no such
+        files - that is what makes the provenance gate in ``collect()`` the only
+        path a model can take into an archive.
+        """
+        self.assertTrue(release.allowed_path("model/catboost_trading_model/catboost_model.cbm"))
+        names = set(release.collect())
+        self.assertNotIn("model/catboost_trading_model/catboost_model.cbm", names)
+        self.assertNotIn("model/catboost_trading_model/metadata.json", names)
 
     def test_rejects_unsafe_paths(self):
         for name in (

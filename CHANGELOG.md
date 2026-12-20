@@ -36,6 +36,31 @@ a version heading is assigned when a release is prepared.
   derived from the `v*` tag and the release workflow only triggers on it.
   `src.model_release` gains the public `validate_release_id` and
   `validate_manifest` entry points that the bundle reader reuses.
+- Per-release-profile gates for that channel, so "staged" is no longer mistaken
+  for "usable". `.github/scripts/cluster_release.py` lists
+  `src/file_integrity.py`, `src/model_release.py`, `src/model_release_bundle.py`,
+  `scripts/manage_model_release.py` and `scripts/fetch_model_release.py` in
+  `REQUIRED`, so a cluster archive that cannot validate, install or roll back a
+  release fails to build; `scripts/pack_model_release.py` stays packaged but
+  optional because publishing belongs to the x86-64 worker. The
+  `x86-profile-install` smoke step now imports the whole channel inside the
+  freshly resolved `requirements-x86_64.txt` environment, and the backend-free
+  `inference-matrix` job runs `tests/test_model_release.py`,
+  `tests/test_model_release_bundle.py`, `tests/test_pack_model_release.py`,
+  `tests/test_fetch_model_release.py` and
+  `tests/test_manage_model_release_gate.py` on an interpreter without numpy,
+  pandas, CatBoost, ccxt or Hailo, then re-checks that importing the channel did
+  not pull a backend package in (`model_channel_backend_free_ok`).
+  `tests/test_model_channel_dependencies.py` is the ratchet behind both proofs: it
+  parses the channel modules and the backend-free job and fails if the channel
+  ever imports anything outside the standard library plus this repository, or if
+  the job stops covering it. `.github/scripts/tests/test_x86_64_package_manifest.py`
+  pins the smoke step's module list, and
+  `.github/scripts/tests/test_cluster_release.py` replaces a stale assertion about
+  the untracked `model/catboost_trading_model` artifact with explicit tests that
+  the channel is required in the archive while a bundled model remains
+  policy-allowed but packaged only when actually tracked. No deployment, service
+  or environment file changes and no bundle is published by this work.
 
 ### Fixed
 

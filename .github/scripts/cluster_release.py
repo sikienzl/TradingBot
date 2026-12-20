@@ -101,6 +101,16 @@ REQUIRED = (
     "src/predict_hailo_remote.py",
     "src/public_paper_dashboard.py",
     "src/public_market_recorder.py",
+    # Model distribution channel. A node has to validate, install and roll back a
+    # release without a repository checkout, so the reader, the integrity helper,
+    # the bundle format and the two node-side CLIs are gated like every other
+    # runtime module. Publishing (scripts/pack_model_release.py) stays on the
+    # workstation that builds a candidate.
+    "src/file_integrity.py",
+    "src/model_release.py",
+    "src/model_release_bundle.py",
+    "scripts/manage_model_release.py",
+    "scripts/fetch_model_release.py",
     "docker/hailo-shadow.Dockerfile",
     "docker/public-paper-dashboard.Dockerfile",
     "deploy/hailo-inference.service",
