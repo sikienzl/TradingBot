@@ -19,9 +19,14 @@ import stat
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.model_provenance import check_model_dir
 
 VERSION = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 
@@ -81,9 +86,11 @@ SCRIPTS_EXCLUDED = {
     "scripts/run_compare_simulation_regimes_on_pi.sh",
     "scripts/run_compare_simulation_standard_profiles_on_pi.sh",
 }
-# The CatBoost decision model is small and is referenced by the inference
-# service (ReadOnlyPaths=.../model). The 27 MB LLM adapter is not used by the
-# cluster shadow deployment and stays out of the archive.
+# The CatBoost decision model is optional in every profile and is referenced by
+# the inference service (ReadOnlyPaths=.../model). It is packaged only when it is
+# tracked in git *and* its metadata carries the provenance contract of
+# src/model_release.py, which collect() enforces below. The 27 MB LLM adapter is
+# not used by the cluster shadow deployment and stays out of the archive.
 MODEL_DIRS = ("model/catboost_trading_model",)
 MODEL_EXCLUDED = re.compile(r"(^|/)fine_tuned_trading_model/|\.hef$")
 
@@ -219,6 +226,27 @@ def tracked_files() -> list[str]:
     return sorted(name for name in raw.split("\0") if name)
 
 
+def check_model_provenance(names: Iterable[str]) -> None:
+    """Reject a bundled model whose metadata lacks the release provenance contract.
+
+    ``src/predict_catboost.py`` only needs ``features``, ``label_map`` and the two
+    thresholds, so an old metadata file still runs at runtime while
+    ``scripts/manage_model_release.py promote`` can never accept the same model.
+    Packaging is where that drift has to be noticed, so a tracked model
+    directory must pass the contract the release CLI enforces.
+    """
+    for model_dir in MODEL_DIRS:
+        prefix = f"{model_dir}/"
+        if not any(name.startswith(prefix) for name in names):
+            continue
+        problems = check_model_dir(ROOT / model_dir)
+        if problems:
+            raise ValueError(
+                f"Bundled model {model_dir} does not meet the model release "
+                "provenance contract: " + "; ".join(problems)
+            )
+
+
 def collect() -> dict[str, bytes]:
     names = tracked_files()
     files: dict[str, bytes] = {}
@@ -232,6 +260,7 @@ def collect() -> dict[str, bytes]:
         data = source.read_bytes()
         check_content(name, data)
         files[name] = data
+    check_model_provenance(files)
     missing = sorted(set(REQUIRED) - set(files) - {"version.txt"})
     if missing:
         raise ValueError("Missing required cluster files: " + ", ".join(missing))

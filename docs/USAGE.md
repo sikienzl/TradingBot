@@ -201,11 +201,20 @@ remain an error even when this option is enabled.
 
 ### 2. Model training (optional)
 
+Release archives contain no trained model: `model/catboost_trading_model/` is not
+tracked in the repository, so a fresh install runs on rules-only signals until you
+train a model yourself or promote a paired release (see
+[Paired CPU and Hailo release](#paired-cpu-and-hailo-release)). `src.inference_backend`
+logs the selected backend and falls back to `rules_only` when no model is present.
+
 Train the CatBoost model:
 ```sh
 python3 -m src.train_catboost_model
 ```
-Outputs a ready-to-use model in `model/catboost_trading_model/`.
+Outputs a ready-to-use model in `model/catboost_trading_model/`. That metadata
+also has to satisfy the release provenance contract, which
+`python3 -m src.model_provenance [model-dir]` checks; a release that stages a
+model whose metadata is incomplete fails instead of publishing it.
 
 The training pipeline sorts timestamped data chronologically, purges training
 rows whose forward label window overlaps the validation boundary, and runs an

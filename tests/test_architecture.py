@@ -97,6 +97,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "market_analysis",
         "market_data",
         "market_observations",
+        "model_provenance",
         "open_trade_manager",
         "order_submission",
         "portfolio",

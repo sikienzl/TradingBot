@@ -1,7 +1,9 @@
 import hashlib
 import importlib.util
+import json
 import pathlib
 import tarfile
+import tempfile
 import unittest
 import uuid
 from unittest.mock import patch
@@ -12,6 +14,75 @@ spec = importlib.util.spec_from_file_location(
 )
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+
+
+def _metadata_payload() -> dict:
+    """A metadata document that satisfies the model release contract."""
+    return {
+        "feature_contract": "general",
+        "features": ["rsi_14", "macd", "atr_pct"],
+        "label_map": {"verkaufen": 0, "halten": 1, "kaufen": 2},
+        "training_data_sha256": "a" * 64,
+        "label_horizon": 6,
+        "train_rows": 3000,
+        "validation_rows": 1000,
+        "validation": {
+            "rows": 1000,
+            "accuracy": 0.71,
+            "macro_f1": 0.55,
+            "threshold_macro_f1": 0.61,
+            "threshold_coverage": 0.42,
+        },
+        "recommended_confidence_threshold": 0.45,
+        "margin_threshold": 0.03,
+    }
+
+
+def _write_model(root: pathlib.Path, metadata: dict) -> None:
+    model = root / "model/catboost_trading_model"
+    model.mkdir(parents=True)
+    (model / "catboost_model.cbm").write_bytes(b"catboost-bytes")
+    (model / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+
+class ModelProvenanceGateTest(unittest.TestCase):
+    """A bundled model may only ship with the full release provenance contract."""
+
+    def test_names_without_a_model_need_no_provenance(self):
+        release.check_model_provenance(
+            ["src/trading_bot.py", "deploy/trading-bot.service"]
+        )
+
+    def test_bundled_model_without_provenance_fails_the_build(self):
+        legacy = {
+            "trained_at": "2024-01-01T00:00:00Z",
+            "features": ["rsi_14", "macd"],
+            "label_map": {"verkaufen": 0, "halten": 1, "kaufen": 2},
+            "validation": {"accuracy": 0.9},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _write_model(root, legacy)
+            with patch.object(release, "ROOT", root), self.assertRaises(ValueError) as raised:
+                release.check_model_provenance(
+                    ["model/catboost_trading_model/metadata.json"]
+                )
+        message = str(raised.exception)
+        self.assertIn("does not meet the model release provenance contract", message)
+        for key in ("feature_contract", "training_data_sha256", "label_horizon"):
+            self.assertIn(key, message)
+
+    def test_conformant_bundled_model_is_packaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _write_model(root, _metadata_payload())
+            with patch.object(release, "ROOT", root):
+                release.check_model_provenance(
+                    ["model/catboost_trading_model/metadata.json"]
+                )
+
+    def test_every_model_tracked_in_the_repository_meets_the_contract(self):
+        release.check_model_provenance(release.tracked_files())
 
 
 class ClusterReleaseTest(unittest.TestCase):

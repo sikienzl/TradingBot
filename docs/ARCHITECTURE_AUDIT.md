@@ -27,8 +27,11 @@ As of 2026-12-17 the release workflow publishes a third package per `v*` tag,
 "Local computer" row. It is a workstation/server runtime and research profile:
 `src/`, the `docs/` guides, `requirements-x86_64.txt` (rules, optional CatBoost
 and the analytics PostgreSQL writer; no torch/LLM and no Hailo packages), the
-runtime and research `scripts/` entry points, `model/catboost_trading_model` and
-the one-shot `scripts/install_x86_64.sh`. It installs no systemd units, so the
+runtime and research `scripts/` entry points and
+the one-shot `scripts/install_x86_64.sh`. No trained model is bundled in any of
+the three packages: `model/catboost_trading_model/` is not tracked, so each
+profile runs on `rules_only` tabular signals until an operator trains a model or
+promotes a paired release. It installs no systemd units, so the
 monitoring, alerting and scorecard-automation rows above do not apply to it, and
 it is not the "future x86 worker" of the cluster topology: no such worker is
 deployed, and the package must not become a runtime dependency for the Pi or the
@@ -93,6 +96,24 @@ inspected deployments: `TRADING_MODEL_RELEASE_ROOT` is not set there yet, so thi
 visibility is implemented and tested but not yet active on the live cluster.
 `scripts/update_autoresearch_signal.py` and the tuning cycle support research/parameter updates, but do not establish a
 separate x86 training worker or automatic DFC/promotion workflow.
+
+Packaging is now checked against the same contract. `src.model_provenance` is a
+stdlib-only checker for a model directory (`catboost_model.cbm` plus
+`metadata.json`) that reuses `src.model_release`'s `PROVENANCE_KEYS` and
+`REQUIRED_VALIDATION_METRICS`: feature contract, feature list, label map, a
+SHA-256 `training_data_sha256`, training provenance, the five validation metrics
+and the two numeric thresholds. It runs on the staged copy in both the Pi and the
+x86-64 staging steps of `release.yml`, `scripts/create_pi_release.sh` calls it
+before its own copy, and `.github/scripts/cluster_release.py` refuses to build a
+cluster archive containing a tracked model directory whose metadata fails the
+contract. The previously bundled legacy model (metadata with only
+`trained_at`/`features`/`label_map`/`validation.accuracy`, which
+`scripts/manage_model_release.py promote` could never accept while
+`src/predict_catboost.py` still executed it) is removed from the repository, so
+no profile ships a model at all and each falls back to `rules_only`. Observed
+state: no deployment has a model directory yet; the gate is proven by
+`tests/test_model_provenance.py` and the packaging tests in
+`.github/scripts/tests/`, not by a live host.
 
 **Next:** Automate candidate training, DFC compilation, target-Hailo validation,
 and explicit promotion on the planned x86 worker. Set

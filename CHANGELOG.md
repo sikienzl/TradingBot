@@ -5,6 +5,46 @@ a version heading is assigned when a release is prepared.
 
 ## Unreleased
 
+### Added
+
+- `src/model_provenance.py`, a stdlib-only checker for a packaged CatBoost model
+  directory. It reuses the `PROVENANCE_KEYS` and `REQUIRED_VALIDATION_METRICS`
+  contract of `src/model_release.py` - feature contract, feature list, label map,
+  a SHA-256 `training_data_sha256`, training provenance, the five validation
+  metrics and both numeric thresholds - and doubles as
+  `python3 -m src.model_provenance [model-dir]`, so the same check can be run on
+  a Pi, x86-64 or cluster host after install. `tests/test_model_provenance.py`
+  pins the contract, the shared constants against `src.model_release` and the
+  documented `rules_only` fallback of a release that ships no model.
+
+### Fixed
+
+- The release pipeline no longer can publish a model that the release CLI would
+  reject. `src/predict_catboost.py` only reads `features`, `label_map` and the
+  two thresholds, so the bundled legacy `model/catboost_trading_model` (metadata
+  with `trained_at`, `features`, `label_map` and `validation.accuracy` only) kept
+  running at runtime while `scripts/manage_model_release.py promote` could never
+  accept the same artifact pair. The staging steps of
+  `.github/workflows/release.yml` now verify the staged copy with
+  `python -m src.model_provenance` before archiving it, `scripts/create_pi_release.sh`
+  does the same before its own copy, and
+  `.github/scripts/cluster_release.py` refuses to build a cluster archive that
+  contains a tracked model directory failing the contract.
+
+### Changed
+
+- No release profile bundles a trained model any more: the legacy
+  `model/catboost_trading_model/catboost_model.cbm` and its `metadata.json` are
+  removed from the repository, so the Pi, x86-64 and CM5 cluster packages all
+  start on `rules_only` tabular signals until an operator trains a model
+  (`python3 -m src.train_catboost_model`) or promotes a paired release
+  (`python3 -m scripts.manage_model_release promote`). The fallback is the
+  existing fail-closed path in `src/inference_backend.py`, which logs the
+  selected backend; `USE_TABULAR_MODEL` and `TABULAR_MODEL_PATH` keep their
+  defaults. `.github/scripts/tests/test_cluster_release.py` additionally proves
+  that every model tracked in the repository satisfies the contract, so the gate
+  cannot be bypassed by re-adding a directory.
+
 ## v1.0.37 - 2026-12-20
 
 ### Added

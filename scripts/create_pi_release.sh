@@ -112,13 +112,22 @@ for item in "${INCLUDE_FILES[@]}"; do
   fi
 done
 
-# Model artefacts (optional – only if present)
+# Model artefacts (optional – only if present). A staged model must carry the
+# provenance contract of src/model_release.py, otherwise this helper refuses to
+# package it: an untracked model still runs at runtime but can never be promoted
+# by scripts/manage_model_release.py.
 if [[ -d "$ROOT_DIR/model/catboost_trading_model" ]]; then
+  if ! python3 -m src.model_provenance model/catboost_trading_model; then
+    echo "ERROR: model/catboost_trading_model does not meet the model release" >&2
+    echo "provenance contract. Retrain it or remove the directory; the bot runs" >&2
+    echo "with rules_only signals when no model is packaged." >&2
+    exit 1
+  fi
   mkdir -p "$STAGE/model"
   cp -r "$ROOT_DIR/model/catboost_trading_model" "$STAGE/model/"
   info "CatBoost model included."
 else
-  echo "WARN: model/catboost_trading_model not found, skipping."
+  echo "WARN: model/catboost_trading_model not found, packaging without a model (rules_only)."
 fi
 
 # Ensure results scaffold exists so scripts don't fail on first run

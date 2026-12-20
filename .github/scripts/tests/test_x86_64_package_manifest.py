@@ -211,6 +211,15 @@ class X86PackageManifestTest(unittest.TestCase):
                 floating.append(line)
         self.assertEqual(floating, [], "requirement pins in requirements-x86_64.txt must be exact")
 
+    def test_staging_verifies_a_bundled_catboost_model(self) -> None:
+        """The x86-64 research profile gates a staged model like the Pi package."""
+        step = _staging_step()
+        self.assertIn(
+            'python -m src.model_provenance "${X86_PKG}/model/catboost_trading_model"',
+            step,
+        )
+        self.assertIn('if [[ -d "model/catboost_trading_model" ]]; then', step)
+
 
 if __name__ == "__main__":
     unittest.main()

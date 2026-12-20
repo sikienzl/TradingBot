@@ -186,6 +186,28 @@ class PiPackageManifestTest(unittest.TestCase):
                     f"{path} runs -m scripts.{module}, which is not staged",
                 )
 
+    def test_staging_verifies_a_bundled_catboost_model(self) -> None:
+        """A staged model must pass the provenance contract before it ships.
+
+        The repository bundles no model, so the copy is conditional; the gate
+        keeps a model that ``scripts/manage_model_release.py`` could never
+        promote out of the archive.
+        """
+        step = _staging_step()
+        self.assertIn(
+            'python -m src.model_provenance "${PKG}/model/catboost_trading_model"',
+            step,
+        )
+        self.assertIn('if [[ -d "model/catboost_trading_model" ]]; then', step)
+
+    def test_pi_release_script_gates_its_own_model_copy(self) -> None:
+        """The manual Pi release builder enforces the same contract."""
+        text = (ROOT / "scripts/create_pi_release.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 -m src.model_provenance model/catboost_trading_model",
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
