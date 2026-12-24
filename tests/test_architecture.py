@@ -117,6 +117,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "risk_state",
         "scorecard_gate",
         "scorecard_verdict_history",
+        "shared_safety_config",
         "simulation",
         "state_store",
         "task_status",
