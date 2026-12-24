@@ -383,6 +383,20 @@ Scheduled-task, capacity, and analytics gauges come from the same timer:
   artifact against `manifest.json`, so a release that was swapped, left dangling
   or edited in place is reported instead of assumed healthy. The exporter only
   reads the release tree, which keeps its `ProtectSystem=strict`.
+- Cluster shared safety store (`src.shared_safety_health`) exports
+  `trading_shared_safety_enabled`, and only when the deployment `.env` declares
+  the store enabled and its marker is readable also
+  `trading_shared_safety_store_up`, `trading_shared_safety_state_present`,
+  `trading_shared_safety_state_fresh`, `trading_shared_safety_kill_switch_active`,
+  `trading_shared_safety_pending_order` and
+  `trading_shared_safety_status_age_seconds`. The marker path comes from
+  `TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE` in `/etc/trading-health.env` and the
+  enabled flag from `TRADING_DEPLOYMENT_ENV_FILE`. The exporter only reads that
+  marker - it never contacts the store, so the path stays out of the unit's
+  `ReadWritePaths`. A host that does not run the shared store publishes `enabled 0`
+  and nothing else, so none of the four shared-safety alerts can fire there; a host
+  that declares it enabled but has no readable marker publishes `status_present 0`,
+  which is itself an alert rather than a silent gap.
 
 The health unit uses `/etc/trading-health.env`, not the bot's
 credential-bearing `.env`; copy `deploy/trading-health.env.example` there.
@@ -439,7 +453,21 @@ fallback alerts. A configured release root with no usable `active` release
 (`TradingModelReleaseMissing`, critical) and a live release whose artifacts no
 longer match their manifest checksums (`TradingModelReleaseArtifactMismatch`,
 critical) are the model release alerts - the second is the state where the bot is
-trading on a model the validated package no longer describes. An alerting path
+trading on a model the validated package no longer describes. The four cluster
+shared-safety alerts are a store this node declares enabled but cannot observe
+(`TradingSharedSafetyStoreUnavailable`, critical - no readable status marker, a
+store read older than five minutes, or a refused read; in live mode the bot blocks
+new orders while it holds), an authoritative shared risk state that is absent,
+corrupt or older than `TRADING_CLUSTER_SHARED_SAFETY_MAX_AGE_SECONDS`
+(`TradingSharedSafetyStateUnknown`, critical - seed or repair it, since a missing
+row is a seeding problem and not an outage), the cluster-wide kill switch engaged
+on every node at once (`TradingSharedKillSwitchActive`, critical, `for: 0m`), and a
+shared order reservation whose outcome stayed unrecorded for five minutes
+(`TradingSharedSafetyPendingOrder`, critical - reconcile the fills and release it,
+because the reservation is never expired automatically and a timeout must not
+permit a duplicate order). All four are guarded by
+`trading_shared_safety_enabled == 1`, so a single-host deployment never sees them.
+An alerting path
 that cannot deliver is reported by `TradingAlertRelayPreflightFailed`, critical.
 `tests/test_alert_rules.py`
 fails when one of those rules references a metric the exporter does not emit.

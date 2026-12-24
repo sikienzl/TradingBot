@@ -7,6 +7,81 @@ a version heading is assigned when a release is prepared.
 
 ### Added
 
+- Cluster-wide shared safety state for the CM5 cluster profile. The kill switch
+  and the risk guardrail counters were host-local, so a switch latched on one node
+  did not stop the other and each node kept its own daily-loss budget, loss streak
+  and hourly BUY budget - the P0 gap in `docs/ARCHITECTURE_AUDIT.md` section 4 and
+  section 6. `src/shared_safety_config.py` (layer 1) reads the opt-in settings,
+  `src/shared_safety_store.py` (layer 1) is the one store abstraction with two
+  backends, and `src/trading_safety_store.py` gains the fourth `safety_kill_switch_v1`
+  table and becomes the PostgreSQL backend. The backend is selected once and there
+  is **no fallback in either direction**: `LocalFileSafetyBackend` keeps the
+  host-local `TRADING_RISK_STATE_FILE`/`TRADING_KILL_SWITCH_FILE` pair for the
+  single-Pi and x86-64 profiles - now a compare-and-swap as well, with the file
+  mtime as the revision token, so two processes on one host can no longer both
+  append to the same hourly budget - while `PostgresSafetyBackend` stores the same
+  state in the safety schema of `TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL`.
+  `src/trading_safety_store.py` is imported lazily because it imports `psycopg` at
+  module scope and `psycopg` is not in `requirements-pi.txt`: a missing driver is a
+  store outage that blocks new orders, never a reason to use local files.
+  `src/risk_state.py` gains the in-flight order reservation, a revision-token
+  helper and a compare-and-swap write, and a malformed reservation fails the whole
+  document closed.
+- Every read is usable only when the snapshot is present, readable, fresher than
+  `TRADING_CLUSTER_SHARED_SAFETY_MAX_AGE_SECONDS` and free of an unresolved
+  reservation, and every mutation is a bounded compare-and-set on the risk revision;
+  running out of retries blocks the order instead of guessing. State and mode are
+  scoped by account, venue and mode, so a paper run can never move live risk state.
+  `preflight_order()` is the fail-closed checkpoint immediately before submission:
+  kill switch first (an unreadable switch counts as active), then the state, then
+  the entry guardrails, and only then a committed reservation. A denial reserves
+  nothing and an allowance is returned only after the reservation committed, so a
+  crash or a lost confirmation leaves a visible blocker rather than a free BUY slot.
+  `src/execution_service.py` and the entry loop run that checkpoint for live and
+  paper orders, `src/journal_guards.py`/`src/trade_journal.py` record the outcome,
+  and `src/bot_runtime.py` refuses live startup while the shared state is missing,
+  stale or unreadable; dry-run keeps running, records the reason and places no
+  orders. Risk guardrails and the switch still override every signal source.
+- `src/shared_safety_health.py` publishes a `src.task_status` marker at
+  `results/shared_safety/latest_status.env`, `scripts/check_live_staging_readiness.py`
+  probes eight shared-safety conditions, `scripts/export_operational_health.py`
+  exports the `trading_shared_safety_*` gauges from the marker only - it never
+  contacts the store, so the path stays out of the unit's `ReadWritePaths` - and
+  `deploy/trading-alerts.yml` adds `TradingSharedSafetyStoreUnavailable`,
+  `TradingSharedSafetyStateUnknown`, `TradingSharedKillSwitchActive` and
+  `TradingSharedSafetyPendingOrder`, all guarded by `trading_shared_safety_enabled`
+  so a single-host deployment never sees them.
+- `scripts/manage_shared_safety_store.py` is the operator CLI (`status`, `init`,
+  `seed`, `latch`, `clear`, `release-pending`). It never imports an execution module
+  and never contacts the exchange. `seed` copies a valid reconciled local
+  `RiskState` exactly once and refuses when the store already holds state, so it can
+  never replace live cluster state; `init` is one-way. `latch`, `clear` and
+  `release-pending` require a `--reason`, and the five mutating commands require
+  `--yes` when there is no terminal. On the local backend `init`, `clear` and
+  `status` explain the file to remove instead of pretending to manage a database.
+- Configuration and runbooks: `.env.example` and `.env.live.example` document the
+  seven `TRADING_CLUSTER_SHARED_SAFETY_*` keys as a commented opt-in block that
+  reuses the execution-lease URL instead of adding a second connection string,
+  `deploy/trading-operational-health.service` and
+  `deploy/trading-health.env.example` carry the read-only marker path, and
+  `docs/CONFIGURATION.md`, `docs/USAGE.md`, `docs/MONITORING.md`,
+  `docs/trading_safety_store.md`, `docs/CLUSTER_ARCHITECTURE.md` and
+  `docs/ARCHITECTURE_AUDIT.md` describe the ordering authority, the operator
+  runbook and the fail-closed rules.
+  Profiles affected: the CM5 cluster profile gains the shared store and the CLI,
+  which stay opt-in and require the execution lease; the single-Pi and x86-64
+  profiles keep the host-local files, gain only host-local compare-and-swap, and
+  import the coordinator without `psycopg`. **Nothing was deployed, installed or
+  enabled on a node in this work**: neither cluster node sets the feature, the
+  schema has not been created there, and the PostgreSQL-backed integration tests
+  stay skipped without a reachable database. Rollback is configuration-only - unset
+  `TRADING_CLUSTER_SHARED_SAFETY_ENABLED` on every node and each host is back on its
+  own files, with no automatic fallback in either direction.
+  Tests: `tests/test_shared_safety_store.py`, `tests/test_shared_safety_config.py`,
+  `tests/test_shared_safety_health.py`, `tests/test_risk_state.py`,
+  `tests/test_trading_bot_shared_safety.py`, `tests/test_manage_shared_safety_store.py`
+  plus extended execution-service, bot-runtime, readiness, exporter, alert-rule,
+  architecture, complexity, capability-inertness and cluster-release guards.
 - Market recorder watch for the host that has no monitoring. The inspected
   cluster node running `public-market-recorder.service` - the only Kraken
   WebSocket v2 source feeding the training snapshots - runs no Prometheus, no

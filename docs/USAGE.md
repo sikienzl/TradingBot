@@ -488,6 +488,56 @@ of model and signal decisions. Keep it and
 `TRADING_EXECUTION_LOCK_FILE` on persistent local storage with restrictive
 ownership; do not remove the lock file while the bot is running.
 
+### Cluster-wide shared safety state (CM5 profile, opt-in)
+
+The lease above decides which node may execute; it does not share the guardrail
+state. On the cluster profile you can additionally put the daily-loss budget, the
+loss streak, the hourly BUY budget, the re-entry cooldowns, the kill switch and the
+in-flight order record into the same PostgreSQL database, so latching the switch on
+one node stops the other and a paper run cannot move live state:
+
+```sh
+# Same environment as the bot service - the CLI reads the same settings.
+export TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true
+export TRADING_CLUSTER_EXECUTION_LEASE_ENABLED=true
+export TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL='postgresql://user@db.example:5432/trading'
+export TRADING_EXECUTION_ACCOUNT_ID=main
+
+.venv/bin/python -m scripts.manage_shared_safety_store.py status   # exit 0 only when healthy
+.venv/bin/python -m scripts.manage_shared_safety_store.py init     # create the schema once
+.venv/bin/python -m scripts.manage_shared_safety_store.py seed     # once, from local state
+.venv/bin/python -m scripts.manage_shared_safety_store.py latch --reason "operator halt"
+.venv/bin/python -m scripts/manage_shared_safety_store.py clear --reason "incident understood"
+.venv/bin/python -m scripts/manage_shared_safety_store.py release-pending --reason "reconciled, no fill"
+```
+
+Order of operations and the rules that matter:
+
+1. `init` creates the four `safety_*_v1` tables in
+   `TRADING_CLUSTER_SHARED_SAFETY_SCHEMA` (default `trading_safety`). It is
+   one-way: turning the feature off leaves the tables in place.
+2. `seed` copies the reconciled local `TRADING_RISK_STATE_FILE` into the store and
+   refuses if the store already holds state, so it can never replace live cluster
+   state. Seed before the first node starts with the feature enabled.
+3. `latch` is the cluster-wide equivalent of creating the kill-switch file, and it
+   overrides every signal source on every node. `clear` and `release-pending`
+   require a `--reason`; the three of them plus `init` and `seed` require `--yes`
+   when there is no terminal.
+4. `release-pending` only belongs to a reservation whose exchange outcome you have
+   reconciled. The reservation is never expired automatically, because a timeout
+   must not hand out a duplicate BUY slot.
+5. The CLI never contacts the exchange and never places an order. It is the
+   operator's hand on the shared state, nothing else.
+
+Fail-closed behaviour to expect: with `DRY_RUN=false` a node whose shared state is
+missing, stale or unreadable, or whose store is unreachable, refuses to start; a
+dry-run node keeps running and records the reason. If the store is lost while the
+bot runs, new orders are blocked instead of falling back to the local files, and
+the local kill switch stays an independent second switch. Roll back by unsetting
+`TRADING_CLUSTER_SHARED_SAFETY_ENABLED` on every node - each host is then back on
+its own files. See [Configuration](CONFIGURATION.md) and
+[Trading safety store](trading_safety_store.md).
+
 Live trade rows include exchange-reported fees when CCXT reports them in the
 quote currency or traded asset. A fee in another asset is preserved in
 `exchange_fees`, while net-PnL fields remain blank rather than being presented

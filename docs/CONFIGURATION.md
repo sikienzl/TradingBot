@@ -272,6 +272,59 @@ leaves this disabled and has no PostgreSQL requirement. Every cluster execution
 node must use the same reachable database; inability to acquire the lease blocks
 startup.
 
+### Cluster-wide shared safety state
+
+The CM5 cluster profile can move the same guardrail state into PostgreSQL so both
+nodes see one daily-loss budget, one loss streak, one hourly BUY budget, one
+persistent kill switch and one in-flight order record. `src.shared_safety_config`
+reads the settings, `src.shared_safety_store` is the backend abstraction
+(`LocalFileSafetyBackend` on a single host, `PostgresSafetyBackend` on the
+cluster) and `src.trading_safety_store` owns the tables. The single-Pi and local
+x86-64 profiles keep the host-local files above and never open a database
+connection.
+
+| Variable | Default | Description |
+|---|---|---|
+| `TRADING_CLUSTER_SHARED_SAFETY_ENABLED` | `false` | Opt-in switch. `true` requires `TRADING_CLUSTER_EXECUTION_LEASE_ENABLED=true`, the same `TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL` and a stable `TRADING_EXECUTION_ACCOUNT_ID`; the store reuses that URL and has no connection string of its own |
+| `TRADING_CLUSTER_SHARED_SAFETY_MODE` | the run mode | Scope selector `live`, `paper` or `simulation`. Paper and live state never share a row, so a paper run cannot move live risk state |
+| `TRADING_CLUSTER_SHARED_SAFETY_SCHEMA` | `trading_safety` | PostgreSQL schema holding `safety_orders_v1`, `safety_fills_v1`, `safety_risk_v1` and `safety_kill_switch_v1` |
+| `TRADING_CLUSTER_SHARED_SAFETY_MAX_AGE_SECONDS` | `300` | Maximum accepted age of the shared risk row. Older state is stale: new orders are blocked and, in live mode, startup is refused |
+| `TRADING_CLUSTER_SHARED_SAFETY_CONNECT_TIMEOUT_SECONDS` | `5` | Connect timeout for every store call |
+| `TRADING_CLUSTER_SHARED_SAFETY_CAS_RETRIES` | `3` | Retries for the compare-and-set write that keeps two nodes from overwriting each other |
+| `TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE` | `results/shared_safety/latest_status.env` | Marker the bot writes for monitoring; `scripts/export_operational_health.py` only reads it |
+
+Fail-closed in both directions, with no automatic fallback:
+
+- `DRY_RUN=false` refuses to start when the shared state is missing, stale or
+  unreadable, or when the store is unreachable. Dry-run keeps running, records
+  the reason, and places no orders.
+- If the store becomes unreachable later, the bot stops placing new orders
+  instead of falling back to the local files, and the local kill switch stays an
+  independent second switch that always vetoes.
+- Before every live order the bot re-reads the shared state and the shared kill
+  switch and reserves the in-flight order record; a rejected or stale preflight
+  means no order. Risk guardrails and the kill switch override every signal
+  source.
+
+Bring the store up once per cluster, then seed it from the reconciled local state
+of the node that already trades (`scripts/manage_shared_safety_store.py`, which
+never contacts the exchange):
+
+```bash
+.venv/bin/python -m scripts.manage_shared_safety_store.py status
+.venv/bin/python -m scripts.manage_shared_safety_store.py init
+.venv/bin/python -m scripts.manage_shared_safety_store.py seed
+# Latch or clear the shared switch from any node:
+.venv/bin/python -m scripts.manage_shared_safety_store.py latch --reason "operator halt"
+```
+
+`seed` copies a valid reconciled local `RiskState` exactly once and refuses when
+the store already holds state, so it can never replace live cluster state.
+`init` is one-way: disabling `TRADING_CLUSTER_SHARED_SAFETY_ENABLED` returns the
+bot to the local files and leaves the tables in place. See
+[Trading safety store](trading_safety_store.md) and
+[Cluster architecture](CLUSTER_ARCHITECTURE.md).
+
 ### Scorecard prerequisite for live trading
 
 `DRY_RUN=false` is additionally gated on the weekly Go/No-Go verdict. The bot
