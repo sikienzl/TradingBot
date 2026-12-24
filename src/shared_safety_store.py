@@ -27,11 +27,15 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Protocol
 
 from src.kill_switch import activate_kill_switch, kill_switch_active
-from src.risk_guardrails import GuardrailState, can_open_new_positions
+from src.risk_guardrails import (
+    BUY_BUDGET_WINDOW,
+    GuardrailState,
+    can_open_new_positions,
+)
 from src.risk_state import (
     RiskState,
     apply_risk_snapshot,
@@ -202,6 +206,10 @@ class LocalFileSafetyBackend:
         now_utc: datetime,
     ) -> SafetyStoreSnapshot:
         candidate = replace(state, pending_client_order_id=pending_client_order_id)
+        if not self._risk_file:
+            # Persistence is opt-in: an empty path means the operator disabled
+            # it, which is a no-op and never a store outage.
+            return _snapshot_from_state(candidate, 0)
         if not write_risk_state_cas(
             candidate, self._risk_file, expected_revision,
             now_utc=now_utc, logger=logger,
@@ -287,6 +295,9 @@ class PostgresSafetyBackend:
         except (TypeError, ValueError) as exc:
             raise SafetyStoreError(f"Shared risk state is invalid: {exc}") from exc
         state.revision = record.version
+        # A row that exists is persisted state: the same flag the file backend
+        # gets from ``read_risk_state``, so the startup log stays accurate.
+        state.restored = True
         return SafetyStoreSnapshot(
             state=state,
             revision=record.version,
@@ -427,6 +438,138 @@ class SharedSafetyCoordinator:
             f"Risk state changed {self._settings.cas_retries + 1} times in a row; "
             "new orders stay blocked"
         ) from last_conflict
+
+    # --- bot-facing bookkeeping -------------------------------------------------
+    #
+    # ``src.trading_bot`` keeps its risk counters in a :class:`RiskMirror` and
+    # reaches the store only through the methods below, so there is one place
+    # left where a counter changes and one place where the store is written.
+
+    def _mutation_base(self, state: RiskState, mirror: RiskMirror) -> RiskState:
+        """What a mirror-driven mutation starts from.
+
+        On the host-local profile the file is a projection of the mirror, so the
+        counters come from the mirror and the compare-and-swap token still
+        detects a second process on the same host. In shared mode the row is the
+        authority: seeding from the mirror would silently overwrite what another
+        node changed since the last read.
+        """
+        if self._settings.enabled:
+            return state
+        return apply_risk_snapshot(state, mirror.to_state())
+
+    def load_into_mirror(
+        self, mirror: RiskMirror, *, now_utc: datetime | None = None
+    ) -> SafetyStoreSnapshot:
+        """Restore the store into ``mirror``, refusing untrustworthy state."""
+        snapshot = self.restore(now_utc=now_utc)
+        mirror.apply(snapshot.state)
+        return snapshot
+
+    def persist_mirror(self, mirror: RiskMirror) -> SafetyStoreSnapshot:
+        """Write the mirror's counters back under compare-and-swap.
+
+        The mirror is re-synced from the row that was written, because in shared
+        mode the write may have kept counters the mirror never had.
+        """
+        snapshot = self.update(lambda state: self._mutation_base(state, mirror))
+        mirror.apply(snapshot.state)
+        return snapshot
+
+    def record_close_result(
+        self,
+        mirror: RiskMirror,
+        *,
+        consecutive_losses: int,
+        buy_pause_until_utc: datetime | None,
+    ) -> SafetyStoreSnapshot:
+        """Persist the loss streak a confirmed close produced.
+
+        Only the two counters a close result owns are written. The daily anchor
+        and the hourly BUY budget keep whatever the store says they are, so a
+        close on one node cannot roll back another node's budget.
+        """
+        def mutate(state: RiskState) -> RiskState:
+            return replace(
+                self._mutation_base(state, mirror),
+                consecutive_losses=max(0, int(consecutive_losses)),
+                buy_pause_until_utc=buy_pause_until_utc,
+            )
+
+        snapshot = self.update(mutate)
+        mirror.apply(snapshot.state)
+        return snapshot
+
+    def set_daily_anchor(
+        self,
+        mirror: RiskMirror,
+        portfolio_value: float,
+        *,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Claim the daily risk anchor for the current UTC day.
+
+        The anchor is the daily-loss budget, so two processes must not each
+        claim their own portfolio value: the first write wins and every later
+        one reloads the winner instead of overwriting it. Returns True only for
+        the process that actually set it.
+        """
+        now = now_utc or datetime.now(UTC)
+        today = now.date()
+        claimed = False
+
+        def mutate(state: RiskState) -> RiskState:
+            nonlocal claimed
+            base = self._mutation_base(state, mirror)
+            if base.anchor_date == today:
+                return base
+            claimed = True
+            return replace(
+                base, anchor_date=today, anchor_value=float(portfolio_value),
+                consecutive_losses=0, buy_pause_until_utc=None,
+            )
+
+        snapshot = self.update(mutate, now_utc=now)
+        mirror.apply(snapshot.state)
+        return claimed
+
+    def register_buy(
+        self, mirror: RiskMirror, *, now_utc: datetime | None = None
+    ) -> SafetyStoreSnapshot:
+        """Add one BUY to the hourly budget and persist it."""
+        now = now_utc or datetime.now(UTC)
+
+        def mutate(state: RiskState) -> RiskState:
+            base = self._mutation_base(state, mirror)
+            timestamps = list(base.buy_timestamps_utc or [])
+            timestamps.append(now)
+            cutoff = now - BUY_BUDGET_WINDOW
+            return replace(
+                base, buy_timestamps_utc=[ts for ts in timestamps if ts >= cutoff])
+
+        snapshot = self.update(mutate, now_utc=now)
+        mirror.apply(snapshot.state)
+        return snapshot
+
+    def register_sell(
+        self,
+        mirror: RiskMirror,
+        coin: str,
+        *,
+        now_utc: datetime | None = None,
+    ) -> SafetyStoreSnapshot:
+        """Record the last SELL of ``coin`` for the re-entry cooldown."""
+        now = now_utc or datetime.now(UTC)
+
+        def mutate(state: RiskState) -> RiskState:
+            base = self._mutation_base(state, mirror)
+            last_sell = dict(base.last_sell_timestamps_utc or {})
+            last_sell[str(coin).upper()] = now
+            return replace(base, last_sell_timestamps_utc=last_sell)
+
+        snapshot = self.update(mutate, now_utc=now)
+        mirror.apply(snapshot.state)
+        return snapshot
 
     def preflight_order(
         self,
@@ -637,6 +780,72 @@ class SharedSafetyCoordinator:
         if stale:
             return replace(snapshot, stale=True)
         return snapshot
+
+
+class RiskMirror:
+    """The bot's risk counters, held once and mirrored from the store.
+
+    ``src.trading_bot`` exposes these counters as attributes for existing
+    consumers (the AI-copilot snapshot, the re-entry cooldown and the entry
+    guardrails). Keeping them in one object instead of six bot attributes means
+    there is exactly one way for them to change: a store snapshot, or a mutation
+    that is written back through :meth:`SharedSafetyCoordinator.update`. In
+    shared mode the store is the authority and the mirror is only ever a view of
+    the snapshot it just read or wrote.
+    """
+
+    def __init__(self) -> None:
+        self.anchor_date: date | None = None
+        self.anchor_value: float = 0.0
+        self.consecutive_losses: int = 0
+        self.buy_pause_until_utc: datetime | None = None
+        self.buy_timestamps_utc: list[datetime] = []
+        self.last_sell_timestamps_utc: dict[str, datetime] = {}
+        #: True when the durable risk state exists but cannot be trusted.
+        self.unreadable: bool = False
+        #: True when a snapshot was loaded from the store instead of starting neutral.
+        self.restored: bool = False
+        #: Client order id of an authorised order the store has not resolved yet.
+        self.pending_client_order_id: str | None = None
+
+    @classmethod
+    def from_state(cls, state: RiskState) -> RiskMirror:
+        mirror = cls()
+        mirror.apply(state)
+        return mirror
+
+    def apply(self, state: RiskState) -> None:
+        """Replaces every counter with ``state``; never a partial update."""
+        self.anchor_date = state.anchor_date
+        self.anchor_value = state.anchor_value
+        self.consecutive_losses = state.consecutive_losses
+        self.buy_pause_until_utc = state.buy_pause_until_utc
+        self.buy_timestamps_utc = list(state.buy_timestamps_utc or [])
+        self.last_sell_timestamps_utc = dict(state.last_sell_timestamps_utc or {})
+        self.unreadable = state.unreadable
+        self.restored = state.restored
+        self.pending_client_order_id = state.pending_client_order_id
+
+    def to_state(self) -> RiskState:
+        """The mirror as a store snapshot, for a compare-and-swap write."""
+        return RiskState(
+            anchor_date=self.anchor_date,
+            anchor_value=self.anchor_value,
+            consecutive_losses=self.consecutive_losses,
+            buy_pause_until_utc=self.buy_pause_until_utc,
+            buy_timestamps_utc=list(self.buy_timestamps_utc),
+            last_sell_timestamps_utc=dict(self.last_sell_timestamps_utc),
+            pending_client_order_id=self.pending_client_order_id,
+        )
+
+    def guardrail_state(self) -> GuardrailState:
+        """The counters in the shape :func:`can_open_new_positions` evaluates."""
+        return GuardrailState(
+            buy_pause_until_utc=self.buy_pause_until_utc,
+            daily_anchor_value=self.anchor_value,
+            buy_timestamps_utc=self.buy_timestamps_utc,
+            risk_state_unreadable=self.unreadable,
+        )
 
 
 def _status_reason(

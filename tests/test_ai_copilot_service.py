@@ -824,12 +824,15 @@ def test_variant_resets_stale_month_counters(monkeypatch, tmp_path):
 
 def _make_bot(tmp_path):
     """A CryptoTradingBot instance with just the AI co-pilot collaborator state."""
+    from src.shared_safety_store import RiskMirror
     from src.trading_bot import CryptoTradingBot
 
     bot = CryptoTradingBot.__new__(CryptoTradingBot)
     bot.config = _make_config(tmp_path)
     bot.config.ai_copilot_state_file = str(tmp_path / "configured_state.json")
     bot.performance = _make_performance()
+    # The risk counters are mirror-backed, so a partial bot needs the mirror.
+    bot._risk_mirror = RiskMirror()
     bot.consecutive_losses = 0
     bot.iteration = 3
     bot.portfolio = _make_portfolio()

@@ -6,10 +6,13 @@ importing the full trading bot.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def _recent_sells_window(df: pd.DataFrame, window: int) -> pd.DataFrame | None:
@@ -237,6 +240,40 @@ def _compute_degraded_entry_sources(
         degraded_sources.add(str(source).lower())
 
     return degraded_sources
+
+
+def log_recent_pnl_guard_status(
+    state: dict[str, Any],
+    base_currency: str,
+    stale_after_hours: float,
+    *,
+    logger: logging.Logger = logger,
+) -> None:
+    """Log one recent-PnL guard state the way the bot entry gate reports it."""
+    active = bool(state.get('active', False))
+    journal_age = state.get('journal_age_hours')
+    freshness = (
+        'unknown' if journal_age is None
+        else 'stale' if state.get('journal_stale', False)
+        else 'fresh'
+    )
+    log = logger.warning if active else logger.info
+    log(
+        "Recent PnL guard %s: trades=%d, pnl=%.6f %s, pf=%.4f, "
+        "reason=%s, journal_age_hours=%s, journal_stale=%s, journal_freshness=%s, "
+        "stale_after_hours=%.1f, latest_closed_trade=%s",
+        'active' if active else 'inactive',
+        int(state.get('recent_trades', 0)),
+        float(state.get('recent_realized_pnl', 0.0)),
+        base_currency,
+        float(state.get('recent_profit_factor', 999.0)),
+        str(state.get('reason', 'n/a')),
+        f"{float(journal_age):.1f}" if journal_age is not None else "unknown",
+        bool(state.get('journal_stale', False)),
+        freshness,
+        stale_after_hours,
+        state.get('latest_closed_trade_at') or "unknown",
+    )
 
 
 def _compute_recent_pnl_guard_state(

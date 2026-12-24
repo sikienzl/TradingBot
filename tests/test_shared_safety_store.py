@@ -25,6 +25,7 @@ from src.shared_safety_config import (
 from src.shared_safety_store import (
     KillSwitchSnapshot,
     LocalFileSafetyBackend,
+    RiskMirror,
     SafetyStateStale,
     SafetyStoreConflict,
     SafetyStoreError,
@@ -86,8 +87,10 @@ def _snapshot(
     updated_utc: datetime | None | object = _UNSET,
     unreadable: bool = False,
 ) -> SafetyStoreSnapshot:
-    loaded = RiskState() if state is None else state
     stamp = NOW if updated_utc is _UNSET else updated_utc
+    # A real backend - file or row - only reports a stamp when durable state
+    # existed, and such a snapshot is always "restored" for the startup log.
+    loaded = replace(RiskState() if state is None else state, restored=stamp is not None)
     return SafetyStoreSnapshot(
         state=loaded,
         revision=revision,
@@ -909,3 +912,259 @@ def test_active_kill_switch_wins_the_status_reason(tmp_path):
 
     assert status.kill_switch_active == 1
     assert status.reason == "kill switch active: operator latch"
+
+
+# ---------------------------------------------------------------------------
+# RiskMirror and the bot-facing coordinator methods
+# ---------------------------------------------------------------------------
+def test_risk_mirror_round_trips_every_counter():
+    state = RiskState(
+        anchor_date=NOW.date(),
+        anchor_value=123.45,
+        consecutive_losses=3,
+        buy_pause_until_utc=NOW + timedelta(minutes=5),
+        buy_timestamps_utc=[NOW - timedelta(minutes=2)],
+        last_sell_timestamps_utc={"BTC": NOW - timedelta(minutes=9)},
+        unreadable=False,
+        restored=True,
+        pending_client_order_id="cid-9",
+    )
+
+    mirror = RiskMirror.from_state(state)
+    restored = mirror.to_state()
+
+    assert restored.anchor_date == NOW.date()
+    assert restored.anchor_value == pytest.approx(123.45)
+    assert restored.consecutive_losses == 3
+    assert restored.buy_pause_until_utc == NOW + timedelta(minutes=5)
+    assert restored.buy_timestamps_utc == [NOW - timedelta(minutes=2)]
+    assert restored.last_sell_timestamps_utc == {"BTC": NOW - timedelta(minutes=9)}
+    assert restored.pending_client_order_id == "cid-9"
+    # ``unreadable``/``restored`` are process-local flags, never durable fields.
+    assert restored.unreadable is False
+    assert restored.restored is False
+
+
+def test_risk_mirror_guardrail_state_matches_the_counters():
+    mirror = RiskMirror.from_state(RiskState(
+        anchor_value=200.0,
+        buy_pause_until_utc=NOW + timedelta(minutes=1),
+        buy_timestamps_utc=[NOW],
+        unreadable=True,
+    ))
+
+    guardrail = mirror.guardrail_state()
+
+    assert guardrail.daily_anchor_value == 200.0
+    assert guardrail.buy_pause_until_utc == NOW + timedelta(minutes=1)
+    assert guardrail.buy_timestamps_utc == [NOW]
+    assert guardrail.risk_state_unreadable is True
+
+
+def test_load_into_mirror_replaces_stale_local_counters(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(
+            anchor_date=NOW.date(), anchor_value=99.0, consecutive_losses=2))),
+        _settings(str(tmp_path)),
+    )
+    mirror = RiskMirror()
+    mirror.consecutive_losses = 7
+
+    snapshot = coordinator.load_into_mirror(mirror, now_utc=NOW)
+
+    assert snapshot.revision == 7
+    assert mirror.consecutive_losses == 2
+    assert mirror.anchor_value == pytest.approx(99.0)
+    assert mirror.restored is True
+
+
+def test_load_into_mirror_refuses_unusable_state(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(read_error=SafetyStoreUnavailable("connection refused")),
+        _settings(str(tmp_path)),
+    )
+
+    with pytest.raises(SafetyStoreUnavailable):
+        coordinator.load_into_mirror(RiskMirror())
+
+
+def test_stale_shared_state_blocks_a_live_restore_but_not_a_dry_run(tmp_path):
+    backend = FakeBackend(snapshot=_snapshot(updated_utc=NOW - timedelta(hours=2)))
+    live = _coordinator(backend, _settings(str(tmp_path)))
+    with pytest.raises(SafetyStateStale):
+        live.load_into_mirror(RiskMirror(), now_utc=NOW)
+
+    paper = _coordinator(backend, _settings(str(tmp_path)), dry_run=True)
+    snapshot = paper.load_into_mirror(RiskMirror(), now_utc=NOW)
+    assert snapshot.stale is True
+
+
+def test_persist_mirror_writes_the_local_mirror_counters(tmp_path):
+    settings = _settings(str(tmp_path), enabled=False)
+    backend = FakeBackend()
+    coordinator = _coordinator(backend, settings)
+    mirror = RiskMirror()
+    mirror.anchor_value = 150.0
+    mirror.consecutive_losses = 4
+
+    snapshot = coordinator.persist_mirror(mirror)
+
+    assert snapshot.revision == backend.snapshot.revision
+    written = backend.writes[-1][0]
+    assert written.anchor_value == pytest.approx(150.0)
+    assert written.consecutive_losses == 4
+
+
+def test_shared_mode_ignores_a_stale_mirror_instead_of_overwriting_the_row(tmp_path):
+    """Another node may have spent the budget since this node last read it."""
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(
+            anchor_value=500.0, consecutive_losses=1,
+            buy_timestamps_utc=[NOW - timedelta(minutes=3)]))),
+        _settings(str(tmp_path)),
+    )
+    mirror = RiskMirror()
+    mirror.anchor_value = 1.0
+    mirror.consecutive_losses = 9
+
+    snapshot = coordinator.persist_mirror(mirror)
+
+    assert snapshot.state.anchor_value == pytest.approx(500.0)
+    assert snapshot.state.consecutive_losses == 1
+    assert snapshot.state.buy_timestamps_utc == [NOW - timedelta(minutes=3)]
+    # The mirror becomes a view of the row, not the other way round.
+    assert mirror.anchor_value == pytest.approx(500.0)
+    assert mirror.consecutive_losses == 1
+
+
+def test_set_daily_anchor_lets_only_the_first_writer_claim_it(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+    first = RiskMirror()
+    second = RiskMirror()
+    second.consecutive_losses = 5
+
+    assert coordinator.set_daily_anchor(first, 100.0, now_utc=NOW) is True
+    assert coordinator.set_daily_anchor(second, 42.0, now_utc=NOW) is False
+
+    assert first.anchor_date == NOW.date()
+    assert second.anchor_date == NOW.date()
+    assert second.anchor_value == pytest.approx(100.0)
+    assert second.consecutive_losses == 0
+
+
+def test_set_daily_anchor_is_a_no_op_for_the_same_utc_day(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(
+            anchor_date=NOW.date(), anchor_value=100.0))),
+        _settings(str(tmp_path)),
+    )
+    mirror = RiskMirror.from_state(RiskState(
+        anchor_date=NOW.date(), anchor_value=100.0))
+
+    claimed = coordinator.set_daily_anchor(mirror, 77.0, now_utc=NOW)
+
+    assert claimed is False
+    assert mirror.anchor_value == pytest.approx(100.0)
+
+
+def test_register_buy_extends_the_hourly_budget_in_the_store(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+    mirror = RiskMirror()
+
+    coordinator.register_buy(mirror, now_utc=NOW)
+    coordinator.register_buy(mirror, now_utc=NOW + timedelta(minutes=1))
+
+    assert len(mirror.buy_timestamps_utc) == 2
+    stored = coordinator.refresh(require_fresh=False).state
+    assert stored.buy_timestamps_utc == [NOW, NOW + timedelta(minutes=1)]
+
+
+def test_register_buy_drops_timestamps_outside_the_budget_window(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(
+            buy_timestamps_utc=[NOW - timedelta(hours=3)]))),
+        _settings(str(tmp_path)),
+    )
+    mirror = RiskMirror()
+
+    coordinator.register_buy(mirror, now_utc=NOW)
+
+    assert mirror.buy_timestamps_utc == [NOW]
+
+
+def test_register_sell_records_the_coin_for_the_reentry_cooldown(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+    mirror = RiskMirror()
+
+    coordinator.register_sell(mirror, "btc", now_utc=NOW)
+
+    assert mirror.last_sell_timestamps_utc == {"BTC": NOW}
+    stored = coordinator.refresh(require_fresh=False).state
+    assert stored.last_sell_timestamps_utc == {"BTC": NOW}
+
+
+def test_record_close_result_writes_only_the_loss_streak(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(
+            anchor_value=500.0, buy_timestamps_utc=[NOW - timedelta(minutes=1)]))),
+        _settings(str(tmp_path)),
+    )
+    mirror = RiskMirror()
+    mirror.anchor_value = 1.0
+
+    coordinator.record_close_result(
+        mirror,
+        consecutive_losses=2,
+        buy_pause_until_utc=NOW + timedelta(minutes=3),
+    )
+
+    assert mirror.consecutive_losses == 2
+    assert mirror.buy_pause_until_utc == NOW + timedelta(minutes=3)
+    # A close on one node must not roll back another node's budget.
+    assert mirror.anchor_value == pytest.approx(500.0)
+    assert mirror.buy_timestamps_utc == [NOW - timedelta(minutes=1)]
+
+
+def test_persist_mirror_survives_a_concurrent_writer(tmp_path):
+    """The first compare-and-swap loses, the retry re-reads the row and wins."""
+
+    class _RacingBackend(FakeBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self._raced = False
+
+        def read_risk(self) -> SafetyStoreSnapshot:
+            snapshot = super().read_risk()
+            if not self._raced:
+                self._raced = True
+                self.snapshot = _snapshot(
+                    replace(self.snapshot.state, consecutive_losses=1),
+                    self.snapshot.revision + 1,
+                )
+            return snapshot
+
+    backend = _RacingBackend()
+    coordinator = _coordinator(backend, _settings(str(tmp_path), cas_retries=1))
+    mirror = RiskMirror()
+
+    snapshot = coordinator.persist_mirror(mirror)
+
+    assert snapshot.revision == backend.snapshot.revision
+    assert len(backend.writes) == 1
+    assert mirror.consecutive_losses == 1
+
+
+def test_persist_mirror_gives_up_after_the_retry_limit(tmp_path):
+    class _AlwaysConflict(FakeBackend):
+        def read_risk(self) -> SafetyStoreSnapshot:
+            snapshot = super().read_risk()
+            self.snapshot = _snapshot(snapshot.state, snapshot.revision + 1)
+            return snapshot
+
+    backend = _AlwaysConflict()
+    coordinator = _coordinator(backend, _settings(str(tmp_path), cas_retries=1))
+
+    with pytest.raises(SafetyStoreConflict):
+        coordinator.persist_mirror(RiskMirror())
+
+    assert backend.writes == []
