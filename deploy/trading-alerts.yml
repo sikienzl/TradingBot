@@ -343,6 +343,42 @@ groups:
           summary: "Active model release artifacts do not match their manifest"
           description: "A shipped CPU or Hailo artifact was replaced, truncated, or edited after promotion, so the checksums in the release manifest no longer describe what the bot loads. Roll back to the last known-good release."
 
+      - alert: TradingSharedSafetyStoreUnavailable
+        expr: trading_shared_safety_enabled == 1 and (trading_shared_safety_status_present == 0 or trading_shared_safety_status_age_seconds > 300 or trading_shared_safety_store_up == 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cluster-wide shared safety store is not observable"
+          description: "This node declares TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true but cannot report a fresh answer from the shared store: the bot published no status marker, its last store read is over five minutes old, or the store itself refused. In live mode the bot blocks new orders while this holds; on a shared store there is no host-local fallback risk state to fall back to."
+
+      - alert: TradingSharedSafetyStateUnknown
+        expr: trading_shared_safety_enabled == 1 and (trading_shared_safety_state_present == 0 or trading_shared_safety_state_fresh == 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shared risk state is missing, unreadable, or stale"
+          description: "The shared store answered but the authoritative risk state for this account and mode is absent, corrupt, or older than TRADING_CLUSTER_SHARED_SAFETY_MAX_AGE_SECONDS, so daily loss limits and the consecutive-loss pause cannot be enforced across nodes. Seed or repair it with scripts/manage_shared_safety_store.py; a missing row is a seeding problem, not an outage."
+
+      - alert: TradingSharedKillSwitchActive
+        expr: trading_shared_safety_enabled == 1 and trading_shared_safety_kill_switch_active == 1
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cluster-wide kill switch is engaged"
+          description: "Every node authorising orders for this account is blocked by the shared kill switch, not only the node that set it. Clear it deliberately with scripts/manage_shared_safety_store.py clear after the incident is understood; the shared switch overrides every signal source."
+
+      - alert: TradingSharedSafetyPendingOrder
+        expr: trading_shared_safety_enabled == 1 and trading_shared_safety_pending_order == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shared safety holds an unresolved order reservation"
+          description: "An order was authorised in the shared store and its outcome has not been recorded for five minutes, so an exchange call may have been made without a journalled result. Reconcile the fills and release the reservation with scripts/manage_shared_safety_store.py release-pending; the reservation is never expired automatically, because a timeout must not permit a duplicate order."
+
       - alert: TradingAlertRelayPreflightFailed
         expr: trading_task_last_exit_code{task="alert_relay_preflight"} != 0
         for: 30m
