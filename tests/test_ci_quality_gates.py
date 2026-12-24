@@ -329,6 +329,14 @@ def test_dependency_versions_remain_pinned_and_audited() -> None:
 
     audit_step = _step_block("Audit locked dependencies")
     assert "pip-audit" in audit_step
+    # The audit stays blocking: the only permitted exception is the single
+    # pillow CVE that has no fixed release, so a new finding still fails.
+    assert "--ignore-vuln CVE-2026-137940" in audit_step, (
+        "the pillow audit exception must stay scoped to its one CVE id"
+    )
+    assert audit_step.count("--ignore-vuln") == 1, (
+        "only the documented pillow CVE may be ignored by the audit gate"
+    )
 
 
 def test_ci_checks_commit_messages_and_pull_request_text() -> None:

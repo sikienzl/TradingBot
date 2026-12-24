@@ -111,6 +111,17 @@ a version heading is assigned when a release is prepared.
 
 ### Changed
 
+- The dependency audit gate stays blocking but carries one documented,
+  single-id exception. `pip-audit` reports `CVE-2026-137940` against
+  `pillow 13.0.0`, which enters the locked development environment transitively
+  through `catboost -> matplotlib`. Pillow 13.0.0 is the newest published
+  release, so no fix version exists to bump to, and the package is a plotting
+  dependency that is never on the order, risk or inference path and ships in no
+  release archive. The "Audit locked dependencies" step now passes
+  `--ignore-vuln CVE-2026-137940`, scoped to that one identifier so every other
+  finding still fails the build; `tests/test_ci_quality_gates.py` pins that the
+  step ignores exactly that one id. Drop the flag as soon as a fixed pillow is
+  released.
 - Documentation and environment templates now match the news decision helper
   that shipped in v1.0.28. `src/bot_config.py` reads six `NEWS_VETO_*` variables
   and `scripts/fetch_research_signal.py` reads six `RESEARCH_*` producer
