@@ -485,3 +485,37 @@ def test_real_postgres_concurrent_risk_cas_and_duplicate_fills(postgres_store):
         orders = list(pool.map(record, (1, 2)))
     assert orders[0] == orders[1]
     assert orders[0].filled_quantity == 1
+
+
+def test_missing_tables_names_only_the_absent_tables_in_creation_order():
+    store, conn = fake_store([("safety_risk_v1",)])
+
+    assert store.missing_tables() == [
+        "safety_orders_v1",
+        "safety_fills_v1",
+        "safety_kill_switch_v1",
+    ]
+    query, params = conn.cur.calls[0]
+    assert "pg_catalog.pg_tables" in query
+    assert params == (
+        [
+            "safety_orders_v1",
+            "safety_fills_v1",
+            "safety_risk_v1",
+            "safety_kill_switch_v1",
+        ],
+    )
+    assert conn.events == ["begin", "commit", "close"]
+
+
+def test_missing_tables_never_creates_anything():
+    present = [
+        ("safety_orders_v1",),
+        ("safety_fills_v1",),
+        ("safety_risk_v1",),
+        ("safety_kill_switch_v1",),
+    ]
+    store, conn = fake_store(present)
+
+    assert store.missing_tables() == []
+    assert not any("create" in query.lower() for query, _ in conn.cur.calls)

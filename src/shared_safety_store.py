@@ -74,6 +74,15 @@ class SafetyStateStale(SafetyStoreError):
     """The stored state exists but is too old to authorise an order."""
 
 
+class SafetyStateMissing(SafetyStoreError):
+    """The scope has no stored state at all.
+
+    A separate type because the operator action differs: an absent row is seeded
+    with the management command, while an unreadable row has to be repaired. The
+    preflight still blocks both, so this only sharpens the reporting.
+    """
+
+
 @dataclass(frozen=True)
 class SafetyStoreSnapshot:
     """One authoritative risk snapshot plus the store metadata around it."""
@@ -163,7 +172,7 @@ def _dry_run_from(source: Mapping[str, str]) -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def _snapshot_age_seconds(
+def snapshot_age_seconds(
     snapshot: SafetyStoreSnapshot, now_utc: datetime | None = None
 ) -> float | None:
     """Age of the snapshot per the store's own timestamp, ``None`` if unknown.
@@ -284,7 +293,7 @@ class PostgresSafetyBackend:
         try:
             record = self._store.load_risk(self._scope)
         except self._module.NotFound as exc:
-            raise SafetyStoreError(
+            raise SafetyStateMissing(
                 "Shared risk state row is missing; seed it with "
                 "scripts/manage_shared_safety_store.py"
             ) from exc
@@ -350,6 +359,13 @@ class PostgresSafetyBackend:
                 f"Shared kill switch could not be latched: {exc}"
             ) from exc
 
+    def schema_missing_tables(self) -> list[str]:
+        """Safety tables the connected schema does not have, ``[]`` when ready."""
+        try:
+            return list(self._store.missing_tables())
+        except self._module.DatabaseError as exc:
+            raise SafetyStoreUnavailable(str(exc)) from exc
+
 
 class SharedSafetyCoordinator:
     """Single entry point for safety state on any profile."""
@@ -409,6 +425,25 @@ class SharedSafetyCoordinator:
                     f"Shared risk state is older than "
                     f"{self._settings.max_state_age_seconds}s"
                 )
+        return snapshot
+
+    def read_snapshot(
+        self,
+        *,
+        require_fresh: bool = True,
+        now_utc: datetime | None = None,
+    ) -> SafetyStoreSnapshot:
+        """The stored snapshot with staleness applied, without content checks.
+
+        :meth:`refresh` is the authorising read and refuses an untrustworthy
+        snapshot, which is the right answer for an order but a useless one for
+        monitoring: the readiness report and the health marker have to say *why*
+        the state is unusable, so they read the snapshot itself and report
+        ``unreadable`` instead of only seeing an exception.
+        """
+        snapshot = self._backend.read_risk()
+        if require_fresh:
+            snapshot = self._apply_staleness(snapshot, now_utc=now_utc)
         return snapshot
 
     def update(
@@ -606,7 +641,7 @@ class SharedSafetyCoordinator:
             return self._denied(f"Unknown order action {action!r}", None)
         if not str(client_order_id or "").strip():
             return self._denied("Order requires a client order id", None)
-        switch = self._kill_switch_snapshot()
+        switch = self.kill_switch_snapshot()
         if switch.active or not switch.readable:
             return self._denied(
                 f"Kill switch active ({switch.reason or 'reason unknown'})", None)
@@ -733,9 +768,15 @@ class SharedSafetyCoordinator:
 
     def kill_switch_active(self) -> bool:
         """True when the switch is latched *or* its state cannot be established."""
-        return self._kill_switch_snapshot().active
+        return self.kill_switch_snapshot().active
 
-    def _kill_switch_snapshot(self) -> KillSwitchSnapshot:
+    def kill_switch_snapshot(self) -> KillSwitchSnapshot:
+        """The effective switch, with ``readable`` False when the store failed.
+
+        Public because the readiness report has to distinguish "the switch is
+        clear" from "the switch could not be read", which the preflight treats
+        identically but an operator must not.
+        """
         try:
             return self._backend.read_kill_switch()
         except SafetyStoreError as exc:
@@ -753,6 +794,39 @@ class SharedSafetyCoordinator:
         self._backend.activate_kill_switch(
             str(reason or "unspecified"), now_utc=now_utc or datetime.now(UTC))
 
+    def store_reachable(self) -> tuple[bool, str]:
+        """Whether the store answers a read at all, without trusting the content.
+
+        The readiness report needs the reachability of the store separated from
+        the state of the row: "the safety schema is not there" and "the risk row
+        is stale" are different operator actions, and a preflight that only ever
+        reports a blocked order hides that difference. Never raises.
+        """
+        if not self._settings.enabled:
+            return True, "shared safety disabled"
+        try:
+            self._backend.read_kill_switch()
+        except SafetyStoreError as exc:
+            return False, str(exc)
+        return True, "shared store reachable"
+
+    def schema_ready(self) -> tuple[bool, str]:
+        """Whether the durable tables behind the store exist. Never raises.
+
+        Only a backend with a schema answers; the host-local file backend has
+        nothing to create and is reported as ready.
+        """
+        probe = getattr(self._backend, "schema_missing_tables", None)
+        if probe is None:
+            return True, "backend needs no schema"
+        try:
+            missing = list(probe())
+        except SafetyStoreError as exc:
+            return False, str(exc)
+        if missing:
+            return False, "missing table(s): " + ", ".join(missing)
+        return True, "safety schema present"
+
     def status(self, *, now_utc: datetime | None = None) -> SharedSafetyStatus:
         """Best-effort operational snapshot; never raises."""
         now = now_utc or datetime.now(UTC)
@@ -761,15 +835,22 @@ class SharedSafetyCoordinator:
                 enabled=0, store_up=0, status_present=0, state_present=0,
                 state_fresh=0, kill_switch_active=int(self.kill_switch_active()),
                 pending_order=0, checked_at=now, reason="shared safety disabled")
-        switch = self._kill_switch_snapshot()
+        switch = self.kill_switch_snapshot()
         try:
-            snapshot = self.refresh(require_fresh=False, now_utc=now)
+            snapshot = self.read_snapshot(now_utc=now)
+        except SafetyStateMissing as exc:
+            # The store answered, only the scope has no row yet: the store is up
+            # and the operator has to seed it, which is a different finding from
+            # an outage and must not look like one in monitoring.
+            return SharedSafetyStatus(
+                enabled=1, store_up=1, status_present=1, state_present=0,
+                state_fresh=0, kill_switch_active=int(switch.active),
+                pending_order=0, checked_at=now, reason=str(exc))
         except SafetyStoreError as exc:
             return SharedSafetyStatus(
                 enabled=1, store_up=0, status_present=1, state_present=0,
                 state_fresh=0, kill_switch_active=int(switch.active),
                 pending_order=0, checked_at=now, reason=str(exc))
-        snapshot = self._apply_staleness(snapshot, now_utc=now)
         reason = _status_reason(snapshot, switch)
         return SharedSafetyStatus(
             enabled=1, store_up=1, status_present=1,
@@ -787,7 +868,7 @@ class SharedSafetyCoordinator:
         """Mark a snapshot stale. Only meaningful for the shared backend."""
         if not self._enforce_freshness:
             return snapshot
-        age = _snapshot_age_seconds(snapshot, now_utc=now_utc)
+        age = snapshot_age_seconds(snapshot, now_utc=now_utc)
         stale = age is None or age > self._settings.max_state_age_seconds
         if stale:
             return replace(snapshot, stale=True)

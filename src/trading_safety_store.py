@@ -186,6 +186,16 @@ _DDL = (
     )""",
 )
 
+#: Tables :meth:`TradingSafetyStore.initialize` owns, in creation order. The
+#: readiness report reads this list to say *which* table is absent instead of
+#: only reporting that the store is unusable.
+_TABLES = (
+    "safety_orders_v1",
+    "safety_fills_v1",
+    "safety_risk_v1",
+    "safety_kill_switch_v1",
+)
+
 _COLUMNS = "client_id, symbol, side, quantity, limit_price, status, exchange_id, filled_quantity, version"
 _KILL_COLUMNS = "active, reason, updated_utc"
 _KILL_WHERE = "account = %s AND mode = %s AND venue = %s"
@@ -237,6 +247,22 @@ class TradingSafetyStore:
         with self._transaction() as cur:
             for statement in _DDL:
                 cur.execute(statement)
+
+    def missing_tables(self) -> list[str]:
+        """Safety tables absent from the connected schema, in creation order.
+
+        Read-only and never creating anything: the bot must not silently
+        initialize an absent shared risk row, so a missing table is reported to
+        the operator, who runs the explicit management command instead.
+        """
+        with self._transaction() as cur:
+            cur.execute(
+                "SELECT tablename FROM pg_catalog.pg_tables "
+                "WHERE schemaname = current_schema() AND tablename = ANY(%s)",
+                (list(_TABLES),),
+            )
+            found = {str(row[0]) for row in cur.fetchall()}
+        return [name for name in _TABLES if name not in found]
 
     def create_intent(self, scope: Scope, intent: OrderIntent) -> Order:
         with self._transaction() as cur:

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import src.live_staging_readiness as readiness
+from src.risk_state import RiskState
+from src.shared_safety_config import SharedSafetySettings
+from src.shared_safety_store import (
+    KillSwitchSnapshot,
+    SafetyStateMissing,
+    SafetyStoreSnapshot,
+    SafetyStoreUnavailable,
+)
 
 
 def test_live_configuration_requires_live_mode_credentials_and_clear_kill_switch(monkeypatch, tmp_path):
@@ -276,3 +285,314 @@ def test_market_data_accepts_fresh_files(monkeypatch, tmp_path):
 
     assert checks["market_data_configured"].passed is True
     assert checks["market_data_fresh"].passed is True
+
+
+# ---------------------------------------------------------------------------
+# Cluster shared safety store
+# ---------------------------------------------------------------------------
+def _shared_env(monkeypatch, tmp_path):
+    """A valid shared-safety environment: lease plus account scope."""
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("EXCHANGE_NAME", "kraken")
+    monkeypatch.setenv("TRADING_KILL_SWITCH_FILE", str(tmp_path / "kill-switch"))
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(tmp_path / "risk-state.json"))
+    monkeypatch.setenv("TRADING_CLUSTER_EXECUTION_LEASE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL",
+        "postgresql://user@db.example:5432/trading",
+    )
+    monkeypatch.setenv("TRADING_EXECUTION_ACCOUNT_ID", "acct-1")
+    monkeypatch.setenv("TRADING_CLUSTER_SHARED_SAFETY_ENABLED", "true")
+
+
+class _CoordinatorStub:
+    """A coordinator whose probes and state read are scripted per test."""
+
+    def __init__(
+        self,
+        settings,
+        *,
+        reachable=(True, "shared store reachable"),
+        schema=(True, "safety schema present"),
+        snapshot=None,
+        read_error=None,
+        kill=None,
+    ) -> None:
+        self._settings = settings
+        self._reachable = reachable
+        self._schema = schema
+        self._snapshot = snapshot
+        self._read_error = read_error
+        self._kill = kill
+
+    @property
+    def settings(self):
+        return self._settings
+
+    def store_reachable(self):
+        return self._reachable
+
+    def schema_ready(self):
+        return self._schema
+
+    def read_snapshot(self):
+        if self._read_error is not None:
+            raise self._read_error
+        return self._snapshot
+
+    def kill_switch_snapshot(self):
+        if self._kill is not None:
+            return self._kill
+        return KillSwitchSnapshot(False, "", None, True)
+
+
+def _settings(tmp_path, **overrides):
+    values = {
+        "enabled": True,
+        "database_url": "postgresql://user@db.example:5432/trading",
+        "account_id": "acct-1",
+        "venue": "kraken",
+        "mode": "live",
+        "schema": "trading_safety",
+        "max_state_age_seconds": 300,
+        "connect_timeout_seconds": 5.0,
+        "cas_retries": 3,
+        "health_file": str(tmp_path / "shared_safety/latest_status.env"),
+        "risk_state_file": str(tmp_path / "risk-state.json"),
+        "kill_switch_file": str(tmp_path / "kill-switch"),
+    }
+    values.update(overrides)
+    return SharedSafetySettings(**values)
+
+
+def _snapshot(*, age_seconds=10.0, revision=4, unreadable=False, pending=None):
+    updated = datetime.now(UTC) - timedelta(seconds=age_seconds)
+    state = replace(
+        RiskState(updated_utc=updated, restored=True, revision=revision),
+        pending_client_order_id=pending,
+    )
+    return SafetyStoreSnapshot(
+        state=state,
+        revision=revision,
+        updated_utc=updated,
+        pending_client_order_id=pending,
+        unreadable=unreadable,
+    )
+
+
+def _patch_shared(monkeypatch, coordinator):
+    monkeypatch.setattr(
+        readiness, "build_shared_safety_coordinator", lambda config: coordinator
+    )
+
+
+def test_shared_safety_disabled_adds_no_shared_checks(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRADING_CLUSTER_SHARED_SAFETY_ENABLED", raising=False)
+
+    assert readiness.check_shared_safety() == []
+
+
+def test_disabled_shared_safety_keeps_the_local_risk_checks(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADING_RISK_STATE_FILE", str(tmp_path / "risk-state.json"))
+    monkeypatch.delenv("TRADING_CLUSTER_SHARED_SAFETY_ENABLED", raising=False)
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+
+    assert "risk_state_file_exists" in checks
+    assert "risk_state_age" in checks
+    assert "shared_safety_configured" not in checks
+
+
+def test_shared_safety_clear_when_store_and_state_are_usable(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(monkeypatch, _CoordinatorStub(_settings(tmp_path),
+                                               snapshot=_snapshot()))
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert set(checks) == set(readiness._SHARED_SAFETY_CHECK_NAMES)
+    assert all(check.passed for check in checks.values())
+    assert "account=acct-1" in checks["shared_safety_configured"].detail
+
+
+def test_shared_safety_replaces_the_local_risk_checks(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(monkeypatch, _CoordinatorStub(_settings(tmp_path),
+                                               snapshot=_snapshot()))
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+
+    # The local snapshot is intentionally unused in shared mode, so a cluster
+    # process is never failed over a file it deliberately does not maintain.
+    assert "risk_state_file_exists" not in checks
+    assert "risk_state_age" not in checks
+    assert "shared_safety_configured" not in checks
+
+
+def test_invalid_shared_safety_configuration_fails_every_shared_check(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADING_CLUSTER_SHARED_SAFETY_ENABLED", "true")
+    # The lease is the required companion of a shared store and is absent here.
+    monkeypatch.delenv("TRADING_CLUSTER_EXECUTION_LEASE_ENABLED", raising=False)
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert set(checks) == set(readiness._SHARED_SAFETY_CHECK_NAMES)
+    assert all(check.passed is False for check in checks.values())
+    assert "lease" in checks["shared_safety_configured"].detail
+    assert checks["shared_kill_switch_clear"].detail.startswith("not evaluated:")
+
+
+def test_invalid_shared_configuration_hides_the_local_risk_checks(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADING_CLUSTER_SHARED_SAFETY_ENABLED", "true")
+    monkeypatch.delenv("TRADING_CLUSTER_EXECUTION_LEASE_ENABLED", raising=False)
+    monkeypatch.setattr(
+        readiness,
+        "resolve_reconciliation_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+
+    checks = {check.name: check for check in readiness.check_configuration()}
+
+    # The operator asked for a shared store, so the local file is not the risk
+    # state and must not be presented as one.
+    assert "risk_state_readable" not in checks
+    assert readiness.shared_safety_enabled() is True
+
+
+def test_unreachable_shared_store_fails_readiness(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(
+        monkeypatch,
+        _CoordinatorStub(
+            _settings(tmp_path),
+            reachable=(False, "connection refused"),
+            schema=(False, "connection refused"),
+            read_error=SafetyStoreUnavailable("connection refused"),
+        ),
+    )
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_reachable"].passed is False
+    assert checks["shared_safety_schema_ready"].passed is False
+    assert checks["shared_safety_state_present"].passed is False
+    assert checks["shared_safety_state_readable"].passed is False
+    assert checks["shared_safety_state_fresh"].passed is False
+    assert "connection refused" in checks["shared_safety_state_readable"].detail
+
+
+def test_missing_safety_tables_are_reported(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(
+        monkeypatch,
+        _CoordinatorStub(
+            _settings(tmp_path),
+            schema=(False, "missing table(s): safety_risk_v1"),
+            snapshot=_snapshot(),
+        ),
+    )
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_schema_ready"].passed is False
+    assert "safety_risk_v1" in checks["shared_safety_schema_ready"].detail
+
+
+def test_missing_shared_risk_row_is_a_finding(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(
+        monkeypatch,
+        _CoordinatorStub(
+            _settings(tmp_path),
+            read_error=SafetyStateMissing(
+                "Shared risk state row is missing; seed it with "
+                "scripts/manage_shared_safety_store.py"
+            ),
+        ),
+    )
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_state_present"].passed is False
+    assert "manage_shared_safety_store" in checks["shared_safety_state_present"].detail
+    assert checks["shared_safety_pending_order_clear"].passed is False
+
+
+def test_unreadable_shared_state_is_reported_as_unreadable(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(monkeypatch, _CoordinatorStub(_settings(tmp_path),
+                                               snapshot=_snapshot(unreadable=True)))
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_state_present"].passed is False
+    assert checks["shared_safety_state_readable"].passed is False
+    assert checks["shared_safety_state_fresh"].passed is False
+
+
+def test_stale_shared_state_fails_freshness(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(monkeypatch, _CoordinatorStub(_settings(tmp_path),
+                                               snapshot=_snapshot(age_seconds=900)))
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_state_present"].passed is True
+    assert checks["shared_safety_state_readable"].passed is True
+    assert checks["shared_safety_state_fresh"].passed is False
+    assert "900s old" in checks["shared_safety_state_fresh"].detail
+
+
+def test_active_shared_kill_switch_blocks_readiness(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(
+        monkeypatch,
+        _CoordinatorStub(
+            _settings(tmp_path),
+            snapshot=_snapshot(),
+            kill=KillSwitchSnapshot(True, "operator halt", None, True),
+        ),
+    )
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_kill_switch_clear"].passed is False
+    assert "operator halt" in checks["shared_kill_switch_clear"].detail
+
+
+def test_unreadable_shared_kill_switch_blocks_readiness(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(
+        monkeypatch,
+        _CoordinatorStub(
+            _settings(tmp_path),
+            snapshot=_snapshot(),
+            kill=KillSwitchSnapshot(True, "kill switch state unknown: boom",
+                                    None, False),
+        ),
+    )
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_kill_switch_clear"].passed is False
+    assert "unknown" in checks["shared_kill_switch_clear"].detail
+
+
+def test_unresolved_reservation_blocks_readiness(monkeypatch, tmp_path):
+    _shared_env(monkeypatch, tmp_path)
+    _patch_shared(monkeypatch, _CoordinatorStub(_settings(tmp_path),
+                                               snapshot=_snapshot(pending="cid-9")))
+
+    checks = {check.name: check for check in readiness.check_shared_safety()}
+
+    assert checks["shared_safety_pending_order_clear"].passed is False

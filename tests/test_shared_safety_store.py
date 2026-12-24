@@ -190,6 +190,8 @@ class _FakeRiskStore:
         kill: store_module.KillSwitchRecord | None = None,
         kill_error: Exception | None = None,
         activate_error: Exception | None = None,
+        missing: list[str] | None = None,
+        tables_error: Exception | None = None,
     ) -> None:
         self.risk = risk
         self._risk_error = risk_error
@@ -197,6 +199,8 @@ class _FakeRiskStore:
         self.kill = kill
         self._kill_error = kill_error
         self._activate_error = activate_error
+        self._missing = missing
+        self._tables_error = tables_error
         self.saved: list[tuple[dict, int]] = []
 
     def load_risk(self, scope: store_module.Scope) -> store_module.RiskSnapshot:
@@ -231,6 +235,11 @@ class _FakeRiskStore:
             raise self._activate_error
         self.kill = store_module.KillSwitchRecord(True, reason, updated_utc)
         return self.kill
+
+    def missing_tables(self) -> list[str]:
+        if self._tables_error is not None:
+            raise self._tables_error
+        return list(self._missing or ())
 
 
 def _pg_backend(tmp_path, store: _FakeRiskStore) -> safety.PostgresSafetyBackend:
@@ -1196,3 +1205,138 @@ def test_without_a_reservation_the_slot_is_charged_locally(tmp_path):
 
     assert mirror.buy_timestamps_utc == [NOW]
     assert len(backend.writes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Readiness probes: reachability, schema, and the non-authorising read
+# ---------------------------------------------------------------------------
+def test_disabled_store_reports_no_reachability_problem(tmp_path):
+    settings = _settings(str(tmp_path), enabled=False)
+    backend = FakeBackend(kill_error=SafetyStoreUnavailable("not configured"))
+    coordinator = _coordinator(backend, settings)
+
+    up, reason = coordinator.store_reachable()
+
+    assert up is True
+    assert reason == "shared safety disabled"
+    # Nothing was probed, so a disabled process never touches a store it
+    # deliberately does not use.
+    assert backend.reads == 0
+
+
+def test_kill_switch_read_failure_is_reported_as_unreachable(tmp_path):
+    settings = _settings(str(tmp_path))
+    backend = FakeBackend(
+        kill_error=SafetyStoreUnavailable("shared store is unreachable")
+    )
+    coordinator = _coordinator(backend, settings)
+
+    up, reason = coordinator.store_reachable()
+
+    assert up is False
+    assert reason == "shared store is unreachable"
+
+
+def test_local_backend_needs_no_schema(tmp_path):
+    settings = _settings(str(tmp_path))
+    coordinator = _coordinator(LocalFileSafetyBackend(settings), settings)
+
+    ready, reason = coordinator.schema_ready()
+
+    assert ready is True
+    assert reason == "backend needs no schema"
+
+
+def test_missing_safety_tables_are_named(tmp_path):
+    store = _FakeRiskStore(missing=["safety_orders_v1", "safety_kill_switch_v1"])
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    ready, reason = coordinator.schema_ready()
+
+    assert ready is False
+    assert reason == (
+        "missing table(s): safety_orders_v1, safety_kill_switch_v1"
+    )
+
+
+def test_complete_schema_is_ready(tmp_path):
+    backend = _pg_backend(tmp_path, _FakeRiskStore(missing=[]))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    ready, reason = coordinator.schema_ready()
+
+    assert ready is True
+    assert reason == "safety schema present"
+
+
+def test_schema_probe_failure_is_an_outage_not_a_missing_table(tmp_path):
+    store = _FakeRiskStore(
+        tables_error=store_module.DatabaseError("connection reset by peer")
+    )
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    ready, reason = coordinator.schema_ready()
+
+    assert ready is False
+    assert reason == "connection reset by peer"
+
+
+def test_absent_shared_row_is_a_distinct_error(tmp_path):
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(risk_error=store_module.NotFound("risk state not found")),
+    )
+
+    with pytest.raises(safety.SafetyStateMissing) as raised:
+        backend.read_risk()
+
+    assert "manage_shared_safety_store" in str(raised.value)
+
+
+def test_read_snapshot_reports_staleness_instead_of_raising(tmp_path):
+    settings = _settings(str(tmp_path), max_age=60)
+    backend = FakeBackend(
+        _snapshot(RiskState(), updated_utc=NOW - timedelta(seconds=120))
+    )
+    coordinator = _coordinator(backend, settings)
+
+    snapshot = coordinator.read_snapshot(now_utc=NOW)
+
+    assert snapshot.stale is True
+    assert snapshot.unreadable is False
+    # The authorising read still refuses the same snapshot.
+    with pytest.raises(SafetyStateStale):
+        coordinator.refresh(now_utc=NOW)
+
+
+def test_read_snapshot_surfaces_an_unreadable_state(tmp_path):
+    settings = _settings(str(tmp_path))
+    backend = FakeBackend(_snapshot(None, updated_utc=None, unreadable=True))
+    coordinator = _coordinator(backend, settings)
+
+    snapshot = coordinator.read_snapshot(now_utc=NOW)
+
+    assert snapshot.unreadable is True
+    assert snapshot.state.restored is False
+    with pytest.raises(SafetyStoreError):
+        coordinator.refresh(now_utc=NOW)
+
+
+def test_absent_shared_row_is_reported_as_store_up(tmp_path):
+    """A missing row is a seeding problem, not an outage - and must not look like one."""
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(
+            risk_error=store_module.NotFound("risk state not found"),
+            kill=store_module.KillSwitchRecord(False, "clear", NOW),
+        ),
+    )
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert (status.enabled, status.store_up) == (1, 1)
+    assert (status.state_present, status.state_fresh) == (0, 0)
+    assert "manage_shared_safety_store" in status.reason
