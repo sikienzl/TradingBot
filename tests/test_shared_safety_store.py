@@ -17,7 +17,13 @@ import pytest
 
 from src import shared_safety_store as safety
 from src import trading_safety_store as store_module
-from src.risk_state import RiskState, read_risk_state, write_risk_state
+from src.risk_state import (
+    TIMESTAMP_FORMAT,
+    RiskState,
+    read_risk_state,
+    risk_state_to_payload,
+    write_risk_state,
+)
 from src.shared_safety_config import (
     SharedSafetyConfigError,
     SharedSafetySettings,
@@ -192,6 +198,8 @@ class _FakeRiskStore:
         activate_error: Exception | None = None,
         missing: list[str] | None = None,
         tables_error: Exception | None = None,
+        clear_error: Exception | None = None,
+        initialize_error: Exception | None = None,
     ) -> None:
         self.risk = risk
         self._risk_error = risk_error
@@ -201,7 +209,10 @@ class _FakeRiskStore:
         self._activate_error = activate_error
         self._missing = missing
         self._tables_error = tables_error
+        self._clear_error = clear_error
+        self._initialize_error = initialize_error
         self.saved: list[tuple[dict, int]] = []
+        self.initialized = 0
 
     def load_risk(self, scope: store_module.Scope) -> store_module.RiskSnapshot:
         if self._risk_error is not None:
@@ -240,6 +251,19 @@ class _FakeRiskStore:
         if self._tables_error is not None:
             raise self._tables_error
         return list(self._missing or ())
+
+    def initialize(self) -> None:
+        if self._initialize_error is not None:
+            raise self._initialize_error
+        self.initialized += 1
+
+    def clear_kill_switch(
+        self, scope: store_module.Scope, reason: str, *, updated_utc: datetime
+    ) -> store_module.KillSwitchRecord:
+        if self._clear_error is not None:
+            raise self._clear_error
+        self.kill = store_module.KillSwitchRecord(False, reason, updated_utc)
+        return self.kill
 
 
 def _pg_backend(tmp_path, store: _FakeRiskStore) -> safety.PostgresSafetyBackend:
@@ -1340,3 +1364,129 @@ def test_absent_shared_row_is_reported_as_store_up(tmp_path):
     assert (status.enabled, status.store_up) == (1, 1)
     assert (status.state_present, status.state_fresh) == (0, 0)
     assert "manage_shared_safety_store" in status.reason
+
+
+# ---------------------------------------------------------------------------
+# Operator-only maintenance: seeding, schema init and releasing the switch
+# ---------------------------------------------------------------------------
+def test_seed_creates_the_row_from_a_reconciled_local_state(tmp_path):
+    store = _FakeRiskStore(
+        risk_error=store_module.NotFound("risk state not found"),
+        kill=store_module.KillSwitchRecord(False, "clear", NOW),
+    )
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+    state = RiskState(anchor_date=NOW.date(), anchor_value=1000.0,
+                      consecutive_losses=2)
+
+    snapshot = coordinator.seed(state, now_utc=NOW)
+
+    assert snapshot.revision == 1
+    # expected_version 0 is the compare-and-swap token that means "insert": a
+    # seed can create the row and can never overwrite one.
+    assert len(store.saved) == 1
+    payload, expected_version = store.saved[0]
+    assert expected_version == 0
+    assert payload["daily_anchor_value"] == 1000.0
+    assert payload["consecutive_losses"] == 2
+    assert payload["updated_utc"] == NOW.strftime(TIMESTAMP_FORMAT)
+    assert snapshot.state.anchor_value == 1000.0
+    assert snapshot.state.consecutive_losses == 2
+
+
+def test_seed_never_replaces_an_existing_row(tmp_path):
+    store = _FakeRiskStore(
+        risk=store_module.RiskSnapshot(
+            4, risk_state_to_payload(RiskState(anchor_value=999.0), now_utc=NOW)),
+        kill=store_module.KillSwitchRecord(False, "clear", NOW),
+    )
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    with pytest.raises(SafetyStoreConflict):
+        coordinator.seed(RiskState(anchor_value=1.0), now_utc=NOW)
+
+    assert store.saved == []
+
+
+def test_seed_is_refused_on_the_host_local_backend(tmp_path):
+    """The Pi profile has no shared row: a local file is not seeded here."""
+    settings = _settings(str(tmp_path), enabled=False)
+    backend = LocalFileSafetyBackend(settings)
+    coordinator = _coordinator(backend, settings)
+
+    with pytest.raises(SafetyStoreError):
+        coordinator.seed(RiskState(), now_utc=NOW)
+
+
+def test_initialize_schema_creates_the_tables_once(tmp_path):
+    store = _FakeRiskStore(
+        missing=["safety_orders_v1", "safety_risk_v1"],
+        kill=store_module.KillSwitchRecord(False, "clear", NOW),
+    )
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    ready, detail = coordinator.schema_ready()
+    assert ready is False
+    assert "safety_orders_v1, safety_risk_v1" in detail
+
+    coordinator.initialize_schema()
+
+    assert store.initialized == 1
+
+
+def test_initialize_schema_is_refused_on_the_host_local_backend(tmp_path):
+    settings = _settings(str(tmp_path), enabled=False)
+    coordinator = _coordinator(LocalFileSafetyBackend(settings), settings)
+
+    with pytest.raises(SafetyStoreError):
+        coordinator.initialize_schema()
+
+
+def test_initialize_schema_reports_a_store_outage(tmp_path):
+    store = _FakeRiskStore(
+        initialize_error=store_module.DatabaseError("permission denied"),
+        kill=store_module.KillSwitchRecord(False, "clear", NOW),
+    )
+    backend = _pg_backend(tmp_path, store)
+
+    with pytest.raises(SafetyStoreUnavailable):
+        backend.initialize_schema()
+
+
+def test_clear_kill_switch_releases_the_shared_latch(tmp_path):
+    store = _FakeRiskStore(
+        risk=store_module.RiskSnapshot(
+            4, risk_state_to_payload(RiskState(), now_utc=NOW)),
+        kill=store_module.KillSwitchRecord(True, "uncertain order", NOW),
+    )
+    backend = _pg_backend(tmp_path, store)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    released = coordinator.clear_kill_switch("reconciled with the exchange",
+                                             now_utc=NOW)
+
+    assert (released.active, released.reason) == (False, "reconciled with the exchange")
+    assert coordinator.kill_switch_active() is False
+
+
+def test_clear_kill_switch_is_refused_on_the_host_local_backend(tmp_path):
+    """The local switch is the marker file; no second deletion path is invented."""
+    settings = _settings(str(tmp_path), enabled=False)
+    coordinator = _coordinator(LocalFileSafetyBackend(settings), settings)
+
+    with pytest.raises(SafetyStoreError) as caught:
+        coordinator.clear_kill_switch("because", now_utc=NOW)
+    assert settings.kill_switch_file in str(caught.value)
+
+
+def test_clear_kill_switch_reports_a_store_outage(tmp_path):
+    store = _FakeRiskStore(
+        kill=store_module.KillSwitchRecord(True, "uncertain order", NOW),
+        clear_error=store_module.DatabaseError("connection lost"),
+    )
+    backend = _pg_backend(tmp_path, store)
+
+    with pytest.raises(SafetyStoreUnavailable):
+        backend.clear_kill_switch("because", now_utc=NOW)

@@ -189,13 +189,15 @@ def _local_risk_state_checks() -> list[ReadinessCheck]:
     return checks
 
 
-def _readiness_config() -> SimpleNamespace:
+def safety_config_from_env() -> SimpleNamespace:
     """The ``bot_config`` attributes the shared-safety loader reads.
 
     Readiness runs as a standalone script without a bot instance, so it rebuilds
     exactly the attributes :func:`load_shared_safety_settings` inspects. Keeping
     the names identical to ``BotConfig`` is what makes the report describe the
-    same choice the bot would make.
+    same choice the bot would make. The operator CLI uses the same builder, so
+    ``scripts/manage_shared_safety_store.py`` and the readiness report can never
+    disagree about which store is authoritative on this host.
     """
     return SimpleNamespace(
         dry_run=_env_bool("DRY_RUN", True),
@@ -219,7 +221,7 @@ def shared_safety_enabled() -> bool:
     into failed checks, so readiness still fails closed.
     """
     try:
-        return load_shared_safety_settings(_readiness_config()).enabled
+        return load_shared_safety_settings(safety_config_from_env()).enabled
     except SharedSafetyConfigError:
         return True
 
@@ -245,7 +247,7 @@ def check_shared_safety() -> list[ReadinessCheck]:
     order reservation all block a live rollout, because none of them leaves the
     process able to answer "is the shared state safe to trade against?".
     """
-    config = _readiness_config()
+    config = safety_config_from_env()
     try:
         settings = load_shared_safety_settings(config)
     except SharedSafetyConfigError as exc:

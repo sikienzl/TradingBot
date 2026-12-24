@@ -359,6 +359,37 @@ class PostgresSafetyBackend:
                 f"Shared kill switch could not be latched: {exc}"
             ) from exc
 
+    def clear_kill_switch(self, reason: str, *, now_utc: datetime) -> KillSwitchSnapshot:
+        """Release the shared latch.
+
+        Operator-only on purpose: nothing in the runtime path may clear a
+        cluster switch, because a process that hit its own risk limit must not
+        be able to re-arm every node by deleting the reason it was stopped. The
+        reason of the release is stored, so the audit trail stays readable.
+        """
+        try:
+            record = self._store.clear_kill_switch(
+                self._scope, reason, updated_utc=now_utc)
+        except (self._module.DatabaseError, ValueError) as exc:
+            raise SafetyStoreUnavailable(
+                f"Shared kill switch could not be cleared: {exc}"
+            ) from exc
+        return KillSwitchSnapshot(record.active, record.reason, record.updated_utc, True)
+
+    def initialize_schema(self) -> None:
+        """Create the safety tables when absent.
+
+        Explicit and operator-run: the bot never creates the shared schema, so a
+        missing table stays a blocking finding instead of being papered over by
+        a runtime that silently builds an empty risk state for one scope.
+        """
+        try:
+            self._store.initialize()
+        except self._module.DatabaseError as exc:
+            raise SafetyStoreUnavailable(
+                f"Safety schema could not be initialised: {exc}"
+            ) from exc
+
     def schema_missing_tables(self) -> list[str]:
         """Safety tables the connected schema does not have, ``[]`` when ready."""
         try:
@@ -765,6 +796,66 @@ class SharedSafetyCoordinator:
 
         return self.update(mutate, pending_client_order_id=None,
                            now_utc=now_utc or datetime.now(UTC))
+
+    def seed(
+        self, state: RiskState, *, now_utc: datetime | None = None
+    ) -> SafetyStoreSnapshot:
+        """Create the shared risk row of a scope that has none. Never replaces one.
+
+        Audit point 4 makes the row the authority, so the first deployment has
+        to start from a real, reconciled history rather than a neutral reset that
+        would erase the daily-loss anchor and the hourly BUY budget. The
+        compare-and-swap token is 0, which means "insert", and an existing row
+        comes back as a conflict instead of an overwrite: two operators seeding
+        at once cannot both win, and a seed can never roll back live counters.
+        """
+        if not self._settings.enabled:
+            raise SafetyStoreError(
+                "Seeding writes the shared row; the host-local backend keeps "
+                "its own risk-state file"
+            )
+        try:
+            self._backend.read_risk()
+        except SafetyStateMissing:
+            pass
+        else:
+            raise SafetyStoreConflict(
+                "Shared risk state already exists; seeding never replaces it"
+            )
+        return self._backend.write_risk(
+            state, 0, pending_client_order_id=state.pending_client_order_id,
+            now_utc=now_utc or datetime.now(UTC),
+        )
+
+    def initialize_schema(self) -> None:
+        """Create the durable safety tables. Operator-run, never called at runtime."""
+        create = getattr(self._backend, "initialize_schema", None)
+        if create is None:
+            raise SafetyStoreError(
+                "This backend has no schema to create: the host-local profile "
+                "stores its state in files"
+            )
+        create()
+
+    def clear_kill_switch(
+        self, reason: str, *, now_utc: datetime | None = None
+    ) -> KillSwitchSnapshot:
+        """Release a shared latch. Operator-only, and never available locally.
+
+        The runtime path can only latch a switch, never clear one: a process
+        that was stopped by its own risk limit must not be able to re-arm every
+        node. On the host-local profile the marker is a file the operator
+        removes by hand, and inventing a second deletion path here would not
+        make that safer.
+        """
+        clear = getattr(self._backend, "clear_kill_switch", None)
+        if clear is None:
+            raise SafetyStoreError(
+                "The host-local kill switch is the marker file "
+                f"{self._settings.kill_switch_file}; remove it to clear it"
+            )
+        return clear(str(reason or "unspecified"),
+                     now_utc=now_utc or datetime.now(UTC))
 
     def kill_switch_active(self) -> bool:
         """True when the switch is latched *or* its state cannot be established."""
