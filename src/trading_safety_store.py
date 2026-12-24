@@ -12,6 +12,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
@@ -118,9 +119,29 @@ class RiskSnapshot:
     state: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class KillSwitchRecord:
+    """Durable kill-switch latch for one scope, shared by every node."""
+
+    active: bool
+    reason: str
+    updated_utc: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.active, bool):
+            raise TypeError("active must be a bool")
+        _text(self.reason, "reason")
+        _timestamp(self.updated_utc, "updated_utc")
+
+
 def _text(value: str, name: str) -> None:
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise ValueError(f"{name} must be a non-empty string without NUL")
+
+
+def _timestamp(value: datetime, name: str) -> None:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be a timezone-aware datetime")
 
 
 def _positive(value: Decimal, name: str) -> None:
@@ -157,9 +178,17 @@ _DDL = (
         version BIGINT NOT NULL CHECK (version > 0), state JSONB NOT NULL,
         PRIMARY KEY (account, mode, venue)
     )""",
+    """CREATE TABLE IF NOT EXISTS safety_kill_switch_v1 (
+        account TEXT NOT NULL, mode TEXT NOT NULL, venue TEXT NOT NULL,
+        active BOOLEAN NOT NULL, reason TEXT NOT NULL,
+        updated_utc TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (account, mode, venue)
+    )""",
 )
 
 _COLUMNS = "client_id, symbol, side, quantity, limit_price, status, exchange_id, filled_quantity, version"
+_KILL_COLUMNS = "active, reason, updated_utc"
+_KILL_WHERE = "account = %s AND mode = %s AND venue = %s"
 _WHERE = "account = %s AND mode = %s AND venue = %s AND client_id = %s"
 _ALLOWED = {
     OrderStatus.INTENT: {OrderStatus.SUBMITTING},
@@ -356,6 +385,50 @@ class TradingSafetyStore:
             result = RiskSnapshot(*row)
         return result
 
+    def load_kill_switch(self, scope: Scope) -> KillSwitchRecord:
+        """Return the latch row. ``NotFound`` means it was never written."""
+        with self._transaction() as cur:
+            cur.execute(
+                f"""SELECT {_KILL_COLUMNS} FROM safety_kill_switch_v1
+                    WHERE {_KILL_WHERE}""", _scope(scope),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound("kill switch state not found")
+            result = _kill_switch(row)
+        return result
+
+    def activate_kill_switch(
+        self, scope: Scope, reason: str, *, updated_utc: datetime,
+    ) -> KillSwitchRecord:
+        """Latch the switch. Repeated activation stays latched and re-stamps it."""
+        return self._write_kill_switch(scope, True, reason, updated_utc)
+
+    def clear_kill_switch(
+        self, scope: Scope, reason: str, *, updated_utc: datetime,
+    ) -> KillSwitchRecord:
+        """Release the latch. A missing row is created, never silently ignored."""
+        return self._write_kill_switch(scope, False, reason, updated_utc)
+
+    def _write_kill_switch(
+        self, scope: Scope, active: bool, reason: str, updated_utc: datetime,
+    ) -> KillSwitchRecord:
+        _text(reason, "reason")
+        _timestamp(updated_utc, "updated_utc")
+        with self._transaction() as cur:
+            cur.execute(
+                f"""INSERT INTO safety_kill_switch_v1
+                    (account, mode, venue, active, reason, updated_utc)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (account, mode, venue) DO UPDATE
+                    SET active = EXCLUDED.active, reason = EXCLUDED.reason,
+                        updated_utc = EXCLUDED.updated_utc
+                    RETURNING {_KILL_COLUMNS}""",
+                (*_scope(scope), active, reason, updated_utc),
+            )
+            result = _kill_switch(cur.fetchone())
+        return result
+
     @staticmethod
     def _get(cur: Any, scope: Scope, client_id: str, *, lock: bool = False) -> Order:
         cur.execute(
@@ -378,6 +451,11 @@ def _order(scope: Scope, row: tuple[Any, ...]) -> Order:
     client_id, symbol, side, quantity, price, status, exchange_id, filled, version = row
     return Order(scope, OrderIntent(client_id, symbol, Side(side), quantity, price),
                  OrderStatus(status), exchange_id, filled, version)
+
+
+def _kill_switch(row: tuple[Any, ...]) -> KillSwitchRecord:
+    active, reason, updated_utc = row
+    return KillSwitchRecord(active, reason, updated_utc)
 
 
 def _version(actual: int, expected: int) -> None:

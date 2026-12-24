@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal as D
 from threading import Barrier
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from src.trading_safety_store import (
     DatabaseError,
     Fill,
     InvalidTransition,
+    KillSwitchRecord,
     Mode,
     NotFound,
     OrderIntent,
@@ -28,6 +30,7 @@ from src.trading_safety_store import (
 
 SCOPE = Scope("account", Mode.PAPER, "exchange")
 INTENT = OrderIntent("client", "BTC/USD", Side.BUY, D(2), D(10))
+STAMP = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
 
 
 def order_row(status="intent", exchange_id=None, filled="0", version=1):
@@ -154,8 +157,10 @@ def test_existing_transaction_is_rejected():
 def test_initialize_is_one_transaction():
     store, conn = fake_store()
     store.initialize()
-    assert len(conn.cur.calls) == 3
+    assert len(conn.cur.calls) == 4
     assert conn.events == ["begin", "commit", "close"]
+    created = [query for query, _ in conn.cur.calls]
+    assert any("safety_kill_switch_v1" in query for query in created)
 
 
 @pytest.mark.parametrize("current,target", [
@@ -282,6 +287,65 @@ def test_risk_cas_and_missing_values_are_explicit():
     assert store.load_risk(SCOPE).state == {"drawdown": 5}
 
 
+def test_kill_switch_missing_is_explicit_and_scope_bound():
+    store, conn = fake_store(None)
+    with pytest.raises(NotFound):
+        store.load_kill_switch(SCOPE)
+    assert conn.events == ["begin", "rollback", "close"]
+    query, params = conn.cur.calls[0]
+    assert "safety_kill_switch_v1" in query
+    assert params == ("account", "paper", "exchange")
+
+
+def test_activate_kill_switch_latches_with_bound_reason():
+    malicious = "latch'); DROP TABLE safety_kill_switch_v1; --"
+    store, conn = fake_store((True, malicious, STAMP))
+    record = store.activate_kill_switch(SCOPE, malicious, updated_utc=STAMP)
+    assert record == KillSwitchRecord(True, malicious, STAMP)
+    assert conn.events == ["begin", "commit", "close"]
+    query, params = conn.cur.calls[0]
+    assert malicious not in query
+    assert "ON CONFLICT" in query
+    assert params == ("account", "paper", "exchange", True, malicious, STAMP)
+
+
+def test_clear_kill_switch_replaces_the_latch_in_one_statement():
+    store, conn = fake_store((False, "operator release", STAMP))
+    record = store.clear_kill_switch(SCOPE, "operator release", updated_utc=STAMP)
+    assert record.active is False
+    assert len(conn.cur.calls) == 1
+    query, params = conn.cur.calls[0]
+    assert params[3] is False
+    assert "DO UPDATE" in query
+    assert conn.events == ["begin", "commit", "close"]
+
+
+def test_kill_switch_write_failure_rolls_back():
+    store, conn = fake_store((True, "reason", STAMP), fail_at=1)
+    with pytest.raises(DatabaseError):
+        store.activate_kill_switch(SCOPE, "reason", updated_utc=STAMP)
+    assert conn.events == ["begin", "rollback", "close"]
+
+
+@pytest.mark.parametrize("reason", ["", "  ", "\x00latch"])
+def test_kill_switch_reason_must_be_text(reason):
+    store, conn = fake_store()
+    with pytest.raises(ValueError):
+        store.activate_kill_switch(SCOPE, reason, updated_utc=STAMP)
+    assert conn.events == []
+
+
+def test_kill_switch_timestamp_must_be_aware():
+    store, conn = fake_store()
+    with pytest.raises(ValueError):
+        store.activate_kill_switch(SCOPE, "reason", updated_utc=datetime(2026, 12, 24))
+    with pytest.raises(ValueError):
+        KillSwitchRecord(True, "reason", datetime(2026, 12, 24))
+    with pytest.raises(TypeError):
+        KillSwitchRecord("yes", "reason", STAMP)
+    assert conn.events == []
+
+
 def test_recovery_includes_all_nonterminal_states_and_scope():
     store, conn = fake_store([order_row("unknown"), order_row("open", "ex")])
     assert [o.status for o in store.recovery_orders(SCOPE)] == ["unknown", "open"]
@@ -354,6 +418,25 @@ def test_real_postgres_order_fill_risk_and_isolation(postgres_store):
     assert store.load_risk(SCOPE).state == {"risk": 4}
     with pytest.raises(NotFound):
         store.load_risk(other)
+
+
+def test_real_postgres_kill_switch_latches_is_scope_bound_and_durable(postgres_store):
+    store = postgres_store
+    other = Scope("account", Mode.LIVE, "exchange")
+    with pytest.raises(NotFound):
+        store.load_kill_switch(SCOPE)
+    record = store.activate_kill_switch(SCOPE, "manual halt", updated_utc=STAMP)
+    assert record == KillSwitchRecord(True, "manual halt", STAMP)
+    assert store.load_kill_switch(SCOPE).active is True
+    with pytest.raises(NotFound):
+        store.load_kill_switch(other)
+    relatched = store.activate_kill_switch(SCOPE, "risk breach", updated_utc=STAMP)
+    assert relatched.active is True
+    released = store.clear_kill_switch(SCOPE, "operator release", updated_utc=STAMP)
+    assert released.active is False
+    assert store.load_kill_switch(SCOPE).reason == "operator release"
+    # Every call opens a fresh connection, so the row is durable, not session state.
+    assert store.load_kill_switch(SCOPE).active is False
 
 
 def test_real_postgres_unique_exchange_ids_and_rollback(postgres_store):
