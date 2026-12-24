@@ -536,8 +536,20 @@ class SharedSafetyCoordinator:
     def register_buy(
         self, mirror: RiskMirror, *, now_utc: datetime | None = None
     ) -> SafetyStoreSnapshot:
-        """Add one BUY to the hourly budget and persist it."""
+        """Add one BUY to the hourly budget and persist it.
+
+        A shared preflight already consumed one slot when it reserved the order,
+        so a confirmed fill must not charge the budget twice: the pending
+        reservation of the same scope is what tells the two cases apart. Without
+        a reservation (dry-run, or an order with no idempotency key) the slot is
+        charged here, exactly as before the store existed.
+        """
         now = now_utc or datetime.now(UTC)
+        if self._settings.enabled and mirror.pending_client_order_id:
+            # Nothing to charge: the row already carries this order's slot.
+            snapshot = self.refresh(require_fresh=False, now_utc=now)
+            mirror.apply(snapshot.state)
+            return snapshot
 
         def mutate(state: RiskState) -> RiskState:
             base = self._mutation_base(state, mirror)

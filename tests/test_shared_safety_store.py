@@ -1168,3 +1168,31 @@ def test_persist_mirror_gives_up_after_the_retry_limit(tmp_path):
         coordinator.persist_mirror(RiskMirror())
 
     assert backend.writes == []
+
+
+def test_reservation_already_consumed_the_hourly_slot(tmp_path):
+    state = RiskState(pending_client_order_id="cid-1",
+                      buy_timestamps_utc=[NOW])
+    backend = FakeBackend(snapshot=_snapshot(state))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+    mirror = RiskMirror.from_state(backend.snapshot.state)
+
+    coordinator.register_buy(mirror, now_utc=NOW + timedelta(seconds=1))
+
+    # The preflight reservation already spent this order's slot, so the
+    # confirmed fill must not charge the hourly budget a second time.
+    assert mirror.buy_timestamps_utc == [NOW]
+    assert backend.snapshot.state.buy_timestamps_utc == [NOW]
+    assert not backend.writes
+
+
+def test_without_a_reservation_the_slot_is_charged_locally(tmp_path):
+    settings = _settings(str(tmp_path), enabled=False)
+    backend = FakeBackend(snapshot=_snapshot(RiskState()))
+    coordinator = _coordinator(backend, settings)
+    mirror = RiskMirror()
+
+    coordinator.register_buy(mirror, now_utc=NOW)
+
+    assert mirror.buy_timestamps_utc == [NOW]
+    assert len(backend.writes) == 1

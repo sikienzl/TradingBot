@@ -190,13 +190,24 @@ from src.exit_policy import (
     is_rules_uptrend_trade as _exit_is_rules_uptrend_trade,
 )
 from src.indicator_service import calculate_atr
-from src.journal_guards import (
+
+# Re-exported: the guard tests keep importing the pure computations here.
+from src.journal_guards import (  # noqa: F401
     _compute_degraded_entry_sources,
     _compute_dynamic_lossmaker_entry_pairs,
     _compute_recent_pnl_guard_state,
 )
 from src.journal_guards import (
+    degraded_entry_sources as _journal_guards_degraded_entry_sources,
+)
+from src.journal_guards import (
+    dynamic_excluded_entry_pairs as _journal_guards_dynamic_excluded_entry_pairs,
+)
+from src.journal_guards import (
     log_recent_pnl_guard_status as _journal_guards_log_recent_pnl_guard_status,
+)
+from src.journal_guards import (
+    recent_pnl_guard_state as _journal_guards_recent_pnl_guard_state,
 )
 from src.market_analysis import (
     analyze_markets as _market_analysis_analyze_markets,
@@ -525,84 +536,19 @@ class CryptoTradingBot:
         return _trade_journal_read_journal_frame(self.config, purpose, logger=logger)
 
     def _dynamic_excluded_entry_pairs(self) -> set[tuple[str, str]]:
-        """Builds a temporary exclusion set for recent coin/source entry pairs."""
-        if not self.config.dynamic_lossmaker_exclusion_enabled:
-            return set()
-
-        df = self._journal_frame_for_guards("dynamic entry pair exclusions")
-        if df is None:
-            return set()
-
-        blocked_pairs = _compute_dynamic_lossmaker_entry_pairs(
-            df,
-            window=self.config.dynamic_lossmaker_window,
-            min_sells=self.config.dynamic_lossmaker_min_sells,
-            max_win_rate_pct=self.config.dynamic_lossmaker_max_win_rate_pct,
-            min_pnl_loss=self.config.dynamic_lossmaker_min_pnl_loss,
-            min_max_hold_exit_ratio=self.config.dynamic_lossmaker_min_max_hold_exit_ratio,
-            max_avg_hold_seconds=max(
-                float(self.config.uptrend_rules_fast_exit_seconds),
-                60.0,
-            ),
-        )
-        return blocked_pairs
+        """Delegates to :func:`src.journal_guards.dynamic_excluded_entry_pairs`."""
+        return _journal_guards_dynamic_excluded_entry_pairs(
+            self.config, self._journal_frame_for_guards)
 
     def _degraded_entry_sources(self) -> set[str]:
-        """Builds a temporary blocklist for weak signal sources in fallback paths."""
-        if not self.config.dynamic_lossmaker_exclusion_enabled:
-            return set()
-
-        df = self._journal_frame_for_guards("dynamic source exclusions")
-        if df is None:
-            return set()
-
-        return _compute_degraded_entry_sources(
-            df,
-            window=self.config.dynamic_lossmaker_window,
-            min_sells=self.config.dynamic_lossmaker_min_sells,
-            min_pnl_loss=self.config.dynamic_lossmaker_min_pnl_loss,
-            max_profit_factor=1.0,
-            max_avg_hold_seconds=max(
-                float(self.config.uptrend_rules_fast_exit_seconds),
-                120.0,
-            ),
-        )
+        """Delegates to :func:`src.journal_guards.degraded_entry_sources`."""
+        return _journal_guards_degraded_entry_sources(
+            self.config, self._journal_frame_for_guards)
 
     def _recent_pnl_guard_state(self) -> dict[str, Any]:
-        """Builds a recent realized-PnL guard state to tighten entries in weak phases."""
-        if not self.config.recent_pnl_guard_enabled:
-            return {
-                "active": False,
-                "recent_trades": 0,
-                "recent_realized_pnl": 0.0,
-                "recent_profit_factor": 999.0,
-                "reason": "disabled",
-            }
-
-        df = self._journal_frame_for_guards("recent PnL guard")
-        if df is None:
-            # A broken journal and an absent journal are different reasons.
-            readable = (
-                self.config.performance_log_enabled
-                and os.path.exists(self.config.performance_log_file)
-            )
-            reason = "journal_read_error" if readable else "journal_missing"
-            return {
-                "active": False,
-                "recent_trades": 0,
-                "recent_realized_pnl": 0.0,
-                "recent_profit_factor": 999.0,
-                "reason": reason,
-            }
-
-        return _compute_recent_pnl_guard_state(
-            df,
-            window=self.config.recent_pnl_guard_window,
-            min_trades=self.config.recent_pnl_guard_min_trades,
-            min_realized_pnl=self.config.recent_pnl_guard_min_realized_pnl,
-            max_profit_factor=self.config.recent_pnl_guard_max_profit_factor,
-            stale_after_hours=self.config.recent_pnl_guard_stale_hours,
-        )
+        """Delegates to :func:`src.journal_guards.recent_pnl_guard_state`."""
+        return _journal_guards_recent_pnl_guard_state(
+            self.config, self._journal_frame_for_guards)
 
     def _log_recent_pnl_guard_status(self, state: dict[str, Any]) -> None:
         """Delegates to :func:`src.journal_guards.log_recent_pnl_guard_status`."""
@@ -914,6 +860,47 @@ class CryptoTradingBot:
                 exc)
             raise
         logger.error("🛑 Kill switch latched: %s", reason)
+
+    # --- shared safety store, order execution path ------------------------------
+    #
+    # The callbacks :mod:`src.execution_service` uses around the real exchange
+    # call. They are inert unless the shared store is enabled, so a single-node
+    # bot keeps the local checks it already ran and never gains a database tie.
+
+    def _safety_pre_submit_order(self, *, action: str, coin: str,
+                                 client_order_id: str | None,
+                                 portfolio_value: float | None) -> dict[str, Any]:
+        """Asks the shared store for the last word before the order goes out."""
+        if not self._safety.enabled or not client_order_id:
+            return {"allowed": True, "reason": "shared safety disabled"}
+        preflight = self._safety.preflight_order(
+            config=self.config, action=action, coin=coin,
+            client_order_id=client_order_id, portfolio_value=portfolio_value)
+        # The row the store just wrote is the authority for this process.
+        self._risk_mirror.apply(preflight.snapshot.state)
+        return {"allowed": preflight.allowed, "reason": preflight.reason}
+
+    def _safety_complete_order(self, client_order_id: str) -> None:
+        """Commits the confirmed risk state and frees the matching reservation.
+
+        A store error latches the switch: the fill stands, but no further order
+        may go out while the shared state is unknown.
+        """
+        if not self._safety.enabled:
+            return
+        try:
+            self._safety.complete_order(
+                client_order_id, state=self._risk_mirror.to_state())
+        except SafetyStoreError as exc:
+            self._activate_effective_kill_switch(
+                f"shared order completion failed: {exc}")
+            raise
+
+    def _safety_abort_known_rejection(self, client_order_id: str) -> None:
+        """Frees the reservation of an order the exchange definitively rejected."""
+        if not self._safety.enabled:
+            return
+        self._safety.abort_known_rejection(client_order_id)
 
     def _can_open_new_positions(self, portfolio_value: float) -> tuple[bool, str]:
         if self._safety.enabled:
@@ -1412,6 +1399,7 @@ class CryptoTradingBot:
         recommendation: str = 'HOLD',
         reason: str = '',
         partial_take_profit: bool = False,
+        portfolio_value: float | None = None,
     ):
         """
         Executes a (simulated) trade.
@@ -1434,6 +1422,7 @@ class CryptoTradingBot:
             signal_confidence=signal_confidence,
             recommendation=recommendation,
             reason=reason,
+            portfolio_value=portfolio_value,
         )
 
     def _dry_run_hooks(self) -> _DryRunHooks:
@@ -1633,6 +1622,7 @@ class CryptoTradingBot:
         signal_confidence: float | None = None,
         recommendation: str = 'HOLD',
         reason: str = '',
+        portfolio_value: float | None = None,
     ):
         """Delegates to :func:`src.execution_service.execute_real_trade`."""
         return _service_execute_real_trade(
@@ -1650,6 +1640,10 @@ class CryptoTradingBot:
                 register_buy_timestamp=self._register_buy_timestamp,
                 register_sell_timestamp=self._register_sell_timestamp,
                 update_portfolio_balance=self._update_portfolio_balance,
+                pre_submit_order=self._safety_pre_submit_order,
+                complete_order=self._safety_complete_order,
+                abort_known_rejection=self._safety_abort_known_rejection,
+                activate_effective_kill_switch=self._activate_effective_kill_switch,
             ),
             coin,
             action,
@@ -1661,6 +1655,7 @@ class CryptoTradingBot:
             reason=reason,
             client_order_id=build_client_order_id(
                 self.run_id, self.config_hash, self.iteration, coin, action),
+            portfolio_value=portfolio_value,
             logger=logger,
         )
 

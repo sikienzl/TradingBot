@@ -1213,7 +1213,7 @@ def test_cost_budget_blocks_before_the_news_veto(caplog):
     config = _Config(max_entry_cost_bps=40.0, live_taker_fee_rate=0.0026,
                      live_slippage_rate=0.001)
 
-    with caplog.at_level(logging.INFO, logger="src.execution_service"):
+    with caplog.at_level(logging.INFO, logger="src.entry_candidate_loop"):
         open_new_positions(
             config, _portfolio(), hooks,
             {"BTC": {"price": 100.0}},
@@ -1552,7 +1552,7 @@ def test_existing_positions_are_not_bought_again(caplog):
     portfolio.open_trades["BTC"] = {"amount_coin": 1.0}
     portfolio.holdings["ETH"] = 1.0
 
-    with caplog.at_level(logging.DEBUG, logger="src.execution_service"):
+    with caplog.at_level(logging.DEBUG, logger="src.entry_candidate_loop"):
         open_new_positions(
             _Config(), portfolio, recorder.hooks(),
             {"BTC": {"price": 100.0}, "ETH": {"price": 50.0}},
@@ -1574,7 +1574,7 @@ def test_max_open_trades_reached_logs_instead_of_scanning(caplog):
     portfolio = _portfolio()
     portfolio.open_trades["XMR"] = {"amount_coin": 1.0}
 
-    with caplog.at_level(logging.INFO, logger="src.execution_service"):
+    with caplog.at_level(logging.INFO, logger="src.entry_candidate_loop"):
         open_new_positions(
             _Config(), portfolio, recorder.hooks(),
             {"BTC": {"price": 100.0}}, {"BTC": {"score": 1}}, ["BTC"], 1000.0,
@@ -1593,7 +1593,7 @@ def test_not_enough_cash_for_the_minimum_trade_logs_a_note(caplog):
     config = _Config(allow_partial_trades=False, min_trade_amount=10.0)
     portfolio = _portfolio(cash=20.0)
 
-    with caplog.at_level(logging.INFO, logger="src.execution_service"):
+    with caplog.at_level(logging.INFO, logger="src.entry_candidate_loop"):
         open_new_positions(
             config, portfolio, recorder.hooks(),
             {"BTC": {"price": 100.0}}, {"BTC": {"score": 1}}, ["BTC"], 1000.0,
@@ -1622,3 +1622,316 @@ def test_candidate_without_cash_records_the_blocked_reason(caplog):
     assert "Insufficient available funds (1000.00 EUR) for a trade of 5000.00 EUR" in caplog.text
     assert recorder.executed == []
     assert recorder.blocked[0]["reason"].startswith("insufficient_available_funds")
+
+
+# ---------------------------------------------------------------------------
+# Shared safety store authorisation around the real order
+# ---------------------------------------------------------------------------
+class _SafetyStub:
+    """Records the shared safety store callbacks made by the execution path.
+
+    ``events`` defaults to a private list but the tests pass the recorder's list
+    so the relative order of store calls and bot bookkeeping stays visible.
+    """
+
+    def __init__(
+        self,
+        *,
+        allowed: bool = True,
+        reason: str = "reserved",
+        events: list[Any] | None = None,
+        complete_error: Exception | None = None,
+        abort_error: Exception | None = None,
+    ) -> None:
+        self.allowed = allowed
+        self.reason = reason
+        self.events: list[Any] = [] if events is None else events
+        self._complete_error = complete_error
+        self._abort_error = abort_error
+
+    def hooks(self) -> dict[str, Any]:
+        return {
+            "pre_submit_order": self.pre_submit_order,
+            "complete_order": self.complete_order,
+            "abort_known_rejection": self.abort_known_rejection,
+            "activate_effective_kill_switch": self.activate_kill_switch,
+        }
+
+    def pre_submit_order(
+        self, *, action, coin, client_order_id, portfolio_value,
+    ) -> dict[str, Any]:
+        self.events.append(
+            ("preflight", action, coin, client_order_id, portfolio_value))
+        return {"allowed": self.allowed, "reason": self.reason}
+
+    def complete_order(self, client_order_id: str) -> None:
+        self.events.append(("complete", client_order_id))
+        if self._complete_error is not None:
+            raise self._complete_error
+
+    def abort_known_rejection(self, client_order_id: str) -> None:
+        self.events.append(("abort", client_order_id))
+        if self._abort_error is not None:
+            raise self._abort_error
+
+    def activate_kill_switch(self, reason: str) -> None:
+        self.events.append(("latch", reason))
+
+
+def _shared(config: _Config, recorder: _Recorder, safety: _SafetyStub,
+            **overrides: Any) -> RealTradeHooks:
+    """Real hooks plus the four shared safety callbacks of a cluster bot."""
+    return replace(recorder.real_hooks(), **safety.hooks(), **overrides)
+
+
+SAFETY_EVENTS = ("preflight", "complete", "abort", "latch")
+
+
+def safety_trace(events: list[Any]) -> list[Any]:
+    """The shared-store calls in the order they happened, from a shared trace."""
+    return [event for event in events if event[0] in SAFETY_EVENTS]
+
+
+def test_shared_authorisation_runs_after_the_local_checks_and_before_the_order():
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(events=recorder.events)
+    exchange = _ExchangeStub()
+
+    executed = execute_real_trade(
+        exchange, _Config(), _portfolio(), _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "buy", 100.0, 50.0,
+        client_order_id="cid-1", portfolio_value=1000.0,
+    )
+
+    assert executed is True
+    assert exchange.calls == [
+        ("market", "BTC/EUR"), ("open_orders", "BTC/EUR"),
+        ("buy", "BTC/EUR", 0.5, {"clientOrderId": "cid-1"}),
+    ]
+    assert safety_trace(recorder.events) == [
+        ("preflight", "buy", "BTC", "cid-1", 1000.0),
+        ("complete", "cid-1"),
+    ]
+    # The reservation is authorised before the fill is booked, and completed
+    # before the journal row exists.
+    assert recorder.events[:2] == [("preflight", "buy", "BTC", "cid-1", 1000.0),
+                                   ("confirm_fill", "buy-1")]
+    assert recorder.events.index(("buy_ts",)) < recorder.events.index(
+        ("complete", "cid-1"))
+    assert recorder.events.index(("complete", "cid-1")) < next(
+        index for index, event in enumerate(recorder.events)
+        if event[0] == "journal")
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Kill switch active (uncertain_order_outcome)",
+        "Shared risk state is older than 300s",
+        "Shared risk state is unreadable",
+        "Unresolved order reservation cid-0",
+        "Hourly BUY budget of 4 entries already reached",
+        "Daily loss limit reached",
+    ],
+)
+def test_shared_denial_keeps_the_order_off_the_exchange(reason, caplog):
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(allowed=False, reason=reason, events=recorder.events)
+    exchange = _ExchangeStub()
+
+    executed = execute_real_trade(
+        exchange, _Config(), _portfolio(), _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "buy", 100.0, 50.0,
+        client_order_id="cid-1", portfolio_value=1000.0,
+    )
+
+    assert executed is False
+    assert not [call for call in exchange.calls if call[0] in ("buy", "sell")]
+    assert recorder.events == [
+        ("preflight", "buy", "BTC", "cid-1", 1000.0)]
+    assert "Shared safety store blocked the buy order for BTC" in caplog.text
+    assert reason in caplog.text
+
+
+def test_shared_kill_switch_blocks_although_the_local_marker_is_clear(tmp_path):
+    config = _Config()
+    config.kill_switch_file = str(tmp_path / "STOP")
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(
+        allowed=False, reason="Kill switch active (peer latched it)",
+        events=recorder.events)
+
+    executed = execute_real_trade(
+        exchange=_ExchangeStub(), config=config, portfolio=_portfolio(),
+        performance=_performance(),
+        hooks=_shared(config, recorder, safety),
+        coin="BTC", action="buy", price=100.0, amount_in_base_currency=50.0,
+        client_order_id="cid-1", portfolio_value=1000.0,
+    )
+
+    assert executed is False
+    assert not (tmp_path / "STOP").exists()
+    assert ("latch", "Kill switch active (peer latched it)") not in recorder.events
+
+
+def test_shared_authorisation_also_gates_the_sell_side():
+    portfolio = _portfolio()
+    portfolio.holdings["BTC"] = 1.0
+    portfolio.open_trades["BTC"] = {
+        "buy_price": 90.0, "amount_coin": 1.0, "amount_base": 90.0,
+    }
+    recorder = _Recorder(fill=(1.0, 110.0, 110.0))
+    safety = _SafetyStub(allowed=False, reason="Shared risk state is unreadable",
+                         events=recorder.events)
+    exchange = _ExchangeStub()
+
+    executed = execute_real_trade(
+        exchange, _Config(), portfolio, _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "sell", 110.0, 110.0,
+        client_order_id="cid-2", portfolio_value=1000.0,
+    )
+
+    assert executed is False
+    assert exchange.calls == [("market", "BTC/EUR"), ("open_orders", "BTC/EUR")]
+    assert "BTC" in portfolio.open_trades
+    assert safety_trace(recorder.events) == [
+        ("preflight", "sell", "BTC", "cid-2", 1000.0)]
+
+
+def test_execution_lease_loss_blocks_before_the_shared_store_is_asked():
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(events=recorder.events)
+    exchange = _ExchangeStub()
+    hooks = _shared(_Config(), recorder, safety, assert_execution_owner=lambda: (
+        (_ for _ in ()).throw(RuntimeError("cluster lease lost"))))
+
+    with pytest.raises(RuntimeError, match="cluster lease lost"):
+        execute_real_trade(
+            exchange, _Config(), _portfolio(), _performance(), hooks,
+            "BTC", "buy", 100.0, 50.0,
+            client_order_id="cid-1", portfolio_value=1000.0,
+        )
+
+    assert safety.events == []
+    assert exchange.calls == [("market", "BTC/EUR"), ("open_orders", "BTC/EUR")]
+
+
+def test_ambiguous_submission_keeps_the_reservation_pending(tmp_path):
+    config = _Config()
+    config.kill_switch_file = str(tmp_path / "STOP")
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(events=recorder.events)
+    exchange = _ExchangeStub(order_error=ccxt.NetworkError("submission timeout"))
+
+    executed = execute_real_trade(
+        exchange, config, _portfolio(), _performance(),
+        _shared(config, recorder, safety),
+        "BTC", "buy", 100.0, 50.0,
+        client_order_id="cid-1", portfolio_value=1000.0,
+    )
+
+    # The switch is latched through the shared store, never through a file only
+    # this host can see, and the reservation stays pending for reconciliation.
+    assert executed is False
+    assert recorder.events == [
+        ("preflight", "buy", "BTC", "cid-1", 1000.0),
+        ("latch", "BUY BTC: submission timeout"),
+    ]
+    assert not (tmp_path / "STOP").exists()
+    # The idempotency key means the timeout is never turned into a second order.
+    assert sum(1 for call in exchange.calls if call[0] == "buy") == 1
+
+
+def test_confirmed_fill_completes_the_shared_reservation():
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(events=recorder.events)
+
+    executed = execute_real_trade(
+        _ExchangeStub(), _Config(), _portfolio(), _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "buy", 100.0, 50.0, client_order_id="cid-1",
+    )
+
+    assert executed is True
+    assert ("complete", "cid-1") in safety_trace(recorder.events)
+    assert not [event for event in recorder.events if event[0] == "latch"]
+
+
+def test_fill_confirmation_failure_latches_the_effective_kill_switch(tmp_path):
+    config = _Config()
+    config.kill_switch_file = str(tmp_path / "STOP")
+    recorder = _Recorder(fill_error=ValueError("remains non-terminal"))
+    safety = _SafetyStub(events=recorder.events)
+
+    executed = execute_real_trade(
+        _ExchangeStub(), config, _portfolio(), _performance(),
+        _shared(config, recorder, safety),
+        "BTC", "buy", 100.0, 50.0, client_order_id="cid-1",
+    )
+
+    assert executed is False
+    assert not (tmp_path / "STOP").exists()
+    assert [event for event in recorder.events if event[0] == "latch"] == [
+        ("latch", "BUY BTC: remains non-terminal")]
+
+
+def test_explicit_exchange_rejection_releases_the_reservation():
+    recorder = _Recorder(fill_error=ValueError("remains non-terminal"))
+    safety = _SafetyStub(events=recorder.events)
+    exchange = _ExchangeStub(buy_order={"id": "buy-no", "status": "rejected"})
+
+    executed = execute_real_trade(
+        exchange, _Config(), _portfolio(), _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "buy", 100.0, 50.0, client_order_id="cid-1",
+    )
+
+    assert executed is False
+    assert safety_trace(recorder.events)[-1] == ("abort", "cid-1")
+
+
+@pytest.mark.parametrize("status", ["open", "closed", None])
+def test_ambiguous_order_status_keeps_the_reservation_pending(status):
+    recorder = _Recorder(fill_error=ValueError("remains non-terminal"))
+    safety = _SafetyStub(events=recorder.events)
+    order = {"id": "buy-1"}
+    if status is not None:
+        order["status"] = status
+    exchange = _ExchangeStub(buy_order=order)
+
+    executed = execute_real_trade(
+        exchange, _Config(), _portfolio(), _performance(),
+        _shared(_Config(), recorder, safety),
+        "BTC", "buy", 100.0, 50.0, client_order_id="cid-1",
+    )
+
+    assert executed is False
+    assert not [event for event in recorder.events if event[0] == "abort"]
+
+
+def test_store_error_after_a_confirmed_fill_keeps_the_fill(tmp_path, caplog):
+    config = _Config()
+    config.kill_switch_file = str(tmp_path / "STOP")
+    recorder = _Recorder(fill=(0.5, 100.0, 50.0))
+    safety = _SafetyStub(events=recorder.events,
+                         complete_error=RuntimeError("store unreachable"))
+    portfolio = _portfolio()
+
+    with caplog.at_level(logging.ERROR, logger="src.execution_service"):
+        executed = execute_real_trade(
+            _ExchangeStub(), config, portfolio, _performance(),
+            _shared(config, recorder, safety),
+            "BTC", "buy", 100.0, 50.0, client_order_id="cid-1",
+        )
+
+    # The fill really happened, so it is accounted and never undone here; the
+    # reservation stays pending and the caller latches the effective switch.
+    assert executed is True
+    assert portfolio.open_trades["BTC"]["amount_coin"] == 0.5
+    assert ("complete", "cid-1") in recorder.events
+    assert not [event for event in recorder.events if event[0] == "latch"]
+    assert not (tmp_path / "STOP").exists()
+    assert "could not complete order cid-1" in caplog.text

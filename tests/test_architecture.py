@@ -58,6 +58,7 @@ LAYERS: dict[int, tuple[str, ...]] = {
         "daily_readiness",
         "dry_run_execution",
         "dry_run_safety_store",
+        "entry_candidate_loop",
         "entry_selection",
         "entry_filters",
         "env_file",
@@ -155,13 +156,13 @@ TRADING_BOT_IMPORTERS: frozenset[str] = frozenset({"init_kraken_paper"})
 # when a file shrinks; never raise them without an explicit decision. The
 # ceiling is the current line count, so a module can only ever move down.
 LINE_CEILINGS: dict[str, int] = {
-    "trading_bot.py": 2004,
+    "trading_bot.py": 1995,
     # Explicit decision: raising this ceiling is the cost of splitting
     # confirm_order_fill_record (cc 16 -> 3 + four stage helpers) and
     # execute_real_trade (cc 15 -> 9 + four stage helpers). Both splits add
     # signature/docstring boilerplate only, no new behaviour, and the cyclomatic
     # complexity ratchet in test_complexity.py is the tighter bound here.
-    "execution_service.py": 894,
+    "execution_service.py": 802,
     "entry_selection.py": 750,
     # Explicit decision: raising this ceiling is the cost of splitting
     # load_dashboard_data (cc 14 -> 1 + eight stage helpers) and _read_bot_log

@@ -7,6 +7,8 @@ importing the full trading bot.
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -348,3 +350,104 @@ def _compute_recent_pnl_guard_state(
         result["reason"] = "healthy_recent_window"
 
     return result
+
+
+# --- journal-backed entry guards ---------------------------------------------
+#
+# The three helpers below are the entry-gate guard bodies the bot used to own.
+# They read only the bot configuration and a journal frame obtained through the
+# caller's reader, so the bot keeps nothing but a thin delegator and the guards
+# stay testable without building a bot. The reader is called lazily: a disabled
+# guard never touches the journal and never logs a read error.
+
+
+def dynamic_excluded_entry_pairs(
+    config: Any,
+    frame_reader: Callable[[str], pd.DataFrame | None],
+) -> set[tuple[str, str]]:
+    """Builds a temporary exclusion set for recent coin/source entry pairs."""
+    if not config.dynamic_lossmaker_exclusion_enabled:
+        return set()
+
+    df = frame_reader("dynamic entry pair exclusions")
+    if df is None:
+        return set()
+
+    blocked_pairs = _compute_dynamic_lossmaker_entry_pairs(
+        df,
+        window=config.dynamic_lossmaker_window,
+        min_sells=config.dynamic_lossmaker_min_sells,
+        max_win_rate_pct=config.dynamic_lossmaker_max_win_rate_pct,
+        min_pnl_loss=config.dynamic_lossmaker_min_pnl_loss,
+        min_max_hold_exit_ratio=config.dynamic_lossmaker_min_max_hold_exit_ratio,
+        max_avg_hold_seconds=max(
+            float(config.uptrend_rules_fast_exit_seconds),
+            60.0,
+        ),
+    )
+    return blocked_pairs
+
+
+def degraded_entry_sources(
+    config: Any,
+    frame_reader: Callable[[str], pd.DataFrame | None],
+) -> set[str]:
+    """Builds a temporary blocklist for weak signal sources in fallback paths."""
+    if not config.dynamic_lossmaker_exclusion_enabled:
+        return set()
+
+    df = frame_reader("dynamic source exclusions")
+    if df is None:
+        return set()
+
+    return _compute_degraded_entry_sources(
+        df,
+        window=config.dynamic_lossmaker_window,
+        min_sells=config.dynamic_lossmaker_min_sells,
+        min_pnl_loss=config.dynamic_lossmaker_min_pnl_loss,
+        max_profit_factor=1.0,
+        max_avg_hold_seconds=max(
+            float(config.uptrend_rules_fast_exit_seconds),
+            120.0,
+        ),
+    )
+
+
+def recent_pnl_guard_state(
+    config: Any,
+    frame_reader: Callable[[str], pd.DataFrame | None],
+) -> dict[str, Any]:
+    """Builds a recent realized-PnL guard state to tighten entries in weak phases."""
+    if not config.recent_pnl_guard_enabled:
+        return {
+            "active": False,
+            "recent_trades": 0,
+            "recent_realized_pnl": 0.0,
+            "recent_profit_factor": 999.0,
+            "reason": "disabled",
+        }
+
+    df = frame_reader("recent PnL guard")
+    if df is None:
+        # A broken journal and an absent journal are different reasons.
+        readable = (
+            config.performance_log_enabled
+            and os.path.exists(config.performance_log_file)
+        )
+        reason = "journal_read_error" if readable else "journal_missing"
+        return {
+            "active": False,
+            "recent_trades": 0,
+            "recent_realized_pnl": 0.0,
+            "recent_profit_factor": 999.0,
+            "reason": reason,
+        }
+
+    return _compute_recent_pnl_guard_state(
+        df,
+        window=config.recent_pnl_guard_window,
+        min_trades=config.recent_pnl_guard_min_trades,
+        min_realized_pnl=config.recent_pnl_guard_min_realized_pnl,
+        max_profit_factor=config.recent_pnl_guard_max_profit_factor,
+        stale_after_hours=config.recent_pnl_guard_stale_hours,
+    )
