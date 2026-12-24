@@ -606,3 +606,133 @@ def test_main_stays_silent_about_releases_when_unset(tmp_path, monkeypatch):
     body = output.read_text(encoding="utf-8")
     assert "trading_model_release_enabled 0" in body
     assert "trading_model_release_present" not in body
+
+
+def _shared_marker(tmp_path, *, enabled=True, store_up=True, state_present=True,
+                   state_fresh=True, kill_switch=False, pending=False,
+                   age=timedelta(minutes=2)):
+    """Shared-safety status marker written the way the bot writes it."""
+    from src.shared_safety_health import SharedSafetyHealth, write_health_marker
+
+    path = tmp_path / "shared_safety.env"
+    assert write_health_marker(str(path), SharedSafetyHealth(
+        enabled=int(enabled),
+        store_up=int(store_up),
+        status_present=1,
+        state_present=int(state_present),
+        state_fresh=int(state_fresh),
+        kill_switch_active=int(kill_switch),
+        pending_order=int(pending),
+        checked_at=datetime(2026, 11, 25, 12, 0, tzinfo=UTC) - age,
+        reason="shared store reachable",
+    ))
+    return path
+
+
+def test_render_metrics_omits_shared_status_when_disabled(tmp_path):
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+
+    metrics = render_metrics(
+        tmp_path / "STOP", "", **_base_kwargs(tmp_path, now),
+    )
+
+    # The single-Pi and x86-64 profiles keep a host-local risk state, so they
+    # publish only the declaration and none of the shared availability gauges.
+    assert "trading_shared_safety_enabled 0" in metrics
+    assert "trading_shared_safety_status_present" not in metrics
+    assert "trading_shared_safety_store_up" not in metrics
+
+
+def test_render_metrics_publishes_the_shared_status(tmp_path):
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    marker = _shared_marker(tmp_path, kill_switch=True, pending=True)
+
+    metrics = render_metrics(
+        tmp_path / "STOP", "", **_base_kwargs(tmp_path, now),
+        shared_safety_health_file=str(marker),
+    )
+
+    assert "trading_shared_safety_enabled 1" in metrics
+    assert "trading_shared_safety_status_present 1" in metrics
+    assert "trading_shared_safety_store_up 1" in metrics
+    assert "trading_shared_safety_state_present 1" in metrics
+    assert "trading_shared_safety_state_fresh 1" in metrics
+    assert "trading_shared_safety_kill_switch_active 1" in metrics
+    assert "trading_shared_safety_pending_order 1" in metrics
+    assert "trading_shared_safety_status_age_seconds 120.000" in metrics
+
+
+def test_render_metrics_reports_a_missing_shared_marker_as_absent(tmp_path):
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    env_file = tmp_path / "deployment.env"
+    env_file.write_text(
+        "TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true\n", encoding="utf-8")
+
+    metrics = render_metrics(
+        tmp_path / "STOP", "", **_base_kwargs(tmp_path, now),
+        deployment_env_file=env_file,
+        shared_safety_health_file=str(tmp_path / "absent.env"),
+    )
+
+    assert "trading_shared_safety_enabled 1" in metrics
+    assert "trading_shared_safety_status_present 0" in metrics
+    assert "trading_shared_safety_store_up" not in metrics
+
+
+def test_render_metrics_ignores_a_malformed_shared_marker(tmp_path):
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    marker = tmp_path / "shared_safety.env"
+    marker.write_text(
+        "schema_version=2\nenabled=1\nstore_up=1\n", encoding="utf-8")
+
+    metrics = render_metrics(
+        tmp_path / "STOP", "", **_base_kwargs(tmp_path, now),
+        shared_safety_health_file=str(marker),
+    )
+
+    # A marker from another layout version cannot be turned into gauges without
+    # guessing, so it is absence - which alerts - not a healthy zero.
+    assert "trading_shared_safety_enabled 0" in metrics
+    assert "trading_shared_safety_status_present" not in metrics
+
+
+def test_main_publishes_shared_safety_from_environment(tmp_path, monkeypatch):
+    output = tmp_path / "textfile" / "trading_health.prom"
+    marker = _shared_marker(tmp_path, store_up=False, state_present=False,
+                            state_fresh=False)
+    monkeypatch.setenv("TRADING_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_KILL_SWITCH_FILE", str(tmp_path / "STOP"))
+    monkeypatch.setenv("RESEARCH_SIGNAL_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("HAILO_HEALTH_URL", "")
+    monkeypatch.setenv("TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE", str(marker))
+    monkeypatch.delenv("TRADING_MARKET_DATA_DIR", raising=False)
+    monkeypatch.delenv("TRADING_TASK_STATUS_FILES", raising=False)
+    monkeypatch.delenv("TRADING_DISK_PATHS", raising=False)
+    monkeypatch.delenv("ANALYTICS_DB_URL", raising=False)
+    monkeypatch.setenv("TRADING_HEALTH_METRICS_FILE", str(output))
+
+    assert main() == 0
+
+    body = output.read_text(encoding="utf-8")
+    assert "trading_shared_safety_enabled 1" in body
+    assert "trading_shared_safety_store_up 0" in body
+
+
+def test_main_stays_silent_about_shared_safety_when_unset(tmp_path, monkeypatch):
+    output = tmp_path / "textfile" / "trading_health.prom"
+    monkeypatch.setenv("TRADING_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_KILL_SWITCH_FILE", str(tmp_path / "STOP"))
+    monkeypatch.setenv("RESEARCH_SIGNAL_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("HAILO_HEALTH_URL", "")
+    monkeypatch.delenv("TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE", raising=False)
+    monkeypatch.delenv("TRADING_MARKET_DATA_DIR", raising=False)
+    monkeypatch.delenv("TRADING_TASK_STATUS_FILES", raising=False)
+    monkeypatch.delenv("TRADING_DISK_PATHS", raising=False)
+    monkeypatch.delenv("ANALYTICS_DB_URL", raising=False)
+    monkeypatch.setenv("TRADING_HEALTH_METRICS_FILE", str(output))
+
+    assert main() == 0
+
+    body = output.read_text(encoding="utf-8")
+    assert "trading_shared_safety_enabled 0" in body
+    assert "trading_shared_safety_status_present" not in body

@@ -14,11 +14,11 @@ stays **[⚠️ Partial]**.
 | 1 | Data basis and model lifecycle | **[⚠️ Partial]** Paired contract/checksum manifest, full per-side validation reports and training provenance stored in the manifest, a read-only `validate` inspection command, atomic activation/rollback, a fail-closed read of which release is live and a checksummed bundle channel to install a promoted release on another host are implemented, and the release CLI plus a pack/install round trip are exercised end to end by deployment CI. Candidate training and DFC compilation remain separate operator steps. | **[⚠️ Partial]** Same paired release tooling, manifest reports, validation command, active-release reader and bundle install path; DFC and target-device validation remain external, and no x86 worker is deployed. |
 | 2 | Decision pyramid and hardware fallback | **[✅ Implemented]** Volume, spread, and ATR gates run before any model or paid call, and the paid news veto runs after the pre-trade cost budget; the order is asserted end to end. Backend selection sits behind `src.inference_backend` with injected backends, and a dedicated CI job runs the Hailo→CPU→rules-only matrix with no Hailo package, device or model files installed. The backend that served each decision is counted on disk and exported as Prometheus gauges. | **[⚠️ Partial]** Same cascade, gates and per-decision backend counters; target-cluster service/device availability is not continuously exercised by CI, so a cluster fallback is detected from the exported backend mix rather than a readiness probe. |
 | 3 | News integration | **[✅ Implemented]** RSS items retain `published_at`/`fetched_at`, are deduplicated, and are additionally appended to an immutable per-item JSONL store (`src/news_item_store.py`) with a point-in-time replay helper; the opt-in structured final veto reads that store and fails closed when it has no fresh item. The store is bounded by the shared retention policy (`src/jsonl_retention.py`, `deploy/jsonl-retention.timer`). | **[⚠️ Partial]** Same code is available, but the inspected cluster has no configured paid provider/credentials, no retention unit installed and no `research-signal` unit, timer or cron entry at all, so its signal was months stale and its news store absent; Hailo features do not consume news. |
-| 4 | Hard risk and kill switch | **[✅ Implemented]** The daily anchor, loss-streak pause, hourly BUY budget and re-entry cooldowns are persisted in `TRADING_RISK_STATE_FILE` and restored at startup; unreadable or unwritable risk state blocks new entries and latches the persistent kill switch in live mode. | **[⚠️ Partial]** Same persisted state per node, but the file and the stop marker are host-local; no cluster-wide shared switch or distributed state store is implemented. |
+| 4 | Hard risk and kill switch | **[✅ Implemented]** The daily anchor, loss-streak pause, hourly BUY budget and re-entry cooldowns are persisted in `TRADING_RISK_STATE_FILE` and restored at startup; unreadable or unwritable risk state blocks new entries and latches the persistent kill switch in live mode. | **[⚠️ Partial]** A cluster-wide shared switch and shared risk store are implemented and opt-in (`TRADING_CLUSTER_SHARED_SAFETY_ENABLED`, `src/shared_safety_store.py`): one daily-loss budget, loss streak, hourly BUY budget, kill switch and in-flight order reservation per account and mode, checked immediately before every order with no host-local fallback. Neither inspected node enables it and its schema has not been created there, so the observed cluster still runs the host-local pair. |
 | 5 | Execution and costs | **[✅ Implemented]** Exchange fill/fee records, a pre-trade taker-fee + spread + slippage cost budget (`MAX_ENTRY_COST_BPS`), and a Kraken `cl_ord_id` per submission are in place; a submission timeout is reconciled instead of resubmitted and an unknown outcome latches the stop marker. Partial fills keep their requested amount in the journal, and `src.fill_reconciliation` now compares every journalled live order against the Kraken order history automatically (bot startup plus an hourly timer) and reports unmatched orders and quantity/fee differences, recording every pass in a bounded retained history so a mismatch can be dated. | **[⚠️ Partial]** Same controls and the same reconciliation code, but live exchange use remains unvalidated on the cluster. |
-| 6 | Single-Pi vs cluster operations | **[⚠️ Partial]** Local process lock, persisted live snapshot, startup balance comparison, open-order refusal, uncertain-order latch, and automatic journal-to-exchange fill reconciliation with alerting exist; deriving a trusted position snapshot from Kraken fills still needs operator review. | **[⚠️ Partial]** Optional account-scoped PostgreSQL advisory lease supplements local locks; shared PostgreSQL config and cluster deployment are operator prerequisites, the reconciliation marker and pass history are host-local, and fill-to-position reconstruction remains manual. |
+| 6 | Single-Pi vs cluster operations | **[⚠️ Partial]** Local process lock, persisted live snapshot, startup balance comparison, open-order refusal, uncertain-order latch, and automatic journal-to-exchange fill reconciliation with alerting exist; deriving a trusted position snapshot from Kraken fills still needs operator review. | **[⚠️ Partial]** Optional account-scoped PostgreSQL advisory lease supplements local locks, and the same database can carry the shared guardrail state and kill switch; shared PostgreSQL config and cluster deployment are operator prerequisites and neither node has either enabled, the reconciliation marker and pass history are host-local, and fill-to-position reconstruction remains manual. |
 | 7 | Evaluation and scorecard | **[✅ Implemented]** GO/HOLD/NO-GO and HOLD for insufficient data are implemented, with Pi systemd automation. A fresh `GO` verdict is a prerequisite for `DRY_RUN=false` and for `scripts/manage_model_release.py promote`, and every run is additionally appended to an immutable per-run verdict history (`src.scorecard_verdict_history.py`) that the weekly tuning cycle reads as its evidence chain. | **[⚠️ Partial]** Same gate code and monitoring rules; the inspected cluster deployment still does not show scorecard automation as part of its active bot topology, so the gate reads the marker produced by the Pi/cluster `scorecard-status` timer. |
-| 8 | Monitoring and alerting | **[⚠️ Partial]** Pi installer configures Alertmanager, a private HTTPS webhook relay, and kill-switch/Hailo/research health alerts plus bounded journal/bot-log/market-data staleness probes, scheduled-task exit-status markers for the daily review, weekly scorecard and weekly tuning units, disk-capacity gauges, fill-reconciliation presence/completeness/mismatch/staleness gauges plus pass-history streak, first-mismatch-age and history-freshness gauges, per-decision tabular inference backend mix gauges with fallback and rules-only alerts, opt-in active-model-release presence/verification gauges with missing-release and artifact-mismatch alerts, and an optional analytics-database probe; operator webhook configuration and staging delivery validation remain required. | **[⚠️ Partial]** Alert rules and relay are available in the repository, but cluster-specific installation/configuration and live receiver validation remain outstanding. |
+| 8 | Monitoring and alerting | **[⚠️ Partial]** Pi installer configures Alertmanager, a private HTTPS webhook relay, and kill-switch/Hailo/research health alerts plus bounded journal/bot-log/market-data staleness probes, scheduled-task exit-status markers for the daily review, weekly scorecard and weekly tuning units, disk-capacity gauges, fill-reconciliation presence/completeness/mismatch/staleness gauges plus pass-history streak, first-mismatch-age and history-freshness gauges, per-decision tabular inference backend mix gauges with fallback and rules-only alerts, opt-in active-model-release presence/verification gauges with missing-release and artifact-mismatch alerts, and an optional analytics-database probe; operator webhook configuration and staging delivery validation remain required. | **[⚠️ Partial]** Alert rules and relay are available in the repository, and the operational exporter publishes the shared-safety store/state/kill-switch/pending-order gauges behind the same enable flag, but cluster-specific installation/configuration, enabling the store and live receiver validation remain outstanding. |
 
 ### Third release profile: local x86-64 computer
 
@@ -281,9 +281,24 @@ entries blocked, and live mode additionally latches the persistent kill switch
 `src.execution_service.execute_real_trade` checks that marker before all live
 orders, so the guardrails and the switch always veto any signal source.
 
-**Next:** Keep the switch and the risk-state file host-local on the Pi, and give
-the CM5 profile a shared store plus an operator-controlled latch before running
-more than one bot process against one account.
+The CM5 profile can now share that state instead of keeping it per host. With
+`TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true` the same guardrail state, the
+persistent kill switch and a new in-flight order reservation live in the safety
+schema of the lease database (`src/shared_safety_store.py` on top of
+`src/trading_safety_store.py`), scoped by account, venue and mode, so a switch
+latched on one node stops the other and a paper run cannot move live state. The
+Pi and x86-64 profiles keep the host-local files above through
+`LocalFileSafetyBackend` and never open a database connection. There is no
+fallback in either direction: a cluster node in live mode refuses startup while
+the shared state is missing, stale or unreadable, and stops placing orders if the
+store is lost later. `scripts/manage_shared_safety_store.py` is the
+operator-controlled latch (`latch`/`clear`/`release-pending`) and never contacts
+the exchange.
+
+**Next:** The shared store is implemented and tested but not enabled on either
+inspected node, and its schema has not been created there. Create it, seed from
+the reconciled local state, and exercise `latch` against the actual shared
+database before running more than one bot process against one account.
 
 ### 5. Execution and fee logic
 
@@ -356,12 +371,17 @@ The inspected cluster separates `.74` bot/paper workloads from `.75` Hailo
 inference through a restricted localhost SSH tunnel. The current shadow run is
 isolated and simulated. An optional PostgreSQL session advisory lease is now
 available for candidate execution nodes and must be explicitly pointed at a
-shared database before cluster use. The single-Pi profile does not require
+shared database before cluster use. Since 2026-12-24 the same database can also
+carry the shared guardrail state, kill switch and order reservation
+(`TRADING_CLUSTER_SHARED_SAFETY_ENABLED`), which additionally requires the lease
+and reuses its connection string rather than introducing a second one. The
+single-Pi profile does not require
 PostgreSQL. `cluster-starter/` is
 generic infrastructure and its sample inventory does not map the production
 addresses.
 
-**Next:** Configure and exercise the shared PostgreSQL lease on the actual
+**Next:** Configure and exercise the shared PostgreSQL lease, and the shared
+safety store on top of it, on the actual
 cluster before enabling multiple execution candidates. Startup balance/open-
 order checks are implemented and journal fills are reconciled against the
 exchange automatically, but the reconciliation marker and the pass history are
@@ -631,8 +651,10 @@ cluster services.
 
 1. **P0: Prevent duplicate or unsafe orders.** A persistent independent kill
    switch, startup exchange reconciliation, one-process/local plus cluster-wide
-   execution ownership, and per-submission `cl_ord_id` idempotency are
-   implemented; the remaining gap is a cluster-wide shared switch.
+   execution ownership, per-submission `cl_ord_id` idempotency and a cluster-wide
+   shared switch and risk state are
+   implemented; validating the shared store against the actual cluster database
+   and enabling it remains.
 2. **P0: Fix live accounting and gates.** Exchange fees and spread are included
    in live approval and journaling, retries are idempotent, partial-fill state is
    preserved, and journal rows are reconciled against Kraken fill history
@@ -652,8 +674,8 @@ cluster services.
    Hailo, research-feed, scorecard, portfolio-snapshot, data-staleness,
    scheduled-task exit-status (daily review, weekly scorecard, weekly tuning and
    JSONL store retention), disk-capacity, analytics-database, live-mode
-   scorecard-gate, fill-reconciliation, tuning-apply-refusal and JSONL
-   store-size alerts are implemented; running
+   scorecard-gate, fill-reconciliation, tuning-apply-refusal, JSONL
+   store-size and cluster shared-safety store alerts are implemented; running
    the weekly scorecard on the cluster profile and staging delivery evidence for
    the private webhook remain. Retain a tested standalone Pi
    dashboard/scorecard path.
@@ -731,11 +753,18 @@ because `scripts/rollout_hybrid_cluster.sh`,
 `scripts/install_monitoring_host.sh` and `k8s/overlays/market-data-relay/` do not
 exist on `main`. The guide is `docs/hybrid_cluster.md`, and the decision gate is
 not wired into the decision pyramid: it cannot approve or veto a trade, and the
-risk guardrails and kill switch stay independent of it. None of the six is
-reachable from any profile's runtime: the Pi archive and the cluster image each
+risk guardrails and kill switch stay independent of it. Five of the six are
+unreachable from any profile's runtime: the Pi archive and the cluster image each
 copy an explicit `scripts/` list that does not include the comparison script, and
-nothing calls the bloom filter, the tax calculator, either store, the tick
-recorder or any hybrid module. The x86-64 archive does stage the comparison script
+nothing calls the bloom filter, the tax calculator, the dry-run store, the tick
+recorder or any hybrid module. The one wired port is
+`src/trading_safety_store.py`, which since 2026-12-24 is the PostgreSQL backend
+of `src/shared_safety_store.py`, the cluster shared safety store. That import is
+lazy on purpose: `psycopg` is not a Raspberry Pi dependency, so a Pi still
+imports the coordinator and treats a missing driver as a store outage that blocks
+new orders rather than a reason to fall back to the host-local files.
+`tests/test_capability_modules_inert.py` records the wiring in
+`WIRED_CAPABILITY_IMPORTERS` and fails for any further importer. The x86-64 archive does stage the comparison script
 and its three sibling report scripts, which is a manual research path on a
 workstation and not a deployed service. The stores, the tick recorder and the
 hybrid modules

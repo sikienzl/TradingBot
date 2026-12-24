@@ -129,6 +129,19 @@ def _python_files() -> list[Path]:
     return sorted(files)
 
 
+def _def_name(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Def name used in a ratchet key; a property setter gets a suffix.
+
+    ``@property`` and ``@name.setter`` are two separate functions with the same
+    name, so without the suffix their keys would collide and the ratchet could
+    not see both of them.
+    """
+    for decorator in node.decorator_list:
+        if isinstance(decorator, ast.Attribute) and decorator.attr == "setter":
+            return f"{node.name}.setter"
+    return node.name
+
+
 def _functions_in(path: Path) -> list[tuple[str, int, int]]:
     """Return ``(qualified name, line, complexity)`` for every def in a file."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -144,7 +157,7 @@ def _functions_in(path: Path) -> list[tuple[str, int, int]]:
             self.scope.pop()
 
         def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            self.scope.append(node.name)
+            self.scope.append(_def_name(node))
             self.rows.append((".".join(self.scope), node.lineno, _complexity_of(node)))
             self.generic_visit(node)
             self.scope.pop()

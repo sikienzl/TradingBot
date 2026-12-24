@@ -3,6 +3,12 @@
 This module never creates, modifies or cancels exchange orders. It combines
 configuration, scorecard, kill-switch, reconciliation and cluster-lease checks
 that must pass before a live-trading rollout can be attempted.
+
+When the cluster shared safety store is enabled the effective risk state is the
+database row, not this host's files, so the local risk-state checks are replaced
+by :func:`check_shared_safety`. A missing, stale or unreadable shared state
+fails readiness; a disabled store keeps the previous local checks and never
+fails a cluster process over a snapshot it deliberately does not use.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import os
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from src.data_staleness import latest_market_timestamp
@@ -20,6 +27,18 @@ from src.fill_reconciliation import (
     resolve_reconciliation_config,
 )
 from src.scorecard_gate import scorecard_gate_settings
+from src.shared_safety_config import (
+    SharedSafetyConfigError,
+    SharedSafetySettings,
+    load_shared_safety_settings,
+)
+from src.shared_safety_store import (
+    SafetyStateMissing,
+    SafetyStoreError,
+    SharedSafetyCoordinator,
+    build_shared_safety_coordinator,
+    snapshot_age_seconds,
+)
 
 
 @dataclass(frozen=True)
@@ -88,8 +107,31 @@ def check_configuration() -> list[ReadinessCheck]:
         else "TRADING_FILL_RECONCILIATION_ENABLED is disabled",
     ))
 
+    checks.extend(
+        [] if shared_safety_enabled() else _local_risk_state_checks())
+
+    recording_enabled = _env_bool("RECORDING_ENABLED", False)
+    checks.append(ReadinessCheck(
+        "recorder_marker",
+        recording_enabled,
+        "market recorder is enabled" if recording_enabled
+        else "RECORDING_ENABLED is not true",
+    ))
+
+    return checks
+
+
+def _local_risk_state_checks() -> list[ReadinessCheck]:
+    """The host-local risk-state checks, used when shared safety is disabled.
+
+    These four checks describe a file on this machine. With the cluster safety
+    store enabled the effective risk state is the database row and the local
+    snapshot is intentionally unused, so reporting it would fail a cluster
+    process over a file it deliberately does not maintain.
+    """
     from src.risk_state import read_risk_state
 
+    checks: list[ReadinessCheck] = []
     risk_state_path = os.getenv("TRADING_RISK_STATE_FILE", ".trading_risk_state.json")
     risk_state = read_risk_state(risk_state_path)
     checks.append(ReadinessCheck(
@@ -144,16 +186,186 @@ def check_configuration() -> list[ReadinessCheck]:
         risk_age_fresh,
         "Risk state is fresh" if risk_age_fresh else "Risk state is stale",
     ))
-
-    recording_enabled = _env_bool("RECORDING_ENABLED", False)
-    checks.append(ReadinessCheck(
-        "recorder_marker",
-        recording_enabled,
-        "market recorder is enabled" if recording_enabled
-        else "RECORDING_ENABLED is not true",
-    ))
-
     return checks
+
+
+def safety_config_from_env() -> SimpleNamespace:
+    """The ``bot_config`` attributes the shared-safety loader reads.
+
+    Readiness runs as a standalone script without a bot instance, so it rebuilds
+    exactly the attributes :func:`load_shared_safety_settings` inspects. Keeping
+    the names identical to ``BotConfig`` is what makes the report describe the
+    same choice the bot would make. The operator CLI uses the same builder, so
+    ``scripts/manage_shared_safety_store.py`` and the readiness report can never
+    disagree about which store is authoritative on this host.
+    """
+    return SimpleNamespace(
+        dry_run=_env_bool("DRY_RUN", True),
+        exchange_name=os.getenv("EXCHANGE_NAME", "kraken").strip().lower(),
+        risk_state_file=os.getenv("TRADING_RISK_STATE_FILE", ".trading_risk_state.json"),
+        kill_switch_file=os.getenv("TRADING_KILL_SWITCH_FILE", ".trading_kill_switch"),
+        cluster_execution_lease_enabled=_env_bool(
+            "TRADING_CLUSTER_EXECUTION_LEASE_ENABLED", False),
+        cluster_execution_lease_database_url=os.getenv(
+            "TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL", "").strip(),
+        execution_account_id=os.getenv("TRADING_EXECUTION_ACCOUNT_ID", "").strip(),
+    )
+
+
+def shared_safety_enabled() -> bool:
+    """Whether the cluster safety store replaces this host's risk-state files.
+
+    An invalid shared-safety configuration counts as enabled: the operator did
+    ask for a shared store, so the local snapshot is not the risk state and must
+    not be presented as one. :func:`check_shared_safety` turns the same error
+    into failed checks, so readiness still fails closed.
+    """
+    try:
+        return load_shared_safety_settings(safety_config_from_env()).enabled
+    except SharedSafetyConfigError:
+        return True
+
+
+#: The shared-safety checks, in reporting order.
+_SHARED_SAFETY_CHECK_NAMES: tuple[str, ...] = (
+    "shared_safety_configured",
+    "shared_safety_reachable",
+    "shared_safety_schema_ready",
+    "shared_safety_state_present",
+    "shared_safety_state_readable",
+    "shared_safety_state_fresh",
+    "shared_kill_switch_clear",
+    "shared_safety_pending_order_clear",
+)
+
+
+def check_shared_safety() -> list[ReadinessCheck]:
+    """Checks for the cluster-wide safety store, empty when it is disabled.
+
+    Every check fails closed: an unreachable store, an absent schema, a missing,
+    unreadable or stale risk row, an unreadable kill switch or an unresolved
+    order reservation all block a live rollout, because none of them leaves the
+    process able to answer "is the shared state safe to trade against?".
+    """
+    config = safety_config_from_env()
+    try:
+        settings = load_shared_safety_settings(config)
+    except SharedSafetyConfigError as exc:
+        reason = f"shared safety configuration is invalid: {exc}"
+        return [
+            ReadinessCheck(
+                name,
+                False,
+                reason if name == "shared_safety_configured"
+                else f"not evaluated: {reason}",
+            )
+            for name in _SHARED_SAFETY_CHECK_NAMES
+        ]
+    if not settings.enabled:
+        return []
+
+    coordinator = build_shared_safety_coordinator(config)
+    reachable, reach_detail = coordinator.store_reachable()
+    schema_ready, schema_detail = coordinator.schema_ready()
+    checks = [
+        ReadinessCheck(
+            "shared_safety_configured",
+            True,
+            f"shared safety enabled (mode={settings.mode}, "
+            f"account={settings.account_id}, schema={settings.schema})",
+        ),
+        ReadinessCheck("shared_safety_reachable", reachable, reach_detail),
+        ReadinessCheck("shared_safety_schema_ready", schema_ready, schema_detail),
+    ]
+    checks.extend(_shared_safety_state_checks(coordinator, settings))
+    return checks
+
+
+@dataclass(frozen=True)
+class _SharedSafetyState:
+    """Outcome of the one shared-state readiness read."""
+
+    present: bool
+    readable: bool
+    fresh: bool
+    detail: str
+    age_seconds: float | None
+    pending_client_order_id: str | None
+
+
+def _read_shared_state(
+    coordinator: SharedSafetyCoordinator, settings: SharedSafetySettings
+) -> _SharedSafetyState:
+    """Translate one store read into readiness answers, never raising.
+
+    :meth:`SharedSafetyCoordinator.read_snapshot` is used instead of
+    ``refresh`` on purpose: ``refresh`` raises for exactly the conditions
+    readiness has to name separately - missing, unreadable and stale are three
+    different operator actions - while the preflight keeps using ``refresh``.
+    Freshness is compared against the configured limit here rather than taken
+    from the snapshot flag, so the report states the threshold it applied.
+    """
+    try:
+        snapshot = coordinator.read_snapshot()
+    except SafetyStateMissing as exc:
+        return _SharedSafetyState(False, False, False, str(exc), None, None)
+    except SafetyStoreError as exc:
+        return _SharedSafetyState(
+            False, False, False, f"shared risk state cannot be read: {exc}",
+            None, None,
+        )
+    age = snapshot_age_seconds(snapshot)
+    readable = not snapshot.unreadable
+    return _SharedSafetyState(
+        present=readable and snapshot.state.restored,
+        readable=readable,
+        fresh=(
+            readable
+            and age is not None
+            and age <= float(settings.max_state_age_seconds)
+        ),
+        detail=f"shared risk state revision {snapshot.revision}",
+        age_seconds=age,
+        pending_client_order_id=snapshot.pending_client_order_id,
+    )
+
+
+def _shared_safety_state_checks(
+    coordinator: SharedSafetyCoordinator,
+    settings: SharedSafetySettings,
+) -> list[ReadinessCheck]:
+    state = _read_shared_state(coordinator, settings)
+    switch = coordinator.kill_switch_snapshot()
+
+    age_detail = (
+        f"shared risk state is {state.age_seconds:.0f}s old "
+        f"(limit {settings.max_state_age_seconds}s)"
+        if state.age_seconds is not None
+        else "shared risk state has no usable timestamp"
+    )
+    if switch.readable:
+        kill_detail = (
+            f"shared kill switch is active: {switch.reason or 'reason unknown'}"
+            if switch.active else "shared kill switch is clear"
+        )
+    else:
+        kill_detail = f"shared kill switch state is unknown: {switch.reason}"
+
+    return [
+        ReadinessCheck("shared_safety_state_present", state.present, state.detail),
+        ReadinessCheck(
+            "shared_safety_state_readable", state.readable,
+            "shared risk state parses" if state.readable else state.detail),
+        ReadinessCheck(
+            "shared_safety_state_fresh", state.fresh,
+            age_detail if state.readable else state.detail),
+        ReadinessCheck("shared_kill_switch_clear", not switch.active, kill_detail),
+        ReadinessCheck(
+            "shared_safety_pending_order_clear",
+            state.readable and state.pending_client_order_id is None,
+            "no unresolved order reservation" if state.readable else state.detail,
+        ),
+    ]
 
 
 def check_scorecard() -> ReadinessCheck:
@@ -388,6 +600,7 @@ def check_market_data(now: datetime | None = None) -> list[ReadinessCheck]:
 
 def run_staging_readiness(exchange: Any | None = None) -> list[ReadinessCheck]:
     checks = check_configuration()
+    checks.extend(check_shared_safety())
     checks.extend(check_market_data())
     checks.append(check_scorecard())
     checks.append(check_cluster_lease())

@@ -51,6 +51,13 @@ Environment=TRADING_DEPLOYMENT_ENV_FILE=/opt/trading_2/.env
 # cannot fire, which is correct for a host that has no paired releases.
 # TRADING_MODEL_RELEASE_ROOT is read-only here - the exporter never writes to
 # the release root and never follows an active link outside releases/.
+# Cluster-wide shared safety store marker written by the bot
+# (src.shared_safety_health.py). Keep it identical to
+# TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE in the bot deployment .env. Read-only
+# here: the exporter reads this marker and never contacts the store, so the path
+# is deliberately absent from ReadWritePaths. On a host that does not run the
+# shared store there is no marker and only the enabled gauge is published.
+Environment=TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE=/opt/trading_2/results/shared_safety/latest_status.env
 ExecStart=/opt/trading_2/.venv/bin/python -m scripts.export_operational_health
 NoNewPrivileges=true
 PrivateTmp=true

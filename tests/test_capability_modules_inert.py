@@ -17,6 +17,10 @@ running process:
 3. No ``deploy`` unit starts a capability module.
 4. No deployment script or role references a capability module.
 5. ``grpcio`` and ``prometheus_client`` stay out of every requirements file.
+
+A port that a later change wired into a release profile on purpose is listed in
+``WIRED_CAPABILITY_IMPORTERS`` together with the runtime modules allowed to
+reach it, so the decision stays explicit and a second importer still fails.
 """
 
 from __future__ import annotations
@@ -45,9 +49,20 @@ CAPABILITY_MODULES: frozenset[str] = frozenset({
     "bloom_filter",
     "german_tax_calculator",
     "dry_run_safety_store",
-    "trading_safety_store",
     "kraken_websocket_v2",
 })
+
+# A ported module that a later change wired into a release profile on purpose,
+# with the runtime modules allowed to reach it. The wiring stays reviewable:
+# a second importer, or wiring another capability module, still fails here.
+WIRED_CAPABILITY_IMPORTERS: dict[str, tuple[str, ...]] = {
+    # Wired on 2026-12-24 as the PostgreSQL backend of the cluster shared
+    # safety store. The import is lazy on purpose: ``psycopg`` is not a
+    # Raspberry Pi dependency, so a Pi must be able to import the coordinator
+    # without it, and a missing driver is a store outage that blocks new orders
+    # rather than a reason to fall back to the host-local files.
+    "trading_safety_store": ("shared_safety_store",),
+}
 
 # The only imports allowed inside the capability set. The hybrid relay is the
 # cluster edge tier and wires the transport, bridge, metrics and tick client
@@ -87,6 +102,8 @@ def _src_imports(path: Path) -> set[str]:
             if node.level and node.level > 0:
                 if node.module:
                     found.add(node.module.split(".")[0])
+            elif node.module == "src":
+                found.update(alias.name for alias in node.names)
             elif node.module and node.module.startswith("src."):
                 found.add(node.module.split(".")[1])
         elif isinstance(node, ast.Import):
@@ -150,6 +167,26 @@ def test_no_other_src_module_reaches_a_capability_module() -> None:
         "deliberate decision: update the architecture docs, the release "
         "profile prerequisites and this guard together."
     )
+
+
+def test_wired_capability_modules_keep_their_documented_importers() -> None:
+    """A wired port may only be reached by the runtime modules listed above."""
+    modules = _all_src_modules()
+    for name, allowed in sorted(WIRED_CAPABILITY_IMPORTERS.items()):
+        assert name in modules, f"src/{name}.py is missing"
+        importers = {
+            importer
+            for importer, path in sorted(modules.items())
+            if importer != name and name in _src_imports(path)
+        }
+        unexpected = sorted(importers - set(allowed))
+        assert not unexpected, (
+            f"src/{name}.py gained the runtime importer(s) {unexpected}; only "
+            f"{', '.join(sorted(allowed))} is documented. Wiring a capability "
+            "module deeper into a release profile is a deliberate decision: "
+            "update the architecture docs, the release profile prerequisites "
+            "and this guard together."
+        )
 
 
 def test_capability_modules_stay_a_closed_component() -> None:

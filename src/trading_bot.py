@@ -190,12 +190,25 @@ from src.exit_policy import (
     is_rules_uptrend_trade as _exit_is_rules_uptrend_trade,
 )
 from src.indicator_service import calculate_atr
-from src.journal_guards import (
+
+# Re-exported: the guard tests keep importing the pure computations here.
+from src.journal_guards import (  # noqa: F401
     _compute_degraded_entry_sources,
     _compute_dynamic_lossmaker_entry_pairs,
     _compute_recent_pnl_guard_state,
 )
-from src.kill_switch import activate_kill_switch
+from src.journal_guards import (
+    degraded_entry_sources as _journal_guards_degraded_entry_sources,
+)
+from src.journal_guards import (
+    dynamic_excluded_entry_pairs as _journal_guards_dynamic_excluded_entry_pairs,
+)
+from src.journal_guards import (
+    log_recent_pnl_guard_status as _journal_guards_log_recent_pnl_guard_status,
+)
+from src.journal_guards import (
+    recent_pnl_guard_state as _journal_guards_recent_pnl_guard_state,
+)
 from src.market_analysis import (
     analyze_markets as _market_analysis_analyze_markets,
 )
@@ -223,24 +236,21 @@ from src.portfolio_bootstrap import (
     update_portfolio_balance as _portfolio_bootstrap_update_balance,
 )
 from src.risk_guardrails import (
-    GuardrailState,
     can_open_new_positions,
     is_coin_in_reentry_cooldown,
-    register_buy_timestamp,
     resolve_reentry_cooldown_seconds,
 )
-from src.risk_state import RiskState, read_risk_state, write_risk_state
-from src.simulation import SimulationEngine
-from src.state_store import (
-    cooldown_remaining_minutes as _state_cooldown_remaining_minutes,
+from src.shared_safety_store import (
+    RiskMirror,
+    SafetyStoreError,
+    build_shared_safety_coordinator,
 )
+from src.simulation import SimulationEngine
 from src.state_store import current_day_key as _state_current_day_key
 from src.state_store import current_month_key as _state_current_month_key
 from src.state_store import normalize_ai_state as _state_normalize_ai_state
 from src.state_store import read_ai_copilot_state as _state_read_ai_copilot_state
-from src.state_store import read_auto_tune_state as _state_read_auto_tune_state
 from src.state_store import write_ai_copilot_state as _state_write_ai_copilot_state
-from src.state_store import write_auto_tune_state as _state_write_auto_tune_state
 from src.strategy_rules import rule_recommendation as get_rule_recommendation
 from src.trade_journal import (
     TRADE_JOURNAL_FIELDS as _TRADE_JOURNAL_FIELDS,
@@ -260,6 +270,12 @@ from src.trade_journal import (
 )
 from src.trade_journal import (
     journal_row as _trade_journal_journal_row,
+)
+from src.trade_journal import (
+    maybe_auto_tune_tabular_confidence as _trade_journal_maybe_auto_tune,
+)
+from src.trade_journal import (
+    read_journal_frame as _trade_journal_read_journal_frame,
 )
 from src.trade_journal import (
     recommend_tabular_threshold as _trade_journal_recommend_tabular_threshold,
@@ -384,16 +400,10 @@ class CryptoTradingBot:
             'closed_trades': 0,
             'by_source': defaultdict(lambda: {'buys': 0, 'sells': 0, 'pnl': 0.0}),
         }
-        self.daily_anchor_date: date | None = None
-        self.daily_anchor_value: float = 0.0
-        self.buy_timestamps_utc: list[datetime] = []
-        self.last_sell_timestamps_utc: dict[str, datetime] = {}
-        self.consecutive_losses: int = 0
-        self.buy_pause_until_utc: datetime | None = None
-        #: Path of the durable risk-state file ('' disables persistence).
-        self._risk_state_file = str(getattr(config, 'risk_state_file', '') or '')
-        #: True when the durable risk state exists but cannot be trusted.
-        self.risk_state_unreadable: bool = False
+        #: Authoritative risk counters, held by the safety store's mirror. Every
+        #: guardrail counter is read from here, never from a bot-local copy.
+        self._safety = build_shared_safety_coordinator(config, dry_run=config.dry_run)
+        self._risk_mirror = RiskMirror()
         self._restore_risk_state()
         _bootstrap_log_startup_details(logger, config, self.run_id, self.config_hash)
         self.exchange = self._initialize_exchange()
@@ -521,200 +531,37 @@ class CryptoTradingBot:
         """Delegates to :func:`src.market_analysis.dynamic_excluded_coins`."""
         return _market_analysis_dynamic_excluded_coins(self.config, logger=logger)
 
+    def _journal_frame_for_guards(self, purpose: str) -> pd.DataFrame | None:
+        """Delegates to :func:`src.trade_journal.read_journal_frame`."""
+        return _trade_journal_read_journal_frame(self.config, purpose, logger=logger)
+
     def _dynamic_excluded_entry_pairs(self) -> set[tuple[str, str]]:
-        """Builds a temporary exclusion set for recent coin/source entry pairs."""
-        if not self.config.dynamic_lossmaker_exclusion_enabled:
-            return set()
-
-        path = self.config.performance_log_file
-        if not self.config.performance_log_enabled or not os.path.exists(path):
-            return set()
-
-        try:
-            df = pd.read_csv(path)
-        except (
-            OSError,
-            UnicodeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as e:
-            logger.warning(
-                f"Journal could not be read for dynamic entry pair exclusions: {e}")
-            return set()
-
-        blocked_pairs = _compute_dynamic_lossmaker_entry_pairs(
-            df,
-            window=self.config.dynamic_lossmaker_window,
-            min_sells=self.config.dynamic_lossmaker_min_sells,
-            max_win_rate_pct=self.config.dynamic_lossmaker_max_win_rate_pct,
-            min_pnl_loss=self.config.dynamic_lossmaker_min_pnl_loss,
-            min_max_hold_exit_ratio=self.config.dynamic_lossmaker_min_max_hold_exit_ratio,
-            max_avg_hold_seconds=max(
-                float(self.config.uptrend_rules_fast_exit_seconds),
-                60.0,
-            ),
-        )
-        return blocked_pairs
+        """Delegates to :func:`src.journal_guards.dynamic_excluded_entry_pairs`."""
+        return _journal_guards_dynamic_excluded_entry_pairs(
+            self.config, self._journal_frame_for_guards)
 
     def _degraded_entry_sources(self) -> set[str]:
-        """Builds a temporary blocklist for weak signal sources in fallback paths."""
-        if not self.config.dynamic_lossmaker_exclusion_enabled:
-            return set()
-
-        path = self.config.performance_log_file
-        if not self.config.performance_log_enabled or not os.path.exists(path):
-            return set()
-
-        try:
-            df = pd.read_csv(path)
-        except (
-            OSError,
-            UnicodeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as e:
-            logger.warning(
-                f"Journal could not be read for dynamic source exclusions: {e}")
-            return set()
-
-        return _compute_degraded_entry_sources(
-            df,
-            window=self.config.dynamic_lossmaker_window,
-            min_sells=self.config.dynamic_lossmaker_min_sells,
-            min_pnl_loss=self.config.dynamic_lossmaker_min_pnl_loss,
-            max_profit_factor=1.0,
-            max_avg_hold_seconds=max(
-                float(self.config.uptrend_rules_fast_exit_seconds),
-                120.0,
-            ),
-        )
+        """Delegates to :func:`src.journal_guards.degraded_entry_sources`."""
+        return _journal_guards_degraded_entry_sources(
+            self.config, self._journal_frame_for_guards)
 
     def _recent_pnl_guard_state(self) -> dict[str, Any]:
-        """Builds a recent realized-PnL guard state to tighten entries in weak phases."""
-        if not self.config.recent_pnl_guard_enabled:
-            return {
-                "active": False,
-                "recent_trades": 0,
-                "recent_realized_pnl": 0.0,
-                "recent_profit_factor": 999.0,
-                "reason": "disabled",
-            }
-
-        path = self.config.performance_log_file
-        if not self.config.performance_log_enabled or not os.path.exists(path):
-            return {
-                "active": False,
-                "recent_trades": 0,
-                "recent_realized_pnl": 0.0,
-                "recent_profit_factor": 999.0,
-                "reason": "journal_missing",
-            }
-
-        try:
-            df = pd.read_csv(path)
-        except (
-            OSError,
-            UnicodeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as e:
-            logger.warning(
-                f"Journal could not be read for recent PnL guard: {e}")
-            return {
-                "active": False,
-                "recent_trades": 0,
-                "recent_realized_pnl": 0.0,
-                "recent_profit_factor": 999.0,
-                "reason": "journal_read_error",
-            }
-
-        return _compute_recent_pnl_guard_state(
-            df,
-            window=self.config.recent_pnl_guard_window,
-            min_trades=self.config.recent_pnl_guard_min_trades,
-            min_realized_pnl=self.config.recent_pnl_guard_min_realized_pnl,
-            max_profit_factor=self.config.recent_pnl_guard_max_profit_factor,
-            stale_after_hours=self.config.recent_pnl_guard_stale_hours,
-        )
+        """Delegates to :func:`src.journal_guards.recent_pnl_guard_state`."""
+        return _journal_guards_recent_pnl_guard_state(
+            self.config, self._journal_frame_for_guards)
 
     def _log_recent_pnl_guard_status(self, state: dict[str, Any]) -> None:
-        active = bool(state.get('active', False))
-        journal_age = state.get('journal_age_hours')
-        freshness = (
-            'unknown' if journal_age is None
-            else 'stale' if state.get('journal_stale', False)
-            else 'fresh'
-        )
-        log = logger.warning if active else logger.info
-        log(
-            "Recent PnL guard %s: trades=%d, pnl=%.6f %s, pf=%.4f, "
-            "reason=%s, journal_age_hours=%s, journal_stale=%s, journal_freshness=%s, "
-            "stale_after_hours=%.1f, latest_closed_trade=%s",
-            'active' if active else 'inactive',
-            int(state.get('recent_trades', 0)),
-            float(state.get('recent_realized_pnl', 0.0)),
+        """Delegates to :func:`src.journal_guards.log_recent_pnl_guard_status`."""
+        _journal_guards_log_recent_pnl_guard_status(
+            state,
             self.config.base_currency,
-            float(state.get('recent_profit_factor', 999.0)),
-            str(state.get('reason', 'n/a')),
-            f"{float(journal_age):.1f}" if journal_age is not None else "unknown",
-            bool(state.get('journal_stale', False)),
-            freshness,
             self.config.recent_pnl_guard_stale_hours,
-            state.get('latest_closed_trade_at') or "unknown",
+            logger=logger,
         )
-
-    def _read_auto_tune_state(self) -> dict:
-        return _state_read_auto_tune_state(self.config.auto_tune_state_file)
-
-    def _write_auto_tune_state(self, state: dict):
-        _state_write_auto_tune_state(state, self.config.auto_tune_state_file)
-
-    def _cooldown_remaining_minutes(self, state: dict) -> float:
-        return _state_cooldown_remaining_minutes(
-            state, self.config.auto_tune_cooldown_minutes)
 
     def _maybe_auto_tune_tabular_confidence(self):
-        """Applies the recommended tabular threshold if requested."""
-        recommended = self._recommend_tabular_threshold_from_journal()
-        if recommended is None:
-            logger.info(
-                "ℹ️ No auto-tune threshold available (insufficient valid journal data).")
-            return
-
-        if self.config.auto_tune_tabular_confidence:
-            state = self._read_auto_tune_state()
-            remaining = self._cooldown_remaining_minutes(state)
-            if remaining > 0:
-                logger.info(
-                    f"⏱️ AUTO_TUNE cooldown active: next update in approx. {remaining:.1f} min."
-                )
-                return
-
-            old = self.config.tabular_min_confidence
-            max_delta = max(0.0, self.config.auto_tune_max_delta)
-            if max_delta > 0:
-                lower = old - max_delta
-                upper = old + max_delta
-                adjusted = min(max(recommended, lower), upper)
-            else:
-                adjusted = recommended
-
-            # Protect: stay within configured search range
-            adjusted = min(max(adjusted, self.config.auto_tune_threshold_min),
-                           self.config.auto_tune_threshold_max)
-            self.config.tabular_min_confidence = adjusted
-            logger.info(
-                f"✅ AUTO_TUNE active: TABULAR_MIN_CONFIDENCE {old:.2f} -> {adjusted:.2f} "
-                f"(recommended {recommended:.2f}, max_delta {max_delta:.2f})")
-
-            self._write_auto_tune_state({
-                'last_applied_at': datetime.now(UTC).isoformat(),
-                'last_recommended': recommended,
-                'last_applied': adjusted,
-            })
-        else:
-            logger.info(
-                f"ℹ️ AUTO_TUNE disabled. Recommended TABULAR_MIN_CONFIDENCE: {recommended:.2f}")
+        """Delegates to :func:`src.trade_journal.maybe_auto_tune_tabular_confidence`."""
+        _trade_journal_maybe_auto_tune(self.config, logger=logger)
 
     def _read_ai_copilot_state(self, path: str | None = None) -> dict:
         return _state_read_ai_copilot_state(
@@ -916,12 +763,10 @@ class CryptoTradingBot:
         return result
 
     def _register_buy_timestamp(self):
-        self.buy_timestamps_utc = register_buy_timestamp(self.buy_timestamps_utc)
-        self._persist_risk_state()
+        self._safety.register_buy(self._risk_mirror)
 
     def _register_sell_timestamp(self, coin: str):
-        self.last_sell_timestamps_utc[coin] = datetime.now(UTC)
-        self._persist_risk_state()
+        self._safety.register_sell(self._risk_mirror, coin)
 
     def _resolve_reentry_cooldown_seconds(self, current_price: float, atr: float) -> tuple[int, str]:
         """Returns an effective re-entry cooldown (seconds), optionally adjusted by volatility."""
@@ -936,76 +781,203 @@ class CryptoTradingBot:
         )
 
     def _refresh_daily_anchor(self, portfolio_value: float):
-        today_utc = datetime.now(UTC).date()
         if portfolio_value <= 0:
             return
-        if self.daily_anchor_date != today_utc:
-            self.daily_anchor_date = today_utc
-            self.daily_anchor_value = portfolio_value
-            self.consecutive_losses = 0
-            self.buy_pause_until_utc = None
+        if self.daily_anchor_date == datetime.now(UTC).date():
+            return
+        if self._safety.set_daily_anchor(self._risk_mirror, portfolio_value):
             logger.info(
-                f"🗓️ Daily-risk-anchor set: {portfolio_value:.2f} {self.config.base_currency} ({today_utc})")
-            self._persist_risk_state()
+                f"🗓️ Daily-risk-anchor set: {portfolio_value:.2f} {self.config.base_currency} ({self.daily_anchor_date})")
 
     def _restore_risk_state(self) -> None:
-        """Replays the risk counters persisted by an earlier process. An
-        unreadable file is never treated as "no risk state": the flag keeps new
-        entries blocked until an operator repairs it."""
-        state = read_risk_state(self._risk_state_file, logger=logger)
-        self.risk_state_unreadable = state.unreadable
-        if not state.restored:
+        """Replays the risk counters persisted by an earlier process.
+
+        Host-local profile: an unreadable file is never treated as "no risk
+        state" - the flag keeps new entries blocked until an operator repairs
+        it, exactly as before the shared store existed. Shared profile: missing,
+        corrupt or stale state is a startup failure in live mode, because the
+        daily-loss budget and the hourly BUY budget would be unknown; a dry-run
+        process may continue because it places no orders.
+        """
+        try:
+            snapshot = self._safety.load_into_mirror(self._risk_mirror)
+        except SafetyStoreError as exc:
+            self._risk_mirror.unreadable = True
+            if self._safety.enabled and not self.config.dry_run:
+                logger.critical(
+                    "⛔ Refusing to start: the shared risk state is unusable (%s), "
+                    "so the daily-loss budget and the hourly BUY budget are unknown.",
+                    exc)
+                raise
             return
-        self.daily_anchor_date = state.anchor_date
-        self.daily_anchor_value = state.anchor_value
-        self.consecutive_losses = state.consecutive_losses
-        self.buy_pause_until_utc = state.buy_pause_until_utc
-        self.buy_timestamps_utc = list(state.buy_timestamps_utc or [])
-        self.last_sell_timestamps_utc = dict(state.last_sell_timestamps_utc or {})
+        if not snapshot.state.restored:
+            return
         logger.info(
             "♻️ Restored risk state from %s: anchor=%.2f %s (%s) | loss streak=%d | BUYs=%d | cooldowns=%d",
-            self._risk_state_file, self.daily_anchor_value, self.config.base_currency,
-            self.daily_anchor_date, self.consecutive_losses,
-            len(self.buy_timestamps_utc), len(self.last_sell_timestamps_utc))
+            self._safety.settings.risk_state_file, self.daily_anchor_value,
+            self.config.base_currency, self.daily_anchor_date,
+            self.consecutive_losses, len(self.buy_timestamps_utc),
+            len(self.last_sell_timestamps_utc))
 
     def _persist_risk_state(self) -> None:
         """Persists the risk counters so a restart cannot erase the daily budget.
-        A live process that cannot write its risk state latches the kill switch
-        and stops; a simulated one only blocks further entries."""
-        if not self._risk_state_file:
-            return
-        snapshot = RiskState(
-            anchor_date=self.daily_anchor_date, anchor_value=self.daily_anchor_value,
-            consecutive_losses=self.consecutive_losses,
-            buy_pause_until_utc=self.buy_pause_until_utc,
-            buy_timestamps_utc=list(self.buy_timestamps_utc),
-            last_sell_timestamps_utc=dict(self.last_sell_timestamps_utc))
+
+        Only the counters a confirmed close owns - the loss streak and the BUY
+        pause - go through the store here. The daily anchor and the hourly BUY
+        budget keep whatever the store says they are, so a close on one node can
+        not roll back a budget another node spent. A live process that cannot
+        write its risk state latches the effective kill switch and stops; a
+        simulated one only blocks further entries.
+        """
         try:
-            write_risk_state(snapshot, self._risk_state_file, logger=logger)
+            self._safety.record_close_result(
+                self._risk_mirror,
+                consecutive_losses=self.consecutive_losses,
+                buy_pause_until_utc=self.buy_pause_until_utc,
+            )
         except RuntimeError as exc:
-            self.risk_state_unreadable = True
+            self._risk_mirror.unreadable = True
             logger.critical(
                 "⛔ Risk state could not be persisted (%s); new entries stay blocked "
-                "until the file is writable again.", exc)
+                "until it is writable again.", exc)
             if not self.config.dry_run:
-                activate_kill_switch(self.config, "risk state write failed", logger)
+                self._activate_effective_kill_switch("risk state write failed")
                 raise
 
-    def _risk_guardrail_state(self) -> GuardrailState:
-        """The live risk counters, including whether the durable state is unreadable."""
-        return GuardrailState(
-            buy_pause_until_utc=self.buy_pause_until_utc,
-            daily_anchor_value=self.daily_anchor_value,
-            buy_timestamps_utc=self.buy_timestamps_utc,
-            risk_state_unreadable=self.risk_state_unreadable,
-        )
+    def _activate_effective_kill_switch(self, reason: str) -> None:
+        """Latches the switch that is authoritative for this profile.
+
+        That is the shared row when shared safety is enabled and the host-local
+        marker otherwise; a cluster switch must never be latched by writing a
+        file only one node can see, and a local switch must never depend on a
+        database.
+        """
+        try:
+            self._safety.activate_kill_switch(reason)
+        except SafetyStoreError as exc:
+            logger.critical(
+                "⛔ Kill switch could not be latched (%s); the process stops anyway.",
+                exc)
+            raise
+        logger.error("🛑 Kill switch latched: %s", reason)
+
+    # --- shared safety store, order execution path ------------------------------
+    #
+    # The callbacks :mod:`src.execution_service` uses around the real exchange
+    # call. They are inert unless the shared store is enabled, so a single-node
+    # bot keeps the local checks it already ran and never gains a database tie.
+
+    def _safety_pre_submit_order(self, *, action: str, coin: str,
+                                 client_order_id: str | None,
+                                 portfolio_value: float | None) -> dict[str, Any]:
+        """Asks the shared store for the last word before the order goes out."""
+        if not self._safety.enabled or not client_order_id:
+            return {"allowed": True, "reason": "shared safety disabled"}
+        preflight = self._safety.preflight_order(
+            config=self.config, action=action, coin=coin,
+            client_order_id=client_order_id, portfolio_value=portfolio_value)
+        # The row the store just wrote is the authority for this process.
+        self._risk_mirror.apply(preflight.snapshot.state)
+        return {"allowed": preflight.allowed, "reason": preflight.reason}
+
+    def _safety_complete_order(self, client_order_id: str) -> None:
+        """Commits the confirmed risk state and frees the matching reservation.
+
+        A store error latches the switch: the fill stands, but no further order
+        may go out while the shared state is unknown.
+        """
+        if not self._safety.enabled:
+            return
+        try:
+            self._safety.complete_order(
+                client_order_id, state=self._risk_mirror.to_state())
+        except SafetyStoreError as exc:
+            self._activate_effective_kill_switch(
+                f"shared order completion failed: {exc}")
+            raise
+
+    def _safety_abort_known_rejection(self, client_order_id: str) -> None:
+        """Frees the reservation of an order the exchange definitively rejected."""
+        if not self._safety.enabled:
+            return
+        self._safety.abort_known_rejection(client_order_id)
 
     def _can_open_new_positions(self, portfolio_value: float) -> tuple[bool, str]:
+        if self._safety.enabled:
+            # In shared mode the row is the authority: another node may have
+            # spent the hourly budget or set the anchor since the last write.
+            try:
+                self._safety.load_into_mirror(self._risk_mirror)
+            except SafetyStoreError as exc:
+                self._risk_mirror.unreadable = True
+                return False, f"Shared risk state unusable - {exc}"
         return can_open_new_positions(
             self.config,
-            self._risk_guardrail_state(),
+            self._risk_mirror.guardrail_state(),
             portfolio_value,
         )
+
+    # --- mirrored risk counters -------------------------------------------------
+    #
+    # The safety store owns these counters; the attributes below are the view the
+    # rest of the bot reads. Assigning one changes the mirror only - it becomes
+    # durable through the coordinator, never through a bot-local file.
+
+    @property
+    def daily_anchor_date(self) -> date | None:
+        return self._risk_mirror.anchor_date
+
+    @daily_anchor_date.setter
+    def daily_anchor_date(self, value: date | None) -> None:
+        self._risk_mirror.anchor_date = value
+
+    @property
+    def daily_anchor_value(self) -> float:
+        return self._risk_mirror.anchor_value
+
+    @daily_anchor_value.setter
+    def daily_anchor_value(self, value: float) -> None:
+        self._risk_mirror.anchor_value = float(value)
+
+    @property
+    def buy_timestamps_utc(self) -> list[datetime]:
+        return self._risk_mirror.buy_timestamps_utc
+
+    @buy_timestamps_utc.setter
+    def buy_timestamps_utc(self, value: list[datetime]) -> None:
+        self._risk_mirror.buy_timestamps_utc = list(value)
+
+    @property
+    def last_sell_timestamps_utc(self) -> dict[str, datetime]:
+        return self._risk_mirror.last_sell_timestamps_utc
+
+    @last_sell_timestamps_utc.setter
+    def last_sell_timestamps_utc(self, value: dict[str, datetime]) -> None:
+        self._risk_mirror.last_sell_timestamps_utc = dict(value)
+
+    @property
+    def consecutive_losses(self) -> int:
+        return self._risk_mirror.consecutive_losses
+
+    @consecutive_losses.setter
+    def consecutive_losses(self, value: int) -> None:
+        self._risk_mirror.consecutive_losses = int(value)
+
+    @property
+    def buy_pause_until_utc(self) -> datetime | None:
+        return self._risk_mirror.buy_pause_until_utc
+
+    @buy_pause_until_utc.setter
+    def buy_pause_until_utc(self, value: datetime | None) -> None:
+        self._risk_mirror.buy_pause_until_utc = value
+
+    @property
+    def risk_state_unreadable(self) -> bool:
+        return self._risk_mirror.unreadable
+
+    @property
+    def _risk_state_file(self) -> str:
+        return self._safety.settings.risk_state_file
 
     def _log_performance_report(self):
         closed = self.performance['closed_trades']
@@ -1427,6 +1399,7 @@ class CryptoTradingBot:
         recommendation: str = 'HOLD',
         reason: str = '',
         partial_take_profit: bool = False,
+        portfolio_value: float | None = None,
     ):
         """
         Executes a (simulated) trade.
@@ -1449,6 +1422,7 @@ class CryptoTradingBot:
             signal_confidence=signal_confidence,
             recommendation=recommendation,
             reason=reason,
+            portfolio_value=portfolio_value,
         )
 
     def _dry_run_hooks(self) -> _DryRunHooks:
@@ -1648,6 +1622,7 @@ class CryptoTradingBot:
         signal_confidence: float | None = None,
         recommendation: str = 'HOLD',
         reason: str = '',
+        portfolio_value: float | None = None,
     ):
         """Delegates to :func:`src.execution_service.execute_real_trade`."""
         return _service_execute_real_trade(
@@ -1665,6 +1640,10 @@ class CryptoTradingBot:
                 register_buy_timestamp=self._register_buy_timestamp,
                 register_sell_timestamp=self._register_sell_timestamp,
                 update_portfolio_balance=self._update_portfolio_balance,
+                pre_submit_order=self._safety_pre_submit_order,
+                complete_order=self._safety_complete_order,
+                abort_known_rejection=self._safety_abort_known_rejection,
+                activate_effective_kill_switch=self._activate_effective_kill_switch,
             ),
             coin,
             action,
@@ -1676,6 +1655,7 @@ class CryptoTradingBot:
             reason=reason,
             client_order_id=build_client_order_id(
                 self.run_id, self.config_hash, self.iteration, coin, action),
+            portfolio_value=portfolio_value,
             logger=logger,
         )
 

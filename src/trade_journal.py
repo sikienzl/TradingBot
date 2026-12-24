@@ -28,6 +28,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.state_store import (
+    cooldown_remaining_minutes as _state_cooldown_remaining_minutes,
+)
+from src.state_store import read_auto_tune_state as _state_read_auto_tune_state
+from src.state_store import write_auto_tune_state as _state_write_auto_tune_state
+
 logger = logging.getLogger(__name__)
 
 TRADE_JOURNAL_FIELDS = [
@@ -301,26 +307,46 @@ def append_trade_journal(context: JournalContext, row: dict) -> None:
     context.analytics_writer.write_trade(row, config.base_currency)
 
 
+#: Failures that a readable trade journal can produce. Every journal consumer
+#: treats them the same way: log and fall back to "no journal data".
+JOURNAL_READ_ERRORS = (
+    OSError,
+    UnicodeError,
+    pd.errors.ParserError,
+    pd.errors.EmptyDataError,
+)
+
+
+def read_journal_frame(
+    config: Any,
+    purpose: str,
+    *,
+    logger: logging.Logger = logger,
+) -> pd.DataFrame | None:
+    """Reads the trade journal CSV for a guard, or ``None`` when unavailable.
+
+    A missing journal is silent (it is a normal state), a broken journal is
+    logged with the ``purpose`` of the caller. Callers keep their own fallback
+    value, so the guard semantics stay with the guard.
+    """
+    path = config.performance_log_file
+    if not config.performance_log_enabled or not os.path.exists(path):
+        return None
+    try:
+        return pd.read_csv(path)
+    except JOURNAL_READ_ERRORS as e:
+        logger.warning(f"Journal could not be read for {purpose}: {e}")
+        return None
+
+
 def recommend_tabular_threshold(
     config: Any,
     *,
     logger: logging.Logger = logger,
 ) -> float | None:
     """Recommends a confidence threshold based on historical sell trades."""
-    path = config.performance_log_file
-    if not os.path.exists(path):
-        return None
-
-    try:
-        df = pd.read_csv(path)
-    except (
-        OSError,
-        UnicodeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ) as e:
-        logger.warning(
-            f"Journal could not be read for auto-tuning: {e}")
+    df = read_journal_frame(config, "auto-tuning", logger=logger)
+    if df is None:
         return None
 
     if df.empty or 'action' not in df.columns or 'pnl_base' not in df.columns or 'signal_confidence' not in df.columns:
@@ -368,3 +394,56 @@ def recommend_tabular_threshold(
         f"(trades={best[1]}, pnl={best[2]:.6f} {config.base_currency}, "
         f"avg={best[3]:.6f}, win_rate={best[4]:.2f}%)")
     return float(best[0])
+
+
+def maybe_auto_tune_tabular_confidence(
+    config: Any,
+    *,
+    logger: logging.Logger = logger,
+) -> None:
+    """Applies the recommended tabular threshold if requested.
+
+    The recommendation is journal-derived, the cooldown state file and the
+    threshold itself live on ``BotConfig``, so the whole loop belongs to the
+    journal-tuning collaborator instead of the orchestrator.
+    """
+    recommended = recommend_tabular_threshold(config, logger=logger)
+    if recommended is None:
+        logger.info(
+            "ℹ️ No auto-tune threshold available (insufficient valid journal data).")
+        return
+
+    if not config.auto_tune_tabular_confidence:
+        logger.info(
+            f"ℹ️ AUTO_TUNE disabled. Recommended TABULAR_MIN_CONFIDENCE: {recommended:.2f}")
+        return
+
+    state = _state_read_auto_tune_state(config.auto_tune_state_file)
+    remaining = _state_cooldown_remaining_minutes(
+        state, config.auto_tune_cooldown_minutes)
+    if remaining > 0:
+        logger.info(
+            f"⏱️ AUTO_TUNE cooldown active: next update in approx. {remaining:.1f} min."
+        )
+        return
+
+    old = config.tabular_min_confidence
+    max_delta = max(0.0, config.auto_tune_max_delta)
+    if max_delta > 0:
+        adjusted = min(max(recommended, old - max_delta), old + max_delta)
+    else:
+        adjusted = recommended
+
+    # Protect: stay within configured search range
+    adjusted = min(max(adjusted, config.auto_tune_threshold_min),
+                   config.auto_tune_threshold_max)
+    config.tabular_min_confidence = adjusted
+    logger.info(
+        f"✅ AUTO_TUNE active: TABULAR_MIN_CONFIDENCE {old:.2f} -> {adjusted:.2f} "
+        f"(recommended {recommended:.2f}, max_delta {max_delta:.2f})")
+
+    _state_write_auto_tune_state({
+        'last_applied_at': datetime.now(UTC).isoformat(),
+        'last_recommended': recommended,
+        'last_applied': adjusted,
+    }, config.auto_tune_state_file)

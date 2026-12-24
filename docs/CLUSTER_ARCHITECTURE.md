@@ -61,7 +61,7 @@ flowchart LR
 
 | Component | Responsibility | Important boundary |
 |---|---|---|
-| `.74` bot/paper host | Runs isolated paper/shadow workloads and operational services. The observed `trading-hailo-shadow-dryrun` container uses `DRY_RUN=true` and simulated data according to the runbook. | Exchange credentials and order execution stay on the bot side; the inference host does not need Kraken trading credentials. Enable the shared PostgreSQL execution lease before allowing another node to own the same account. |
+| `.74` bot/paper host | Runs isolated paper/shadow workloads and operational services. The observed `trading-hailo-shadow-dryrun` container uses `DRY_RUN=true` and simulated data according to the runbook. | Exchange credentials and order execution stay on the bot side; the inference host does not need Kraken trading credentials. Enable the shared PostgreSQL execution lease before allowing another node to own the same account, and enable the shared safety store so both nodes share one guardrail state and one kill switch. |
 | `.75` Hailo host | Serves local Hailo-8 inference using `trading-hailo-dryrun.service`, bound to `127.0.0.1:18001`. | Hailo is an optional accelerator backend. The running service and shadow workload are not evidence of live-trading readiness. |
 | Future x86 worker | Produces candidate models, runs chronological/Walk-Forward evaluation and AutoResearch, and compiles Hailo-compatible ONNX to `.hef` with DFC. | No x86 worker or automated promotion path was observed. It must not place orders or become a runtime dependency for a Pi. |
 
@@ -199,6 +199,59 @@ verified, cluster live execution must stop rather than fall back to local-only
 locks. Validate this behavior against the actual shared database before
 enabling a second execution process.
 
+The lease decides *who* may execute; it does not share the guardrail state, so a
+loss streak that stopped one node left the other node's budget untouched and a
+kill switch latched on one host did not stop the other. Setting
+`TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true` closes that gap.
+`src/shared_safety_store.py` selects its backend once from
+`src/shared_safety_config.py`: a cluster node with the lease enabled uses
+`PostgresSafetyBackend` on the same `TRADING_CLUSTER_EXECUTION_LEASE_DATABASE_URL`
+and the `trading_safety` schema of `src/trading_safety_store.py`, while a single
+node keeps the host-local `TRADING_RISK_STATE_FILE`/`TRADING_KILL_SWITCH_FILE`
+pair through `LocalFileSafetyBackend`. The daily anchor, loss streak, hourly BUY
+budget, re-entry cooldowns, the persistent kill switch and the in-flight order
+reservation then live in `safety_risk_v1`, `safety_kill_switch_v1` and
+`safety_orders_v1`, scoped by account, venue and mode - so a paper run on either
+node can never move live state.
+
+Every read must be present, readable, fresher than
+`TRADING_CLUSTER_SHARED_SAFETY_MAX_AGE_SECONDS` and free of an unresolved
+reservation before it is used, and every write is a bounded compare-and-set on the
+risk revision. Immediately before an order the bot runs `preflight_order()`: kill
+switch first (an unreadable switch counts as active), then the state, then the
+entry guardrails, and only then a committed reservation. There is no fallback in
+either direction. A cluster node with the feature enabled refuses to start in live
+mode when the store is unreachable or its state is missing, stale or unreadable,
+and it stops placing orders if the store is lost later; `psycopg` is not a
+Raspberry Pi dependency, so a missing driver is reported as a store outage rather
+than silently selecting the local files. `src/shared_safety_health.py` writes
+`results/shared_safety/latest_status.env` for monitoring and
+`scripts/check_live_staging_readiness.py` probes the same eight conditions.
+
+Bring the store up once per cluster before the first node starts with the feature
+enabled, then seed it from the reconciled local state of the node that already
+trades. `scripts/manage_shared_safety_store.py` is the operator entry point and
+never contacts the exchange:
+
+```sh
+.venv/bin/python -m scripts.manage_shared_safety_store.py init
+.venv/bin/python -m scripts.manage_shared_safety_store.py seed
+.venv/bin/python -m scripts.manage_shared_safety_store.py status
+.venv/bin/python -m scripts.manage_shared_safety_store.py latch --reason "operator halt"
+```
+
+`seed` refuses when the store already holds state, so it cannot replace live
+cluster state, and `init` is one-way: turning the feature off returns a node to
+its local files and leaves the tables in place. Rollback is therefore
+configuration-only - unset `TRADING_CLUSTER_SHARED_SAFETY_ENABLED` on every node
+and each host is back to its own files, with the shared switch no longer
+authoritative. This is implemented and covered by tests, and it is **not enabled
+on either inspected node**: neither node has the feature set, the schema has not
+been created there, and the PostgreSQL-backed integration tests stay skipped
+without a reachable database. Treat the cluster behaviour as implemented but not
+yet exercised in production until it is validated against the actual shared
+database.
+
 The append-only research news store (`data/research_news_items.jsonl`) is also a
 host-local file: it is written only by the node that runs
 `scripts/fetch_research_signal.py` and is read through the
@@ -234,12 +287,15 @@ previous append-only behaviour, and each pass keeps a rotating
 `<store>.bak-<UTC stamp>` copy for rollback.
 
 The durable risk-state file (`TRADING_RISK_STATE_FILE`) and the kill-switch
-marker are host-local files, not cluster services. Each node therefore keeps its
-own daily-loss budget, loss-streak pause, hourly BUY budget and re-entry
+marker are host-local files, not cluster services. With the shared safety store
+disabled - the current state on both inspected nodes - each node therefore keeps
+its own daily-loss budget, loss-streak pause, hourly BUY budget and re-entry
 cooldowns, and an uncertain order outcome or an unwritable risk-state file only
-latches that node's marker. A cluster-wide shared switch and a shared risk-state
-store remain open work; until they exist, run exactly one candidate execution
-node per account.
+latches that node's marker, so run exactly one candidate execution node per
+account. `TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true` moves that state and the
+switch into the safety schema of the lease database, which is the implemented
+answer described in **Cluster execution ownership** above; it is not enabled on
+either node yet, so treat it as available rather than in use.
 
 Fill reconciliation (`src.fill_reconciliation`) is likewise host-local and belongs
 to the node that owns the account: the bot pass reads that host's journal and the
@@ -364,11 +420,16 @@ Hailo inference behind `src/inference_backend.py` - and the package's two
 infrastructure test modules are dropped because
 `scripts/rollout_hybrid_cluster.sh`, `scripts/install_monitoring_host.sh` and
 `k8s/overlays/market-data-relay/` do not exist on `main`.
-All six ports are capability only: nothing calls `src/bloom_filter.py`,
-`src/german_tax_calculator.py`, either store, `src/kraken_websocket_v2.py` or any
+All six ports were capability only when they landed. Since 2026-12-24 one of
+them is wired on purpose: `src/trading_safety_store.py` is the PostgreSQL
+backend of `src/shared_safety_store.py`, the cluster shared safety store, and it
+is imported lazily so a node without `psycopg` still imports the coordinator and
+blocks new orders instead of falling back to host-local files. Nothing calls
+`src/bloom_filter.py`,
+`src/german_tax_calculator.py`, the dry-run store, `src/kraken_websocket_v2.py` or any
 hybrid module, and the Pi archive and the cluster image do not stage
 `scripts/rules_comparison.py` (each copies an explicit `scripts/` list), so no
-released runtime behaviour changes. The x86-64 archive does stage that script and
+other released runtime behaviour changes. The x86-64 archive does stage that script and
 its sibling report scripts, which is a research-only workstation path and still
 not a deployed service. The stores, the tick recorder and the five hybrid modules
 do travel with all three profiles

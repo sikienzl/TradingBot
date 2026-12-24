@@ -75,6 +75,7 @@ def render(
             str(write_release_root(tmp_path))
             if model_release_root is None else model_release_root
         ),
+        shared_safety_health_file=str(write_shared_marker(tmp_path)),
     )
 
 
@@ -262,6 +263,40 @@ def write_inference_stats_marker(
     return path
 
 
+def write_shared_marker(
+    tmp_path: Path,
+    *,
+    enabled: bool = True,
+    store_up: bool = True,
+    state_present: bool = True,
+    state_fresh: bool = True,
+    kill_switch: bool = False,
+    pending: bool = False,
+    age: timedelta = timedelta(minutes=2),
+) -> Path:
+    """Shared-safety status marker as ``src.shared_safety_health`` writes it.
+
+    Built with the real writer so the exporter is tested against the marker the
+    bot actually publishes, including the ``checked_unixtime`` the age gauge and
+    the availability alert key on.
+    """
+    from src.shared_safety_health import SharedSafetyHealth, write_health_marker
+
+    path = tmp_path / "shared_safety.env"
+    write_health_marker(str(path), SharedSafetyHealth(
+        enabled=int(enabled),
+        store_up=int(store_up),
+        status_present=1,
+        state_present=int(state_present),
+        state_fresh=int(state_fresh),
+        kill_switch_active=int(kill_switch),
+        pending_order=int(pending),
+        checked_at=datetime(2026, 11, 25, 12, 0, tzinfo=UTC) - age,
+        reason="shared store reachable",
+    ))
+    return path
+
+
 def exported_metric_names(tmp_path: Path) -> set[str]:
     """Metric families the operational-health exporter really emits.
 
@@ -291,7 +326,8 @@ def write_deployment_env(tmp_path: Path, *, dry_run: bool) -> Path:
     """The deployment ``.env`` the exporter reads ``DRY_RUN`` from."""
     env_file = tmp_path / "deployment.env"
     env_file.write_text(
-        f"DRY_RUN={'true' if dry_run else 'false'}\n", encoding="utf-8")
+        f"DRY_RUN={'true' if dry_run else 'false'}\n"
+        "TRADING_CLUSTER_SHARED_SAFETY_ENABLED=true\n", encoding="utf-8")
     return env_file
 
 
@@ -384,6 +420,25 @@ NEW_ALERTS = {
         "and trading_model_release_present == 0"
     ),
     "TradingModelReleaseArtifactMismatch": "trading_model_release_artifacts_ok == 0",
+    "TradingSharedSafetyStoreUnavailable": (
+        "trading_shared_safety_enabled == 1 "
+        "and (trading_shared_safety_status_present == 0 "
+        "or trading_shared_safety_status_age_seconds > 300 "
+        "or trading_shared_safety_store_up == 0)"
+    ),
+    "TradingSharedSafetyStateUnknown": (
+        "trading_shared_safety_enabled == 1 "
+        "and (trading_shared_safety_state_present == 0 "
+        "or trading_shared_safety_state_fresh == 0)"
+    ),
+    "TradingSharedKillSwitchActive": (
+        "trading_shared_safety_enabled == 1 "
+        "and trading_shared_safety_kill_switch_active == 1"
+    ),
+    "TradingSharedSafetyPendingOrder": (
+        "trading_shared_safety_enabled == 1 "
+        "and trading_shared_safety_pending_order == 1"
+    ),
     "TradingAlertRelayPreflightFailed": (
         'trading_task_last_exit_code{task="alert_relay_preflight"} != 0'
     ),
@@ -793,3 +848,110 @@ def test_missing_release_artifact_matches_the_mismatch_alert(tmp_path) -> None:
     values = release_render(tmp_path, str(root))
     assert values["trading_model_release_present"] == 1
     assert values["trading_model_release_artifacts_ok"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Cluster-wide shared safety store: the thing that authorises an order
+# ---------------------------------------------------------------------------
+
+def shared_render(tmp_path: Path, marker: Path | None) -> dict[str, float]:
+    """Gauge values for a cluster deployment with one shared-safety marker."""
+    body = render_metrics(
+        tmp_path / "STOP", "", tmp_path / "signal.json", tmp_path / "journal.csv",
+        tmp_path / "bot.log",
+        now=NOW,
+        scorecard_gate=scorecard_gate_settings(gate_env(tmp_path, None)),
+        deployment_env_file=write_deployment_env(tmp_path, dry_run=True),
+        shared_safety_health_file=str(marker) if marker is not None else "",
+    )
+    return gauge_values(body)
+
+
+def test_shared_store_publishes_the_full_status(tmp_path) -> None:
+    values = shared_render(tmp_path, write_shared_marker(tmp_path))
+    assert values["trading_shared_safety_enabled"] == 1
+    assert values["trading_shared_safety_status_present"] == 1
+    assert values["trading_shared_safety_store_up"] == 1
+    assert values["trading_shared_safety_state_present"] == 1
+    assert values["trading_shared_safety_state_fresh"] == 1
+    assert values["trading_shared_safety_kill_switch_active"] == 0
+    assert values["trading_shared_safety_pending_order"] == 0
+    assert 100 < values["trading_shared_safety_status_age_seconds"] < 140
+
+
+def test_single_node_profile_cannot_match_the_shared_alerts(tmp_path) -> None:
+    """A Pi without shared safety publishes enabled 0 and stays silent."""
+    env_file = tmp_path / "deployment.env"
+    env_file.write_text("DRY_RUN=true\n", encoding="utf-8")
+    body = render_metrics(
+        tmp_path / "STOP", "", tmp_path / "signal.json", tmp_path / "journal.csv",
+        tmp_path / "bot.log",
+        now=NOW,
+        scorecard_gate=scorecard_gate_settings(gate_env(tmp_path, None)),
+        deployment_env_file=env_file,
+        shared_safety_health_file=str(tmp_path / "absent.env"),
+    )
+    values = gauge_values(body)
+    assert values["trading_shared_safety_enabled"] == 0
+    # No availability claim is published for a store this host does not use.
+    assert "trading_shared_safety_status_present" not in values
+    assert "trading_shared_safety_store_up" not in values
+
+
+def test_missing_shared_marker_matches_the_unavailable_alert(tmp_path) -> None:
+    """The deployment asks for a shared store but the bot published nothing."""
+    values = shared_render(tmp_path, tmp_path / "absent.env")
+    assert values["trading_shared_safety_enabled"] == 1
+    assert values["trading_shared_safety_status_present"] == 0
+    assert "trading_shared_safety_store_up" not in values
+
+
+def test_unreadable_shared_marker_is_reported_as_absent(tmp_path) -> None:
+    marker = tmp_path / "shared_safety.env"
+    marker.write_text("schema_version=1\nenabled=1\nstore_up=not-a-number\n",
+                      encoding="utf-8")
+    values = shared_render(tmp_path, marker)
+    assert values["trading_shared_safety_enabled"] == 1
+    assert values["trading_shared_safety_status_present"] == 0
+
+
+def test_store_outage_matches_the_unavailable_alert(tmp_path) -> None:
+    values = shared_render(
+        tmp_path,
+        write_shared_marker(
+            tmp_path, store_up=False, state_present=False, state_fresh=False
+        ),
+    )
+    assert values["trading_shared_safety_store_up"] == 0
+    assert values["trading_shared_safety_state_present"] == 0
+    assert values["trading_shared_safety_state_fresh"] == 0
+
+
+def test_stale_shared_status_matches_both_alerts(tmp_path) -> None:
+    """A healthy marker that stopped being refreshed is still a finding."""
+    values = shared_render(
+        tmp_path,
+        write_shared_marker(tmp_path, age=timedelta(minutes=20), state_fresh=False),
+    )
+    assert values["trading_shared_safety_status_age_seconds"] > 300
+    assert values["trading_shared_safety_state_fresh"] == 0
+
+
+def test_absent_shared_state_row_matches_the_unknown_state_alert(tmp_path) -> None:
+    """The store answered, only the scope has no row: seeding, not an outage."""
+    values = shared_render(
+        tmp_path,
+        write_shared_marker(tmp_path, state_present=False, state_fresh=False),
+    )
+    assert values["trading_shared_safety_store_up"] == 1
+    assert values["trading_shared_safety_state_present"] == 0
+
+
+def test_shared_kill_switch_matches_its_own_alert(tmp_path) -> None:
+    values = shared_render(tmp_path, write_shared_marker(tmp_path, kill_switch=True))
+    assert values["trading_shared_safety_kill_switch_active"] == 1
+
+
+def test_unresolved_shared_reservation_matches_its_alert(tmp_path) -> None:
+    values = shared_render(tmp_path, write_shared_marker(tmp_path, pending=True))
+    assert values["trading_shared_safety_pending_order"] == 1

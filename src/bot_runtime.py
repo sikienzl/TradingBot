@@ -26,6 +26,7 @@ from .fill_reconciliation import reconcile_and_report, resolve_reconciliation_co
 from .fill_reconciliation_history import append_pass_from_env
 from .fill_reconciliation_report import STATUS_UNMATCHED
 from .scorecard_gate import scorecard_gate_refusal, scorecard_gate_settings
+from .shared_safety_health import health_from_status, write_health_marker
 
 
 def assert_live_scorecard_gate(bot: Any, logger: logging.Logger) -> None:
@@ -113,6 +114,31 @@ def run_bot(bot: Any, logger: logging.Logger) -> None:
         logger.info("👋 Bot stopped")
 
 
+def publish_shared_safety_health(bot: Any, logger: logging.Logger) -> None:
+    """Publish the shared-safety status the exporter turns into gauges.
+
+    The marker records the state the store reported, including the disabled
+    case, so a host without a shared store is visible instead of absent. A write
+    failure is logged and ignored: the store itself is what authorises an order,
+    and monitoring must never be the reason a trading iteration fails. The age
+    gauge then goes stale, which is what the alert rules watch.
+    """
+    safety = getattr(bot, "_safety", None)
+    if safety is None:
+        return
+    settings = getattr(safety, "settings", None)
+    path = str(getattr(settings, "health_file", "") or "")
+    if not path:
+        return
+    if write_health_marker(path, health_from_status(safety.status())):
+        return
+    logger.warning(
+        "Shared safety health marker could not be written to %s; "
+        "monitoring for the shared store is now stale.",
+        path,
+    )
+
+
 def _run_loop(bot: Any, logger: logging.Logger) -> None:
     bot._log_startup_banner()
     try:
@@ -123,6 +149,7 @@ def _run_loop(bot: Any, logger: logging.Logger) -> None:
                 f"\n🕒 Iteration {bot.iteration} - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
             bot._update_portfolio_balance()
+            publish_shared_safety_health(bot, logger)
             if bot.config.simulation_initial_balance_from_kraken:
                 bot.portfolio.simulation_iteration = bot.iteration
 

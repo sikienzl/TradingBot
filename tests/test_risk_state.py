@@ -15,10 +15,15 @@ import pytest
 from src.risk_state import (
     RISK_STATE_VERSION,
     RiskState,
+    apply_risk_snapshot,
     parse_risk_state,
+    parse_risk_state_payload,
     read_risk_state,
+    risk_state_age_seconds,
+    risk_state_revision_for_path,
     risk_state_to_payload,
     write_risk_state,
+    write_risk_state_cas,
 )
 
 NOW = datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC)
@@ -381,3 +386,308 @@ def test_write_failure_cleans_up_its_temporary_file(tmp_path, monkeypatch):
         write_risk_state(_state(), str(path))
     assert not path.exists()
     assert list(tmp_path.glob(".risk-state-*")) == []
+
+
+# ---------------------------------------------------------------------------
+# Snapshot metadata: the shared store needs an authoritative write time
+# ---------------------------------------------------------------------------
+def test_write_records_the_snapshot_timestamp(tmp_path):
+    path = tmp_path / "risk.json"
+    write_risk_state(_state(), str(path), now_utc=NOW)
+    loaded = read_risk_state(str(path))
+
+    assert loaded.updated_utc == NOW
+    assert loaded.updated_utc.tzinfo is UTC
+    # The host-local file has no compare-and-swap counter.
+    assert loaded.revision == 0
+
+
+def test_legacy_payload_without_a_timestamp_stays_readable():
+    """Files written before the shared store existed must not become invalid."""
+    state = parse_risk_state({"version": 1, "daily_anchor_value": 500.0})
+
+    assert state.unreadable is False
+    assert state.updated_utc is None
+    assert state.revision == 0
+
+
+@pytest.mark.parametrize("raw", ["yesterday", "", 0, 1, True, [], {},
+                                 "2026-13-45T99:99:99+00:00"])
+def test_parse_rejects_an_unusable_update_timestamp(raw):
+    with pytest.raises(ValueError,
+                       match="Risk state has an invalid update timestamp"):
+        parse_risk_state({"version": 1, "updated_utc": raw})
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-03-04T12:00:00+00:00", NOW),
+    ("2026-03-04T12:00:00", NOW),
+    ("2026-03-04T12:00:00+02:00", NOW - timedelta(hours=2)),
+])
+def test_parse_normalises_the_update_timestamp_to_utc(raw, expected):
+    state = parse_risk_state({"version": 1, "updated_utc": raw})
+
+    assert state.updated_utc == expected
+    assert state.updated_utc.tzinfo is UTC
+
+
+def test_update_timestamp_is_the_last_document_check():
+    """A broken guardrail is still reported before a broken timestamp."""
+    with pytest.raises(ValueError,
+                       match="Risk state has an invalid daily anchor value"):
+        parse_risk_state({
+            "version": 1,
+            "daily_anchor_value": -5,
+            "updated_utc": "yesterday",
+        })
+
+
+def test_read_fails_closed_on_a_malformed_timestamp(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "updated_utc": "recently",
+    }), encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        state = read_risk_state(str(path))
+
+    assert state.unreadable is True
+    assert state.restored is False
+    assert "is invalid" in caplog.text
+
+
+def test_parse_risk_state_payload_returns_the_declared_timestamp():
+    state, updated = parse_risk_state_payload({
+        "version": 1,
+        "updated_utc": "2026-03-04T12:00:00+00:00",
+        "consecutive_losses": 3,
+    })
+
+    assert updated == NOW
+    assert state.updated_utc == NOW
+    assert state.consecutive_losses == 3
+
+
+def test_parse_risk_state_payload_reports_an_absent_timestamp_as_none():
+    state, updated = parse_risk_state_payload({"version": 1})
+
+    assert updated is None
+    assert state.updated_utc is None
+
+
+def test_parse_risk_state_payload_fails_closed_like_the_plain_parser():
+    with pytest.raises(ValueError,
+                       match="Risk state has an invalid update timestamp"):
+        parse_risk_state_payload({"version": 1, "updated_utc": "soon"})
+
+
+# ---------------------------------------------------------------------------
+# Freshness
+# ---------------------------------------------------------------------------
+def test_age_is_unknown_without_a_timestamp():
+    assert risk_state_age_seconds(RiskState(), now_utc=NOW) is None
+
+
+def test_age_uses_the_snapshot_timestamp_not_the_local_clock():
+    state = RiskState(updated_utc=NOW)
+
+    assert risk_state_age_seconds(state, now_utc=NOW + timedelta(seconds=42)) == 42.0
+    # A future timestamp is a negative age: the caller must bound the check,
+    # so the value is reported rather than clamped to zero.
+    assert risk_state_age_seconds(state, now_utc=NOW - timedelta(seconds=5)) == -5.0
+
+
+def test_age_is_measured_against_utc_now_when_no_clock_is_given():
+    recent = datetime.now(UTC) - timedelta(seconds=3)
+
+    age = risk_state_age_seconds(RiskState(updated_utc=recent))
+
+    assert age is not None
+    assert 2.0 < age < 30.0
+
+
+# ---------------------------------------------------------------------------
+# Applying a shared snapshot to the mirrored bot view
+# ---------------------------------------------------------------------------
+def test_apply_risk_snapshot_copies_every_guardrail():
+    target = RiskState(
+        anchor_date=date(2026, 1, 1),
+        anchor_value=1.0,
+        consecutive_losses=9,
+        buy_pause_until_utc=NOW,
+        buy_timestamps_utc=[NOW],
+        last_sell_timestamps_utc={"BTC": NOW},
+        revision=7,
+    )
+    source = _state()
+    source.updated_utc = NOW
+    source.revision = 12
+
+    result = apply_risk_snapshot(target, source)
+
+    assert result is target
+    assert target.anchor_date == date(2026, 3, 4)
+    assert target.anchor_value == pytest.approx(1000.0)
+    assert target.consecutive_losses == 2
+    assert target.buy_pause_until_utc == NOW + timedelta(minutes=5)
+    assert target.buy_timestamps_utc == [NOW - timedelta(minutes=2)]
+    assert target.last_sell_timestamps_utc == {"BTC": NOW - timedelta(minutes=10)}
+    assert target.unreadable is False
+    assert target.updated_utc == NOW
+    assert target.revision == 12
+
+
+def test_apply_risk_snapshot_carries_the_revision_of_newer_state():
+    """A stale compare-and-swap token must never survive a reload."""
+    target = RiskState(revision=3)
+
+    apply_risk_snapshot(target, RiskState(revision=9))
+
+    assert target.revision == 9
+
+
+def test_apply_risk_snapshot_copies_the_unreadable_flag():
+    target = RiskState(anchor_value=500.0)
+
+    apply_risk_snapshot(target, RiskState(unreadable=True))
+
+    assert target.unreadable is True
+
+
+def test_apply_risk_snapshot_copies_containers_not_references():
+    buy_timestamps = [NOW - timedelta(minutes=1)]
+    last_sell = {"BTC": NOW - timedelta(minutes=9)}
+    source = RiskState(buy_timestamps_utc=buy_timestamps,
+                       last_sell_timestamps_utc=last_sell)
+    target = RiskState()
+
+    apply_risk_snapshot(target, source)
+    # The hourly budget is pruned in place by the guardrails, so a shared
+    # snapshot must not alias the store's own list.
+    target.buy_timestamps_utc.append(NOW)
+    target.last_sell_timestamps_utc["ETH"] = NOW
+
+    assert buy_timestamps == [NOW - timedelta(minutes=1)]
+    assert list(last_sell) == ["BTC"]
+
+
+def test_apply_risk_snapshot_normalises_absent_containers():
+    target = RiskState(buy_timestamps_utc=[NOW], last_sell_timestamps_utc={"BTC": NOW})
+
+    apply_risk_snapshot(target, RiskState())
+
+    assert target.buy_timestamps_utc == []
+    assert target.last_sell_timestamps_utc == {}
+
+
+def test_apply_risk_snapshot_carries_the_pending_reservation():
+    """A restart must still see an order the store has not resolved."""
+    target = RiskState()
+
+    apply_risk_snapshot(target, RiskState(pending_client_order_id="cid-42"))
+
+    assert target.pending_client_order_id == "cid-42"
+
+
+# ---------------------------------------------------------------------------
+# Unresolved order reservation
+# ---------------------------------------------------------------------------
+def test_pending_reservation_round_trips_through_the_document(tmp_path):
+    path = tmp_path / "risk.json"
+    write_risk_state(
+        RiskState(pending_client_order_id="cid-42"), str(path), now_utc=NOW
+    )
+
+    state = read_risk_state(str(path))
+
+    assert state.pending_client_order_id == "cid-42"
+
+
+def test_absent_reservation_is_not_a_reservation():
+    assert parse_risk_state({"version": 1}).pending_client_order_id is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", "\x00cid", 42, ["cid"], True],
+)
+def test_a_malformed_reservation_fails_closed(value):
+    """Dropping an unusable reservation would free a slot for a live order."""
+    with pytest.raises(ValueError,
+                       match="invalid pending order reservation"):
+        parse_risk_state({
+            "version": 1,
+            "pending_client_order_id": value,
+        })
+
+
+def test_read_fails_closed_on_a_malformed_reservation(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "pending_client_order_id": "",
+    }), encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        state = read_risk_state(str(path))
+
+    assert state.unreadable is True
+    assert "is invalid" in caplog.text
+
+
+def test_reservation_is_the_last_document_check():
+    with pytest.raises(ValueError,
+                       match="invalid daily anchor value"):
+        parse_risk_state({
+            "version": 1,
+            "daily_anchor_value": -5,
+            "pending_client_order_id": "",
+        })
+
+
+# ---------------------------------------------------------------------------
+# Host-local compare-and-swap
+# ---------------------------------------------------------------------------
+def test_revision_token_of_a_missing_file_is_zero(tmp_path):
+    assert risk_state_revision_for_path(str(tmp_path / "absent.json")) == 0
+
+
+def test_revision_token_changes_when_the_file_is_replaced(tmp_path):
+    path = tmp_path / "risk.json"
+    write_risk_state(RiskState(), str(path), now_utc=NOW)
+    first = risk_state_revision_for_path(str(path))
+
+    write_risk_state(RiskState(consecutive_losses=1), str(path), now_utc=NOW)
+    second = risk_state_revision_for_path(str(path))
+
+    assert first != second
+
+
+def test_cas_write_replaces_the_snapshot_when_the_token_matches(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    write_risk_state(RiskState(), str(path), now_utc=NOW)
+    token = risk_state_revision_for_path(str(path))
+
+    assert write_risk_state_cas(
+        RiskState(consecutive_losses=2), str(path), token, now_utc=NOW
+    ) is True
+    assert read_risk_state(str(path)).consecutive_losses == 2
+
+
+def test_cas_write_refuses_to_overwrite_a_newer_snapshot(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    write_risk_state(
+        RiskState(consecutive_losses=5), str(path), now_utc=NOW
+    )
+
+    with caplog.at_level(logging.WARNING):
+        written = write_risk_state_cas(
+            RiskState(consecutive_losses=0), str(path), 1, now_utc=NOW
+        )
+
+    assert written is False
+    assert "refusing to overwrite" in caplog.text
+    assert read_risk_state(str(path)).consecutive_losses == 5
+
+
+def test_cas_write_without_a_configured_path_does_nothing():
+    assert write_risk_state_cas(RiskState(), None, 0, now_utc=NOW) is False

@@ -111,6 +111,19 @@ REQUIRED = (
     "src/model_release_bundle.py",
     "scripts/manage_model_release.py",
     "scripts/fetch_model_release.py",
+    # Cluster-wide safety state. Two nodes act on one kill switch and one risk
+    # state, so the store, its configuration, its monitoring marker and the only
+    # supported operator CLI must all be present on a node that has to recover
+    # without a repository checkout. The host-local profile keeps using files;
+    # enabling the shared store stays an explicit opt-in.
+    "src/risk_state.py",
+    "src/shared_safety_config.py",
+    "src/shared_safety_health.py",
+    "src/shared_safety_store.py",
+    "src/trading_safety_store.py",
+    "src/live_staging_readiness.py",
+    "scripts/manage_shared_safety_store.py",
+    "scripts/check_live_staging_readiness.py",
     "docker/hailo-shadow.Dockerfile",
     "docker/public-paper-dashboard.Dockerfile",
     "deploy/hailo-inference.service",

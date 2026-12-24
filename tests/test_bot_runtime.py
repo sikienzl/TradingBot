@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from src.bot_runtime import (
     assert_live_scorecard_gate,
+    publish_shared_safety_health,
     run_bot,
     run_fill_reconciliation,
 )
@@ -360,3 +362,132 @@ def test_history_records_separate_startup_passes_in_different_seconds(tmp_path, 
     run_fill_reconciliation(bot, logging.getLogger("t"))
 
     assert len(read_pass_history(_history_path(tmp_path))) == 2
+
+def test_shared_safety_marker_is_published(tmp_path) -> None:
+    from src.shared_safety_health import read_health_marker
+    from src.shared_safety_store import SharedSafetyStatus
+
+    marker = tmp_path / "shared_safety/latest_status.env"
+    bot = _Bot(str(tmp_path / "bot.lock"), _Config(True))
+    bot._safety = _SafetyStub(
+        str(marker),
+        SharedSafetyStatus(
+            enabled=1, store_up=1, status_present=1, state_present=1,
+            state_fresh=1, kill_switch_active=0, pending_order=0,
+            checked_at=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+            reason="shared state is fresh",
+        ),
+    )
+
+    publish_shared_safety_health(bot, logging.getLogger("t"))
+
+    health = read_health_marker(str(marker))
+    assert health is not None
+    assert (health.enabled, health.store_up, health.state_fresh) == (1, 1, 1)
+    assert health.reason == "shared state is fresh"
+
+
+def test_disabled_shared_safety_still_publishes_a_status(tmp_path) -> None:
+    from src.shared_safety_health import read_health_marker
+    from src.shared_safety_store import SharedSafetyStatus
+
+    marker = tmp_path / "shared_safety/latest_status.env"
+    bot = _Bot(str(tmp_path / "bot.lock"), _Config(True))
+    bot._safety = _SafetyStub(
+        str(marker),
+        SharedSafetyStatus(
+            enabled=0, store_up=0, status_present=0, state_present=0,
+            state_fresh=0, kill_switch_active=0, pending_order=0,
+            checked_at=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+            reason="shared safety disabled",
+        ),
+    )
+
+    publish_shared_safety_health(bot, logging.getLogger("t"))
+
+    # A host without a shared store must be visible as disabled, not absent.
+    health = read_health_marker(str(marker))
+    assert health is not None
+    assert health.enabled == 0
+
+
+def test_a_bot_without_a_safety_store_publishes_nothing(tmp_path) -> None:
+    bot = _Bot(str(tmp_path / "bot.lock"), _Config(True))
+
+    publish_shared_safety_health(bot, logging.getLogger("t"))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_marker_write_failure_never_breaks_the_iteration(tmp_path, caplog) -> None:
+    blocker = tmp_path / "blocked"
+    blocker.write_text("not a directory", encoding="utf-8")
+    bot = _Bot(str(tmp_path / "bot.lock"), _Config(True))
+    bot._safety = _SafetyStub(
+        str(blocker / "latest_status.env"),
+        SimpleNamespace(
+            enabled=1, store_up=1, status_present=1, state_present=1,
+            state_fresh=1, kill_switch_active=0, pending_order=0,
+            checked_at=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+            reason="shared state is fresh",
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        publish_shared_safety_health(bot, logging.getLogger("t"))
+
+    assert "monitoring for the shared store is now stale" in caplog.text
+
+
+class _SafetyStub:
+    """The two coordinator attributes the publisher reads."""
+
+    def __init__(self, health_file: str, status) -> None:
+        self.settings = SimpleNamespace(health_file=health_file)
+        self._status = status
+
+    def status(self):
+        return self._status
+
+
+class _LoopBot(_Bot):
+    """A bot that stops the loop right after the marker would be published."""
+
+    def __init__(self, lock_path: str, config=None) -> None:
+        super().__init__(lock_path, config)
+        self.iteration = 0
+
+    def _log_startup_banner(self) -> None:
+        return None
+
+    def _update_portfolio_balance(self) -> None:
+        return None
+
+    def _get_market_data(self):
+        raise RuntimeError("stop the loop")
+
+
+def test_loop_publishes_the_marker_before_trading_work(tmp_path) -> None:
+    from src.bot_runtime import _run_loop
+    from src.shared_safety_health import read_health_marker
+    from src.shared_safety_store import SharedSafetyStatus
+
+    marker = tmp_path / "results/shared_safety/latest_status.env"
+    bot = _LoopBot(str(tmp_path / "bot.lock"), _Config(True))
+    bot.config.simulation_initial_balance_from_kraken = False
+    bot._safety = _SafetyStub(
+        str(marker),
+        SharedSafetyStatus(
+            enabled=1, store_up=0, status_present=1, state_present=0,
+            state_fresh=0, kill_switch_active=1, pending_order=0,
+            checked_at=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+            reason="shared store is unreachable",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="stop the loop"):
+        _run_loop(bot, logging.getLogger("t"))
+
+    health = read_health_marker(str(marker))
+    assert health is not None
+    assert (health.store_up, health.kill_switch_active) == (0, 1)

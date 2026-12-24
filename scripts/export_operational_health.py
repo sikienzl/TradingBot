@@ -60,6 +60,8 @@ from src.jsonl_retention import (
 from src.model_release import read_active_release, resolve_release_root
 from src.pnl_prometheus_format import escape_label_value
 from src.scorecard_gate import ScorecardGateSettings, scorecard_gate_settings
+from src.shared_safety_config import DEFAULT_SHARED_SAFETY_HEALTH_FILE
+from src.shared_safety_health import health_age_seconds, read_health_marker
 from src.task_status import (
     parse_task_status_files,
     read_task_status,
@@ -466,6 +468,96 @@ def _model_release_lines(release_root: str, now: datetime) -> list[str]:
     return lines
 
 
+def _shared_safety_declared_enabled(deployment_env_file: Path) -> bool:
+    """Whether the deployment declares a shared safety store.
+
+    Read from the same deployment ``.env`` the scorecard gate reads ``DRY_RUN``
+    from: the exporter must never open a database connection or read a
+    credential, so it asks the configuration instead of the store. A host that
+    does not declare shared safety publishes ``enabled 0`` and none of the
+    shared alerts can fire, which is correct for the single-Pi and x86-64
+    profiles where the risk state stays a host-local file.
+    """
+    return env_bool(
+        "TRADING_CLUSTER_SHARED_SAFETY_ENABLED", False, str(deployment_env_file),
+        quiet=True,
+    )
+
+
+#: Gauges that only exist once a readable status marker has been published.
+_SHARED_SAFETY_VALUE_KEYS: tuple[tuple[str, str], ...] = (
+    ("store_up", "Whether the shared safety store answered the last read."),
+    ("state_present", "Whether the shared risk state row exists and is readable."),
+    ("state_fresh", "Whether the shared risk state is within the configured age."),
+    ("kill_switch_active", "Whether the cluster-wide kill switch is engaged."),
+    ("pending_order", "Whether an authorised order is still unresolved in the store."),
+)
+
+
+def _shared_safety_gauge(name: str, help_text: str, value: str) -> list[str]:
+    """One gauge with its HELP and TYPE lines, in the order Prometheus wants."""
+    return [
+        f"# HELP trading_shared_safety_{name} {help_text}",
+        f"# TYPE trading_shared_safety_{name} gauge",
+        f"trading_shared_safety_{name} {value}",
+    ]
+
+
+def _shared_safety_lines(
+    health_file: str, deployment_env_file: Path, now: datetime
+) -> list[str]:
+    """Gauges for the cluster-wide shared risk state this node sees.
+
+    Audit point 4 makes the shared store the thing that authorises an order, so
+    "the store is down" and "the kill switch is engaged" have to be visible in
+    monitoring and not only in the database. The bot publishes the status it
+    used for its last decision (``src.shared_safety_health``); this function is
+    the read-only half of that contract and never raises.
+
+    A missing or malformed marker is reported as ``status_present 0`` rather than
+    guessed at, because an absent status is exactly the case the availability
+    alert exists for. The age gauge is the bot's own last check time, so a bot
+    that stopped consulting the store ages the marker out instead of freezing it
+    at a healthy value.
+    """
+    path = health_file.strip()
+    health = read_health_marker(path) if path else None
+    enabled = int(
+        _shared_safety_declared_enabled(deployment_env_file)
+        or (health is not None and health.enabled == 1)
+    )
+    lines = _shared_safety_gauge(
+        "enabled",
+        "Whether this deployment authorises orders through the cluster-wide "
+        "shared safety store.",
+        str(enabled),
+    )
+    if health is None or health.enabled != 1:
+        if enabled:
+            lines.extend(_shared_safety_gauge(
+                "status_present",
+                "Whether the bot published a readable shared-safety status marker.",
+                "0",
+            ))
+        return lines
+    lines.extend(_shared_safety_gauge(
+        "status_present",
+        "Whether the bot published a readable shared-safety status marker.",
+        "1",
+    ))
+    for key, help_text in _SHARED_SAFETY_VALUE_KEYS:
+        lines.extend(_shared_safety_gauge(
+            key, help_text, str(int(getattr(health, key)))))
+    age = health_age_seconds(health, now)
+    if age is not None:
+        lines.extend(_shared_safety_gauge(
+            "status_age_seconds",
+            "Seconds since the bot last read the shared safety store.",
+            f"{age:.3f}",
+        ))
+    return lines
+
+
 def _disk_lines(disk_paths: Sequence[str]) -> list[str]:
     """Capacity gauges for the filesystems the bot writes to.
 
@@ -578,6 +670,7 @@ def render_metrics(
     retention_report_file: Path | None = None,
     inference_stats_file: Path | None = None,
     model_release_root: str = "",
+    shared_safety_health_file: str = "",
 ) -> str:
     now = now or datetime.now(UTC)
     kill_switch_active = int(os.path.lexists(kill_switch_file))
@@ -665,6 +758,11 @@ def render_metrics(
         now,
     ))
     lines.extend(_model_release_lines(model_release_root, now))
+    lines.extend(_shared_safety_lines(
+        shared_safety_health_file or DEFAULT_SHARED_SAFETY_HEALTH_FILE,
+        deployment_env_file or Path(ENV_PATH),
+        now,
+    ))
     return "\n".join(lines) + "\n"
 
 
@@ -711,6 +809,13 @@ def main() -> int:
     # "this host has no paired releases" and publishes no release gauges, which
     # also keeps the read-only sandbox from probing a path that is not there.
     model_release_root = resolve_release_root()
+    # The shared-safety status marker is written by the bot itself, so the
+    # exporter only reads it and never resolves a database URL. The default is
+    # the same path the bot writes to, so a standard host needs no extra
+    # configuration; a host without shared safety simply has no marker there.
+    shared_safety_health = os.getenv(
+        "TRADING_CLUSTER_SHARED_SAFETY_HEALTH_FILE", "",
+    ).strip() or DEFAULT_SHARED_SAFETY_HEALTH_FILE
     body = render_metrics(
         Path(os.getenv("TRADING_KILL_SWITCH_FILE", ".trading_kill_switch")),
         os.getenv("HAILO_HEALTH_URL", ""),
@@ -732,6 +837,7 @@ def main() -> int:
         inference_stats_file=(
             Path(inference_stats) if inference_stats else None),
         model_release_root=model_release_root,
+        shared_safety_health_file=shared_safety_health,
     )
     output = Path(os.getenv(
         "TRADING_HEALTH_METRICS_FILE",

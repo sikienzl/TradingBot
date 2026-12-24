@@ -190,6 +190,9 @@ class ClusterReleaseTest(unittest.TestCase):
             "scripts/manage_model_release.py",
             "scripts/fetch_model_release.py",
             "scripts/pack_model_release.py",
+            "scripts/manage_shared_safety_store.py",
+            "src/shared_safety_store.py",
+            "src/trading_safety_store.py",
             ".env.paper_kraken.example",
             "ansible/README.md",
             "ansible/playbooks/dashboard.yml",
@@ -232,6 +235,30 @@ class ClusterReleaseTest(unittest.TestCase):
         # cluster archive does not have to carry the packer.
         self.assertNotIn("scripts/pack_model_release.py", release.REQUIRED)
         self.assertIn("scripts/pack_model_release.py", names)
+
+    def test_shared_safety_store_is_required_in_the_cluster_archive(self):
+        """Two nodes act on one kill switch, so a node must be able to inspect it.
+
+        A cluster node that has to recover has no repository checkout: the store,
+        its configuration, the monitoring marker and the only supported operator
+        CLI have to be inside the archive it was installed from. Enabling the
+        shared store stays an explicit opt-in, so the host-local file profile is
+        unaffected.
+        """
+        names = set(release.collect())
+        for required in (
+            "src/risk_state.py",
+            "src/shared_safety_config.py",
+            "src/shared_safety_health.py",
+            "src/shared_safety_store.py",
+            "src/trading_safety_store.py",
+            "src/live_staging_readiness.py",
+            "scripts/manage_shared_safety_store.py",
+            "scripts/check_live_staging_readiness.py",
+        ):
+            with self.subTest(name=required):
+                self.assertIn(required, release.REQUIRED)
+                self.assertIn(required, names)
 
     def test_bundled_model_is_allowed_but_only_packaged_when_tracked(self):
         """The optional decision model is packaged by policy, never by wishful thinking.
