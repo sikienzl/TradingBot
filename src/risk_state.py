@@ -47,6 +47,11 @@ class RiskState:
     unreadable: bool = False
     #: True when the state was loaded from disk instead of starting neutral.
     restored: bool = False
+    #: When the store last wrote this snapshot, if it reported a timestamp.
+    updated_utc: datetime | None = None
+    #: Optimistic-concurrency counter of the store that produced the snapshot.
+    #: The host-local file has no counter, so it stays 0 there.
+    revision: int = 0
 
 
 def _parse_date(value: Any) -> date | None:
@@ -168,6 +173,23 @@ def _parse_reentry_cooldown(payload: dict[str, Any]) -> dict[str, datetime]:
     return last_sell
 
 
+def _parse_updated_utc(payload: dict[str, Any]) -> datetime | None:
+    """Reads the snapshot timestamp, failing closed on a malformed one.
+
+    A missing key stays valid: version-1 files written before the shared store
+    existed carry no timestamp and the host-local backend does not need one. A
+    present but unusable value is a defect, not an absent value - treating it as
+    "recent enough" would let a broken store claim a fresh daily budget.
+    """
+    raw = payload.get('updated_utc')
+    if raw is None:
+        return None
+    updated = _parse_datetime(raw)
+    if updated is None:
+        raise ValueError("Risk state has an invalid update timestamp")
+    return updated
+
+
 def parse_risk_state(payload: Any) -> RiskState:
     """Builds a :class:`RiskState` from a decoded JSON document.
 
@@ -177,8 +199,9 @@ def parse_risk_state(payload: Any) -> RiskState:
 
     Each guardrail is validated by its own reader, in the order the on-disk
     document lists them - version, daily anchor, loss streak, BUY pause, anchor
-    date, BUY budget, re-entry cooldown - so a damaged file always reports its
-    first defect instead of whichever check happens to run last.
+    date, BUY budget, re-entry cooldown, update timestamp - so a damaged file
+    always reports its first defect instead of whichever check happens to run
+    last.
     """
     if not isinstance(payload, dict):
         raise TypeError("Risk state document is not an object")
@@ -192,6 +215,7 @@ def parse_risk_state(payload: Any) -> RiskState:
     anchor_date = _parse_anchor_date(payload)
     buy_timestamps = _parse_buy_budget(payload)
     last_sell = _parse_reentry_cooldown(payload)
+    updated_utc = _parse_updated_utc(payload)
 
     return RiskState(
         anchor_date=anchor_date,
@@ -200,7 +224,20 @@ def parse_risk_state(payload: Any) -> RiskState:
         buy_pause_until_utc=buy_pause_until,
         buy_timestamps_utc=buy_timestamps,
         last_sell_timestamps_utc=last_sell,
+        updated_utc=updated_utc,
     )
+
+
+def parse_risk_state_payload(payload: Any) -> tuple[RiskState, datetime | None]:
+    """Returns the state together with the timestamp its document declares.
+
+    A shared adapter must judge freshness from the store's own timestamp rather
+    than from the local clock, so it needs that value apart from the state. It
+    is returned here rather than parsed again by the caller, so there is only
+    one validation path.
+    """
+    state = parse_risk_state(payload)
+    return state, state.updated_utc
 
 def read_risk_state(path: str | None, *, logger: logging.Logger = logger) -> RiskState:
     """Loads the risk state, failing closed on an unreadable file.
@@ -279,3 +316,41 @@ def write_risk_state(
                 os.unlink(temporary_path)
             except OSError:
                 pass
+
+
+def risk_state_age_seconds(
+    state: RiskState,
+    *,
+    now_utc: datetime | None = None,
+) -> float | None:
+    """Age of ``state`` in seconds, or ``None`` when its age is unknown.
+
+    The shared store decides whether a risk snapshot is still trustworthy by its
+    own age, and an unknown timestamp must never count as fresh: ``None`` is the
+    caller's signal to block new entries, not to skip the freshness check.
+    """
+    if state.updated_utc is None:
+        return None
+    now = now_utc or datetime.now(UTC)
+    return (now - state.updated_utc.astimezone(UTC)).total_seconds()
+
+
+def apply_risk_snapshot(target: RiskState, source: RiskState) -> RiskState:
+    """Copies the guardrail counters of ``source`` onto ``target`` in place.
+
+    ``src.trading_bot`` keeps its own attributes as a mirrored view for existing
+    consumers, and this is the single place that view is refreshed, so a shared
+    snapshot cannot be applied partially by accident. The revision travels with
+    the counters: a caller must never keep a stale compare-and-swap token after
+    loading newer state.
+    """
+    target.anchor_date = source.anchor_date
+    target.anchor_value = source.anchor_value
+    target.consecutive_losses = source.consecutive_losses
+    target.buy_pause_until_utc = source.buy_pause_until_utc
+    target.buy_timestamps_utc = list(source.buy_timestamps_utc or [])
+    target.last_sell_timestamps_utc = dict(source.last_sell_timestamps_utc or {})
+    target.unreadable = source.unreadable
+    target.updated_utc = source.updated_utc
+    target.revision = source.revision
+    return target
