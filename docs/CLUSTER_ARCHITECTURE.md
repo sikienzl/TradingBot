@@ -364,11 +364,16 @@ Hailo inference behind `src/inference_backend.py` - and the package's two
 infrastructure test modules are dropped because
 `scripts/rollout_hybrid_cluster.sh`, `scripts/install_monitoring_host.sh` and
 `k8s/overlays/market-data-relay/` do not exist on `main`.
-All six ports are capability only: nothing calls `src/bloom_filter.py`,
-`src/german_tax_calculator.py`, either store, `src/kraken_websocket_v2.py` or any
+All six ports were capability only when they landed. Since 2026-12-24 one of
+them is wired on purpose: `src/trading_safety_store.py` is the PostgreSQL
+backend of `src/shared_safety_store.py`, the cluster shared safety store, and it
+is imported lazily so a node without `psycopg` still imports the coordinator and
+blocks new orders instead of falling back to host-local files. Nothing calls
+`src/bloom_filter.py`,
+`src/german_tax_calculator.py`, the dry-run store, `src/kraken_websocket_v2.py` or any
 hybrid module, and the Pi archive and the cluster image do not stage
 `scripts/rules_comparison.py` (each copies an explicit `scripts/` list), so no
-released runtime behaviour changes. The x86-64 archive does stage that script and
+other released runtime behaviour changes. The x86-64 archive does stage that script and
 its sibling report scripts, which is a research-only workstation path and still
 not a deployed service. The stores, the tick recorder and the five hybrid modules
 do travel with all three profiles

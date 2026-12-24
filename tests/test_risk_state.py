@@ -20,8 +20,10 @@ from src.risk_state import (
     parse_risk_state_payload,
     read_risk_state,
     risk_state_age_seconds,
+    risk_state_revision_for_path,
     risk_state_to_payload,
     write_risk_state,
+    write_risk_state_cas,
 )
 
 NOW = datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC)
@@ -576,3 +578,116 @@ def test_apply_risk_snapshot_normalises_absent_containers():
 
     assert target.buy_timestamps_utc == []
     assert target.last_sell_timestamps_utc == {}
+
+
+def test_apply_risk_snapshot_carries_the_pending_reservation():
+    """A restart must still see an order the store has not resolved."""
+    target = RiskState()
+
+    apply_risk_snapshot(target, RiskState(pending_client_order_id="cid-42"))
+
+    assert target.pending_client_order_id == "cid-42"
+
+
+# ---------------------------------------------------------------------------
+# Unresolved order reservation
+# ---------------------------------------------------------------------------
+def test_pending_reservation_round_trips_through_the_document(tmp_path):
+    path = tmp_path / "risk.json"
+    write_risk_state(
+        RiskState(pending_client_order_id="cid-42"), str(path), now_utc=NOW
+    )
+
+    state = read_risk_state(str(path))
+
+    assert state.pending_client_order_id == "cid-42"
+
+
+def test_absent_reservation_is_not_a_reservation():
+    assert parse_risk_state({"version": 1}).pending_client_order_id is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", "\x00cid", 42, ["cid"], True],
+)
+def test_a_malformed_reservation_fails_closed(value):
+    """Dropping an unusable reservation would free a slot for a live order."""
+    with pytest.raises(ValueError,
+                       match="invalid pending order reservation"):
+        parse_risk_state({
+            "version": 1,
+            "pending_client_order_id": value,
+        })
+
+
+def test_read_fails_closed_on_a_malformed_reservation(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "pending_client_order_id": "",
+    }), encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        state = read_risk_state(str(path))
+
+    assert state.unreadable is True
+    assert "is invalid" in caplog.text
+
+
+def test_reservation_is_the_last_document_check():
+    with pytest.raises(ValueError,
+                       match="invalid daily anchor value"):
+        parse_risk_state({
+            "version": 1,
+            "daily_anchor_value": -5,
+            "pending_client_order_id": "",
+        })
+
+
+# ---------------------------------------------------------------------------
+# Host-local compare-and-swap
+# ---------------------------------------------------------------------------
+def test_revision_token_of_a_missing_file_is_zero(tmp_path):
+    assert risk_state_revision_for_path(str(tmp_path / "absent.json")) == 0
+
+
+def test_revision_token_changes_when_the_file_is_replaced(tmp_path):
+    path = tmp_path / "risk.json"
+    write_risk_state(RiskState(), str(path), now_utc=NOW)
+    first = risk_state_revision_for_path(str(path))
+
+    write_risk_state(RiskState(consecutive_losses=1), str(path), now_utc=NOW)
+    second = risk_state_revision_for_path(str(path))
+
+    assert first != second
+
+
+def test_cas_write_replaces_the_snapshot_when_the_token_matches(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    write_risk_state(RiskState(), str(path), now_utc=NOW)
+    token = risk_state_revision_for_path(str(path))
+
+    assert write_risk_state_cas(
+        RiskState(consecutive_losses=2), str(path), token, now_utc=NOW
+    ) is True
+    assert read_risk_state(str(path)).consecutive_losses == 2
+
+
+def test_cas_write_refuses_to_overwrite_a_newer_snapshot(tmp_path, caplog):
+    path = tmp_path / "risk.json"
+    write_risk_state(
+        RiskState(consecutive_losses=5), str(path), now_utc=NOW
+    )
+
+    with caplog.at_level(logging.WARNING):
+        written = write_risk_state_cas(
+            RiskState(consecutive_losses=0), str(path), 1, now_utc=NOW
+        )
+
+    assert written is False
+    assert "refusing to overwrite" in caplog.text
+    assert read_risk_state(str(path)).consecutive_losses == 5
+
+
+def test_cas_write_without_a_configured_path_does_nothing():
+    assert write_risk_state_cas(RiskState(), None, 0, now_utc=NOW) is False

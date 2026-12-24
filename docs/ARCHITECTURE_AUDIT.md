@@ -731,11 +731,18 @@ because `scripts/rollout_hybrid_cluster.sh`,
 `scripts/install_monitoring_host.sh` and `k8s/overlays/market-data-relay/` do not
 exist on `main`. The guide is `docs/hybrid_cluster.md`, and the decision gate is
 not wired into the decision pyramid: it cannot approve or veto a trade, and the
-risk guardrails and kill switch stay independent of it. None of the six is
-reachable from any profile's runtime: the Pi archive and the cluster image each
+risk guardrails and kill switch stay independent of it. Five of the six are
+unreachable from any profile's runtime: the Pi archive and the cluster image each
 copy an explicit `scripts/` list that does not include the comparison script, and
-nothing calls the bloom filter, the tax calculator, either store, the tick
-recorder or any hybrid module. The x86-64 archive does stage the comparison script
+nothing calls the bloom filter, the tax calculator, the dry-run store, the tick
+recorder or any hybrid module. The one wired port is
+`src/trading_safety_store.py`, which since 2026-12-24 is the PostgreSQL backend
+of `src/shared_safety_store.py`, the cluster shared safety store. That import is
+lazy on purpose: `psycopg` is not a Raspberry Pi dependency, so a Pi still
+imports the coordinator and treats a missing driver as a store outage that blocks
+new orders rather than a reason to fall back to the host-local files.
+`tests/test_capability_modules_inert.py` records the wiring in
+`WIRED_CAPABILITY_IMPORTERS` and fails for any further importer. The x86-64 archive does stage the comparison script
 and its three sibling report scripts, which is a manual research path on a
 workstation and not a deployed service. The stores, the tick recorder and the
 hybrid modules

@@ -1,0 +1,911 @@
+"""Tests for the profile-selected shared safety store and its coordinator.
+
+The store is the last authorisation in front of an order, so the tests pin the
+fail-closed contract: every unknown (missing, corrupt, stale, unreachable,
+unresolved) blocks the order, a denial never reserves, and the backend is
+selected once with no fallback in either direction.
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from src import shared_safety_store as safety
+from src import trading_safety_store as store_module
+from src.risk_state import RiskState, read_risk_state, write_risk_state
+from src.shared_safety_config import (
+    SharedSafetyConfigError,
+    SharedSafetySettings,
+)
+from src.shared_safety_store import (
+    KillSwitchSnapshot,
+    LocalFileSafetyBackend,
+    SafetyStateStale,
+    SafetyStoreConflict,
+    SafetyStoreError,
+    SafetyStoreSnapshot,
+    SafetyStoreUnavailable,
+    SharedSafetyCoordinator,
+    build_shared_safety_coordinator,
+)
+
+NOW = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
+
+
+@dataclass
+class _Config:
+    """The attributes the coordinator and the config loader read."""
+
+    dry_run: bool = True
+    exchange_name: str = "kraken"
+    risk_state_file: str = ".trading_risk_state.json"
+    kill_switch_file: str = ".trading_kill_switch"
+    max_daily_loss_pct: float = 5.0
+    max_buys_per_hour: int = 4
+    cluster_execution_lease_enabled: bool = False
+    cluster_execution_lease_database_url: str = ""
+    execution_account_id: str = ""
+    cluster_shared_safety_enabled: bool = False
+
+
+def _settings(
+    root: str,
+    *,
+    enabled: bool = True,
+    max_age: int = 300,
+    cas_retries: int = 3,
+) -> SharedSafetySettings:
+    return SharedSafetySettings(
+        enabled=enabled,
+        database_url="postgresql://user@db.example:5432/trading" if enabled else "",
+        account_id="acct-1" if enabled else "",
+        venue="kraken",
+        mode="paper",
+        schema="trading_safety" if enabled else "",
+        max_state_age_seconds=max_age,
+        connect_timeout_seconds=5.0,
+        cas_retries=cas_retries,
+        health_file="results/shared_safety/latest_status.env",
+        risk_state_file=f"{root}/risk_state.json",
+        kill_switch_file=f"{root}/kill_switch",
+    )
+
+
+_UNSET = object()
+
+
+def _snapshot(
+    state: RiskState | None = None,
+    revision: int = 7,
+    *,
+    updated_utc: datetime | None | object = _UNSET,
+    unreadable: bool = False,
+) -> SafetyStoreSnapshot:
+    loaded = RiskState() if state is None else state
+    stamp = NOW if updated_utc is _UNSET else updated_utc
+    return SafetyStoreSnapshot(
+        state=loaded,
+        revision=revision,
+        updated_utc=stamp,
+        pending_client_order_id=loaded.pending_client_order_id,
+        unreadable=unreadable,
+    )
+
+
+class FakeBackend:
+    """A correct in-memory store, with optional injected failures."""
+
+    def __init__(
+        self,
+        snapshot: SafetyStoreSnapshot | None = None,
+        *,
+        kill: KillSwitchSnapshot | None = None,
+        read_error: Exception | None = None,
+        write_errors: list[Exception] | None = None,
+        kill_error: Exception | None = None,
+        activate_error: Exception | None = None,
+    ) -> None:
+        self.snapshot = _snapshot() if snapshot is None else snapshot
+        self.kill = (
+            KillSwitchSnapshot(False, "", NOW, True) if kill is None else kill
+        )
+        self._read_error = read_error
+        self._write_errors = list(write_errors or [])
+        self._kill_error = kill_error
+        self._activate_error = activate_error
+        self.writes: list[tuple[RiskState, int, str | None]] = []
+        self.activations: list[str] = []
+        self.reads = 0
+
+    def read_risk(self) -> SafetyStoreSnapshot:
+        self.reads += 1
+        if self._read_error is not None:
+            raise self._read_error
+        return self.snapshot
+
+    def write_risk(
+        self,
+        state: RiskState,
+        expected_revision: int,
+        *,
+        pending_client_order_id: str | None,
+        now_utc: datetime,
+    ) -> SafetyStoreSnapshot:
+        if expected_revision != self.snapshot.revision:
+            raise SafetyStoreConflict("another writer changed the state")
+        if self._write_errors:
+            raise self._write_errors.pop(0)
+        self.writes.append((state, expected_revision, pending_client_order_id))
+        written = replace(
+            state,
+            pending_client_order_id=pending_client_order_id,
+            updated_utc=now_utc,
+            revision=self.snapshot.revision + 1,
+        )
+        self.snapshot = _snapshot(written, written.revision, updated_utc=now_utc)
+        return self.snapshot
+
+    def read_kill_switch(self) -> KillSwitchSnapshot:
+        if self._kill_error is not None:
+            raise self._kill_error
+        return self.kill
+
+    def activate_kill_switch(self, reason: str, *, now_utc: datetime) -> None:
+        if self._activate_error is not None:
+            raise self._activate_error
+        self.activations.append(reason)
+        self.kill = KillSwitchSnapshot(True, reason, now_utc, True)
+
+
+def _coordinator(
+    backend: FakeBackend,
+    settings: SharedSafetySettings,
+    *,
+    dry_run: bool = False,
+) -> SharedSafetyCoordinator:
+    return SharedSafetyCoordinator(
+        backend,
+        settings,
+        environ={"DRY_RUN": "true" if dry_run else "false"},
+    )
+
+
+class _FakeRiskStore:
+    """Stand-in for ``TradingSafetyStore`` rows, without a connection."""
+
+    def __init__(
+        self,
+        *,
+        risk: store_module.RiskSnapshot | None = None,
+        risk_error: Exception | None = None,
+        save_error: Exception | None = None,
+        kill: store_module.KillSwitchRecord | None = None,
+        kill_error: Exception | None = None,
+        activate_error: Exception | None = None,
+    ) -> None:
+        self.risk = risk
+        self._risk_error = risk_error
+        self._save_error = save_error
+        self.kill = kill
+        self._kill_error = kill_error
+        self._activate_error = activate_error
+        self.saved: list[tuple[dict, int]] = []
+
+    def load_risk(self, scope: store_module.Scope) -> store_module.RiskSnapshot:
+        if self._risk_error is not None:
+            raise self._risk_error
+        assert self.risk is not None
+        return self.risk
+
+    def save_risk(
+        self,
+        scope: store_module.Scope,
+        payload: dict,
+        expected_version: int,
+    ) -> store_module.RiskSnapshot:
+        if self._save_error is not None:
+            raise self._save_error
+        self.saved.append((payload, expected_version))
+        return store_module.RiskSnapshot(expected_version + 1, payload)
+
+    def load_kill_switch(
+        self, scope: store_module.Scope
+    ) -> store_module.KillSwitchRecord:
+        if self._kill_error is not None:
+            raise self._kill_error
+        assert self.kill is not None
+        return self.kill
+
+    def activate_kill_switch(
+        self, scope: store_module.Scope, reason: str, *, updated_utc: datetime
+    ) -> store_module.KillSwitchRecord:
+        if self._activate_error is not None:
+            raise self._activate_error
+        self.kill = store_module.KillSwitchRecord(True, reason, updated_utc)
+        return self.kill
+
+
+def _pg_backend(tmp_path, store: _FakeRiskStore) -> safety.PostgresSafetyBackend:
+    """Real backend object with the store swapped: no connection is opened."""
+    backend = safety.PostgresSafetyBackend(_settings(str(tmp_path)))
+    backend._store = store
+    return backend
+
+
+# ---------------------------------------------------------------------------
+# Profile selection: no fallback in either direction
+# ---------------------------------------------------------------------------
+def test_module_scope_never_imports_the_postgres_driver():
+    """The Pi profile must be able to import this module without psycopg."""
+    tree = ast.parse(Path("src/shared_safety_store.py").read_text(encoding="utf-8"))
+    top_level: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level.extend(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level.append(node.module.split(".")[0])
+    assert "psycopg" not in top_level
+
+
+def test_local_profile_selects_the_file_backend(tmp_path):
+    config = _Config(risk_state_file=f"{tmp_path}/risk.json")
+    coordinator = build_shared_safety_coordinator(
+        config, dry_run=True, environ={"DRY_RUN": "true"}
+    )
+    assert coordinator.enabled is False
+    assert isinstance(coordinator._backend, LocalFileSafetyBackend)
+
+
+def test_cluster_profile_selects_the_postgres_backend(tmp_path):
+    config = _Config(
+        cluster_execution_lease_enabled=True,
+        cluster_execution_lease_database_url=(
+            "postgresql://user@db.example:5432/trading"
+        ),
+        execution_account_id="acct-1",
+        risk_state_file=f"{tmp_path}/risk.json",
+    )
+    coordinator = build_shared_safety_coordinator(
+        config,
+        dry_run=True,
+        environ={
+            "DRY_RUN": "true",
+            "TRADING_CLUSTER_SHARED_SAFETY_ENABLED": "true",
+        },
+    )
+    assert coordinator.enabled is True
+    assert isinstance(coordinator._backend, safety.PostgresSafetyBackend)
+    assert coordinator.settings.mode == "paper"
+
+
+def test_shared_safety_requires_the_execution_lease(tmp_path):
+    config = _Config(risk_state_file=f"{tmp_path}/risk.json")
+    with pytest.raises(SharedSafetyConfigError):
+        build_shared_safety_coordinator(
+            config,
+            dry_run=True,
+            environ={"TRADING_CLUSTER_SHARED_SAFETY_ENABLED": "true"},
+        )
+
+
+def test_missing_driver_blocks_instead_of_falling_back(tmp_path, monkeypatch):
+    real_import = builtins.__import__
+
+    def blocked(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "src" and "trading_safety_store" in tuple(fromlist or ()):
+            raise ImportError("psycopg is not installed")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    with pytest.raises(SafetyStoreUnavailable) as raised:
+        safety.PostgresSafetyBackend(_settings(str(tmp_path)))
+    assert "new orders stay blocked" in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# Host-local backend
+# ---------------------------------------------------------------------------
+def test_missing_local_file_is_a_neutral_first_run(tmp_path):
+    backend = LocalFileSafetyBackend(_settings(str(tmp_path)))
+
+    snapshot = backend.read_risk()
+
+    assert snapshot.unreadable is False
+    assert snapshot.revision == 0
+    assert snapshot.updated_utc is None
+
+
+def test_local_round_trip_and_revision_swap(tmp_path):
+    settings = _settings(str(tmp_path))
+    backend = LocalFileSafetyBackend(settings)
+    write_risk_state(RiskState(), settings.risk_state_file, now_utc=NOW)
+
+    snapshot = backend.read_risk()
+    assert snapshot.unreadable is False
+    assert snapshot.updated_utc is not None
+
+    updated = backend.write_risk(
+        replace(RiskState(), buy_pause_until_utc=NOW + timedelta(hours=1)),
+        snapshot.revision,
+        pending_client_order_id="cid-1",
+        now_utc=NOW + timedelta(seconds=30),
+    )
+    assert updated.revision > snapshot.revision
+    assert updated.pending_client_order_id == "cid-1"
+
+    with pytest.raises(SafetyStoreConflict):
+        backend.write_risk(
+            RiskState(consecutive_losses=9),
+            snapshot.revision,
+            pending_client_order_id=None,
+            now_utc=NOW,
+        )
+    persisted = read_risk_state(settings.risk_state_file)
+    assert persisted.buy_pause_until_utc == NOW + timedelta(hours=1)
+    assert persisted.pending_client_order_id == "cid-1"
+    assert persisted.consecutive_losses == 0
+
+
+def test_local_kill_switch_marker_is_read_and_written(tmp_path):
+    settings = _settings(str(tmp_path))
+    backend = LocalFileSafetyBackend(settings)
+
+    assert backend.read_kill_switch().active is False
+
+    backend.activate_kill_switch("manual drill", now_utc=NOW)
+
+    active = backend.read_kill_switch()
+    assert active.active is True
+    assert active.reason == "uncertain_order_outcome: manual drill"
+
+
+def test_local_kill_switch_marker_without_readable_contents(tmp_path):
+    settings = _settings(str(tmp_path))
+    Path(settings.kill_switch_file).mkdir()
+
+    snapshot = LocalFileSafetyBackend(settings).read_kill_switch()
+
+    assert snapshot.active is True
+    assert snapshot.reason == "kill switch marker present"
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL backend
+# ---------------------------------------------------------------------------
+def test_missing_shared_row_names_the_seeding_script(tmp_path):
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(risk_error=store_module.NotFound("risk state not found")),
+    )
+
+    with pytest.raises(SafetyStoreError) as raised:
+        backend.read_risk()
+
+    assert "manage_shared_safety_store" in str(raised.value)
+
+
+def test_shared_state_revision_is_the_row_version(tmp_path):
+    payload = {
+        "version": 1,
+        "updated_utc": NOW.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+        "daily_anchor_value": 1000.0,
+        "consecutive_losses": 2,
+        "pending_client_order_id": "cid-5",
+    }
+    backend = _pg_backend(tmp_path, _FakeRiskStore(risk=store_module.RiskSnapshot(9, payload)))
+
+    snapshot = backend.read_risk()
+
+    assert snapshot.revision == 9
+    assert snapshot.state.revision == 9
+    assert snapshot.state.consecutive_losses == 2
+    assert snapshot.pending_client_order_id == "cid-5"
+    assert snapshot.updated_utc == NOW
+
+
+def test_corrupt_shared_state_is_a_store_error(tmp_path):
+    backend = _pg_backend(
+        tmp_path, _FakeRiskStore(risk=store_module.RiskSnapshot(3, "{ not json"))
+    )
+
+    with pytest.raises(SafetyStoreError) as raised:
+        backend.read_risk()
+
+    assert "invalid" in str(raised.value)
+
+
+def test_database_outage_is_an_outage_on_every_path(tmp_path):
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(
+            risk_error=store_module.DatabaseError("connection reset by peer"),
+            save_error=store_module.DatabaseError("connection reset by peer"),
+            kill_error=store_module.DatabaseError("connection reset by peer"),
+            activate_error=store_module.DatabaseError("connection reset by peer"),
+        ),
+    )
+
+    for call in (
+        backend.read_risk,
+        lambda: backend.write_risk(
+            RiskState(), 0, pending_client_order_id=None, now_utc=NOW
+        ),
+        backend.read_kill_switch,
+        lambda: backend.activate_kill_switch("latch", now_utc=NOW),
+    ):
+        with pytest.raises(SafetyStoreUnavailable):
+            call()
+
+
+def test_shared_write_uses_the_row_version_as_the_swap_token(tmp_path):
+    payload = replace(RiskState(consecutive_losses=1), pending_client_order_id="cid-1")
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(risk=store_module.RiskSnapshot(4, {}),
+                       save_error=store_module.Conflict("risk state version conflict")),
+    )
+
+    with pytest.raises(SafetyStoreConflict):
+        backend.write_risk(payload, 4, pending_client_order_id="cid-1", now_utc=NOW)
+
+
+def test_shared_write_returns_the_stored_row(tmp_path):
+    store = _FakeRiskStore(risk=store_module.RiskSnapshot(4, {}))
+    backend = _pg_backend(tmp_path, store)
+
+    snapshot = backend.write_risk(
+        RiskState(consecutive_losses=1), 4,
+        pending_client_order_id="cid-1", now_utc=NOW,
+    )
+
+    assert store.saved[0][1] == 4
+    assert store.saved[0][0]["pending_client_order_id"] == "cid-1"
+    assert snapshot.revision == 5
+    assert snapshot.pending_client_order_id == "cid-1"
+    assert snapshot.state.consecutive_losses == 1
+
+
+def test_kill_switch_row_that_was_never_written_is_clear(tmp_path):
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(kill_error=store_module.NotFound("kill switch state not found")),
+    )
+
+    snapshot = backend.read_kill_switch()
+
+    assert snapshot.active is False
+    assert snapshot.readable is True
+
+
+def test_shared_kill_switch_record_is_passed_through(tmp_path):
+    backend = _pg_backend(
+        tmp_path,
+        _FakeRiskStore(kill=store_module.KillSwitchRecord(True, "operator latch", NOW)),
+    )
+
+    snapshot = backend.read_kill_switch()
+
+    assert (snapshot.active, snapshot.reason, snapshot.updated_utc) == (
+        True, "operator latch", NOW)
+
+    backend.activate_kill_switch("second latch", now_utc=NOW + timedelta(minutes=1))
+    assert backend.read_kill_switch().reason == "second latch"
+
+
+# ---------------------------------------------------------------------------
+# Coordinator: startup and staleness
+# ---------------------------------------------------------------------------
+def test_restore_refuses_unreadable_state(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(unreadable=True)), _settings(str(tmp_path))
+    )
+
+    with pytest.raises(SafetyStoreError):
+        coordinator.restore()
+
+
+def test_live_refuses_a_stale_snapshot_and_dry_run_continues(tmp_path):
+    old = _snapshot(updated_utc=NOW - timedelta(hours=2))
+
+    live = _coordinator(FakeBackend(snapshot=old), _settings(str(tmp_path)))
+    with pytest.raises(SafetyStateStale):
+        live.restore(now_utc=NOW)
+
+    paper = _coordinator(
+        FakeBackend(snapshot=old), _settings(str(tmp_path)), dry_run=True
+    )
+    assert paper.restore(now_utc=NOW).stale is True
+
+
+def test_local_profile_does_not_invent_a_freshness_rule(tmp_path):
+    old = _snapshot(updated_utc=NOW - timedelta(hours=2))
+    coordinator = _coordinator(
+        FakeBackend(snapshot=old), _settings(str(tmp_path), enabled=False)
+    )
+
+    snapshot = coordinator.refresh(require_fresh=True, now_utc=NOW)
+
+    assert snapshot.stale is False
+
+
+def test_update_retries_then_blocks_new_orders(tmp_path):
+    backend = FakeBackend(
+        write_errors=[SafetyStoreConflict("1"), SafetyStoreConflict("2")]
+    )
+    coordinator = _coordinator(
+        backend, _settings(str(tmp_path), cas_retries=2)
+    )
+
+    snapshot = coordinator.update(
+        lambda state: RiskState(consecutive_losses=1), now_utc=NOW
+    )
+    assert snapshot.state.consecutive_losses == 1
+    assert backend.reads == 3
+
+    backend = FakeBackend(
+        write_errors=[SafetyStoreConflict("1"), SafetyStoreConflict("2"),
+                      SafetyStoreConflict("3")]
+    )
+    coordinator = _coordinator(backend, _settings(str(tmp_path), cas_retries=2))
+    with pytest.raises(SafetyStoreConflict) as raised:
+        coordinator.update(lambda state: RiskState(consecutive_losses=1), now_utc=NOW)
+    assert "new orders stay blocked" in str(raised.value)
+    assert backend.writes == []
+
+
+def test_update_writes_the_reservation_in_the_same_swap(tmp_path):
+    backend = FakeBackend()
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    snapshot = coordinator.update(
+        lambda state: RiskState(consecutive_losses=2),
+        pending_client_order_id="cid-9",
+        now_utc=NOW,
+    )
+
+    assert backend.writes[0][2] == "cid-9"
+    assert snapshot.pending_client_order_id == "cid-9"
+    assert snapshot.state.consecutive_losses == 2
+
+
+# ---------------------------------------------------------------------------
+# Coordinator: pre-authorisation of one order
+# ---------------------------------------------------------------------------
+def blocked_backend(label: str) -> FakeBackend:
+    if label == "kill switch active":
+        return FakeBackend(kill=KillSwitchSnapshot(True, "latched", NOW, True))
+    if label == "kill switch unknown":
+        return FakeBackend(kill_error=SafetyStoreError("store down"))
+    if label == "state unreadable":
+        return FakeBackend(snapshot=_snapshot(unreadable=True))
+    if label == "state stale":
+        return FakeBackend(snapshot=_snapshot(updated_utc=NOW - timedelta(hours=2)))
+    if label == "state timestamp unknown":
+        return FakeBackend(snapshot=_snapshot(updated_utc=None))
+    return FakeBackend(
+        snapshot=_snapshot(RiskState(pending_client_order_id="cid-1"))
+    )
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "kill switch active",
+        "kill switch unknown",
+        "state unreadable",
+        "state stale",
+        "state timestamp unknown",
+        "pending reservation",
+    ],
+)
+def test_every_unknown_state_denies_without_reserving(tmp_path, label):
+    backend = blocked_backend(label)
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-2",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert result.reservation_id is None
+    assert backend.writes == []
+
+
+def test_unknown_action_is_denied(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="short",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert "Unknown order action" in result.reason
+
+
+def test_missing_client_order_id_is_denied(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="  ",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert "client order id" in result.reason
+
+
+def test_unknown_portfolio_value_blocks_a_buy(tmp_path):
+    coordinator = _coordinator(FakeBackend(), _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=None,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert "unknown" in result.reason
+
+
+def test_hourly_buy_budget_is_enforced_before_reserving(tmp_path):
+    state = RiskState(buy_timestamps_utc=[NOW - timedelta(minutes=1)] * 3)
+    backend = FakeBackend(snapshot=_snapshot(state))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(max_buys_per_hour=3),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert "BUY-Limit" in result.reason
+    assert backend.writes == []
+
+
+def test_daily_loss_limit_is_enforced_before_reserving(tmp_path):
+    state = RiskState(anchor_value=1000.0)
+    backend = FakeBackend(snapshot=_snapshot(state))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(max_daily_loss_pct=5.0),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=900.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert "Daily-Loss-Limit" in result.reason
+    assert backend.writes == []
+
+
+def test_sell_skips_the_buy_budget_and_still_reserves(tmp_path):
+    state = RiskState(buy_timestamps_utc=[NOW - timedelta(minutes=1)] * 5)
+    backend = FakeBackend(snapshot=_snapshot(state))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(max_buys_per_hour=1),
+        action="sell",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is True
+    assert result.reservation_id == "cid-1"
+    assert len(backend.writes[0][0].buy_timestamps_utc or []) == 5
+
+
+def test_allowed_buy_commits_exactly_one_reservation(tmp_path):
+    backend = FakeBackend()
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-7",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is True
+    assert result.reservation_id == "cid-7"
+    assert len(backend.writes) == 1
+    assert len(backend.writes[0][0].buy_timestamps_utc or []) == 1
+    assert backend.snapshot.pending_client_order_id == "cid-7"
+
+
+def test_reservation_conflict_denies_the_order(tmp_path):
+    backend = FakeBackend(
+        write_errors=[SafetyStoreConflict("lost the race")] * 4
+    )
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="buy",
+        coin="BTC/USD",
+        client_order_id="cid-1",
+        portfolio_value=1000.0,
+        now_utc=NOW,
+    )
+
+    assert result.allowed is False
+    assert result.reservation_id is None
+
+
+# ---------------------------------------------------------------------------
+# Coordinator: resolving a reservation
+# ---------------------------------------------------------------------------
+def test_complete_order_requires_the_matching_reservation(tmp_path):
+    backend = FakeBackend(
+        snapshot=_snapshot(RiskState(pending_client_order_id="cid-1"))
+    )
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    with pytest.raises(SafetyStoreConflict):
+        coordinator.complete_order("other-id", state=RiskState(), now_utc=NOW)
+
+    snapshot = coordinator.complete_order(
+        "cid-1",
+        state=RiskState(consecutive_losses=1, anchor_value=1000.0),
+        now_utc=NOW,
+    )
+
+    assert snapshot.pending_client_order_id is None
+    assert snapshot.state.consecutive_losses == 1
+    assert snapshot.state.anchor_value == 1000.0
+
+
+def test_abort_known_rejection_keeps_the_counters(tmp_path):
+    state = RiskState(pending_client_order_id="cid-1", consecutive_losses=3)
+    backend = FakeBackend(snapshot=_snapshot(state))
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    snapshot = coordinator.abort_known_rejection("cid-1", now_utc=NOW)
+
+    assert snapshot.pending_client_order_id is None
+    assert snapshot.state.consecutive_losses == 3
+
+    with pytest.raises(SafetyStoreConflict):
+        coordinator.abort_known_rejection("cid-2", now_utc=NOW)
+
+
+def test_restart_still_sees_the_pending_reservation(tmp_path):
+    settings = _settings(str(tmp_path), enabled=False)
+    write_risk_state(
+        RiskState(pending_client_order_id="cid-42"),
+        settings.risk_state_file,
+        now_utc=NOW,
+    )
+    coordinator = SharedSafetyCoordinator(
+        LocalFileSafetyBackend(settings), settings, environ={"DRY_RUN": "false"}
+    )
+
+    snapshot = coordinator.restore()
+    result = coordinator.preflight_order(
+        config=_Config(),
+        action="sell",
+        coin="BTC/USD",
+        client_order_id="cid-43",
+        portfolio_value=1000.0,
+        now_utc=NOW + timedelta(seconds=1),
+    )
+
+    assert snapshot.pending_client_order_id == "cid-42"
+    assert result.allowed is False
+    assert "reservation" in result.reason
+
+
+def test_activate_kill_switch_latches_the_backend(tmp_path):
+    backend = FakeBackend()
+    coordinator = _coordinator(backend, _settings(str(tmp_path)))
+
+    coordinator.activate_kill_switch("manual drill", now_utc=NOW)
+
+    assert backend.activations == ["manual drill"]
+    assert coordinator.kill_switch_active() is True
+
+
+def test_unknown_kill_switch_state_is_treated_as_active(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(kill_error=SafetyStoreError("store down")),
+        _settings(str(tmp_path)),
+    )
+
+    assert coordinator.kill_switch_active() is True
+
+
+# ---------------------------------------------------------------------------
+# Coordinator: operational status
+# ---------------------------------------------------------------------------
+def test_disabled_store_reports_only_that_it_is_disabled(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(), _settings(str(tmp_path), enabled=False), dry_run=True
+    )
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert (status.enabled, status.store_up) == (0, 0)
+    assert status.reason == "shared safety disabled"
+
+
+def test_store_outage_is_reported_and_never_raises(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(read_error=SafetyStoreUnavailable("connection refused")),
+        _settings(str(tmp_path)),
+    )
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert (status.enabled, status.store_up, status.state_present) == (1, 0, 0)
+    assert "connection refused" in status.reason
+
+
+def test_fresh_state_reports_every_gauge(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(RiskState(pending_client_order_id="cid-1"))),
+        _settings(str(tmp_path)),
+    )
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert (status.store_up, status.state_present, status.state_fresh) == (1, 1, 1)
+    assert status.kill_switch_active == 0
+    assert status.pending_order == 1
+    assert "reservation" in status.reason
+
+
+def test_stale_state_is_reported_not_raised(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(snapshot=_snapshot(updated_utc=NOW - timedelta(hours=2))),
+        _settings(str(tmp_path)),
+    )
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert status.state_fresh == 0
+    assert status.reason == "risk state stale"
+
+
+def test_active_kill_switch_wins_the_status_reason(tmp_path):
+    coordinator = _coordinator(
+        FakeBackend(kill=KillSwitchSnapshot(True, "operator latch", NOW, True)),
+        _settings(str(tmp_path)),
+    )
+
+    status = coordinator.status(now_utc=NOW)
+
+    assert status.kill_switch_active == 1
+    assert status.reason == "kill switch active: operator latch"

@@ -52,6 +52,10 @@ class RiskState:
     #: Optimistic-concurrency counter of the store that produced the snapshot.
     #: The host-local file has no counter, so it stays 0 there.
     revision: int = 0
+    #: Client order id of an order that was authorised but not yet resolved.
+    #: While it is set, no new order may be authorised: an outcome the store
+    #: has not confirmed must be reconciled by an operator, never overwritten.
+    pending_client_order_id: str | None = None
 
 
 def _parse_date(value: Any) -> date | None:
@@ -107,6 +111,7 @@ def risk_state_to_payload(state: RiskState, *, now_utc: datetime | None = None) 
             coin: timestamp.astimezone(UTC).strftime(TIMESTAMP_FORMAT)
             for coin, timestamp in (state.last_sell_timestamps_utc or {}).items()
         },
+        'pending_client_order_id': state.pending_client_order_id,
     }
 
 
@@ -190,6 +195,22 @@ def _parse_updated_utc(payload: dict[str, Any]) -> datetime | None:
     return updated
 
 
+def _parse_pending_reservation(payload: dict[str, Any]) -> str | None:
+    """Reads the unresolved order reservation, failing closed on a malformed one.
+
+    The reservation is what makes an ambiguous order outcome visible to every
+    node, so a value that cannot be used as a client order id is damage rather
+    than "no reservation": dropping it silently would release a reservation
+    whose order may still exist on the exchange.
+    """
+    raw = payload.get('pending_client_order_id')
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("Risk state has an invalid pending order reservation")
+    return raw.strip()
+
+
 def parse_risk_state(payload: Any) -> RiskState:
     """Builds a :class:`RiskState` from a decoded JSON document.
 
@@ -199,9 +220,9 @@ def parse_risk_state(payload: Any) -> RiskState:
 
     Each guardrail is validated by its own reader, in the order the on-disk
     document lists them - version, daily anchor, loss streak, BUY pause, anchor
-    date, BUY budget, re-entry cooldown, update timestamp - so a damaged file
-    always reports its first defect instead of whichever check happens to run
-    last.
+    date, BUY budget, re-entry cooldown, update timestamp, pending reservation -
+    so a damaged file always reports its first defect instead of whichever check
+    happens to run last.
     """
     if not isinstance(payload, dict):
         raise TypeError("Risk state document is not an object")
@@ -216,6 +237,7 @@ def parse_risk_state(payload: Any) -> RiskState:
     buy_timestamps = _parse_buy_budget(payload)
     last_sell = _parse_reentry_cooldown(payload)
     updated_utc = _parse_updated_utc(payload)
+    pending_client_order_id = _parse_pending_reservation(payload)
 
     return RiskState(
         anchor_date=anchor_date,
@@ -225,6 +247,7 @@ def parse_risk_state(payload: Any) -> RiskState:
         buy_timestamps_utc=buy_timestamps,
         last_sell_timestamps_utc=last_sell,
         updated_utc=updated_utc,
+        pending_client_order_id=pending_client_order_id,
     )
 
 
@@ -353,4 +376,48 @@ def apply_risk_snapshot(target: RiskState, source: RiskState) -> RiskState:
     target.unreadable = source.unreadable
     target.updated_utc = source.updated_utc
     target.revision = source.revision
+    target.pending_client_order_id = source.pending_client_order_id
     return target
+
+
+def risk_state_revision_for_path(path: str) -> int:
+    """Revision token of a host-local snapshot: its modification time.
+
+    A file has no row counter, but a compare-and-swap still needs a token that
+    changes when another writer replaces the file. ``st_mtime_ns`` is that token,
+    and it is only ever compared to the value read together with the same file
+    contents, never to a value from another host.
+    """
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def write_risk_state_cas(
+    state: RiskState,
+    path: str | None,
+    expected_revision: int,
+    *,
+    now_utc: datetime | None = None,
+    logger: logging.Logger = logger,
+) -> bool:
+    """Atomically replaces the snapshot only if it still has ``expected_revision``.
+
+    This is the host-local twin of the shared store's compare-and-swap: without
+    it, two processes on one host could each read the same hourly BUY budget and
+    both append, so the budget would be silently doubled. A mismatch returns
+    ``False`` and writes nothing, which lets the caller re-read and retry.
+    """
+    if not path:
+        return False
+    current = risk_state_revision_for_path(path)
+    if current != expected_revision:
+        logger.warning(
+            "Risk state at %s changed since it was read; refusing to overwrite "
+            "the newer snapshot.",
+            path,
+        )
+        return False
+    write_risk_state(state, path, now_utc=now_utc, logger=logger)
+    return True
